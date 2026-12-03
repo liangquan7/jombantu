@@ -62,11 +62,19 @@ class GuidanceController(
     @Volatile private var stepCount = 0
     @Volatile private var lastScreenSignature: String? = null
     @Volatile private var visionFailed = false
+    @Volatile private var earlyFinishVoiceRequested = false
     private var loopJob: Job? = null
     private var voiceCaptureJob: Job? = null
 
     val isGuidanceActive: Boolean
         get() = activeGoal != null
+
+    val isRecordingVoiceGoal: Boolean
+        get() = voiceCaptureJob?.isActive == true && voiceHelper.isCurrentlyRecording()
+
+    fun finishVoiceGoalEarly() {
+        earlyFinishVoiceRequested = true
+    }
 
     // ------------------------------------------------------------------
     // Public API
@@ -95,23 +103,37 @@ class GuidanceController(
      * Preset-goal buttons avoid this path when the room is noisy.
      */
     fun startVoiceGoalCapture() {
-        if (voiceCaptureJob?.isActive == true) return
+        // Cancel any previous lingering capture job cleanly so repeated taps always work!
+        voiceCaptureJob?.cancel()
+        voiceHelper.cancelRecording()
+        earlyFinishVoiceRequested = false
+
         val strings = currentStrings()
         voiceHelper.stopSpeaking()
+        overlay.clearHighlight()
         overlay.showBanner(BannerKind.INSTRUCTION, "🎤 ${strings.guidanceListeningForGoal}")
         voiceCaptureJob = scope.launch {
+            // Brief 150ms settle after stopping TTS so audio focus releases cleanly
+            delay(150)
             val file = voiceHelper.startRecording()
             if (file == null) {
                 overlay.clearBanner()
                 speak(strings.errorGeneric)
                 return@launch
             }
-            // Give the senior ~5 seconds to state their goal without TTS speaking into the mic.
+            // Give the senior up to 6 seconds to state their goal (or tap bubble early to finish!).
             val startedAt = System.currentTimeMillis()
-            while (System.currentTimeMillis() - startedAt < 5000L && scope.isActive) {
-                delay(200)
+            while (scope.isActive && !earlyFinishVoiceRequested) {
+                val elapsed = System.currentTimeMillis() - startedAt
+                if (elapsed >= 6000L) break
+                val remainSec = ((6000L - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+                overlay.showBanner(
+                    BannerKind.INSTRUCTION,
+                    "🎤 ${strings.guidanceListeningForGoal} (${remainSec}s · 点悬浮球可立即发送)"
+                )
+                delay(250)
             }
-            overlay.showBanner(BannerKind.INSTRUCTION, strings.assistantThinking)
+            overlay.showBanner(BannerKind.INSTRUCTION, "⏳ ${strings.assistantThinking}")
             val spoken = voiceHelper.stopRecordingAndTranscribe()
             if (spoken.isNullOrBlank()) {
                 overlay.clearBanner()
@@ -124,6 +146,9 @@ class GuidanceController(
 
     /** Clears all guidance visuals and stops the active loop. */
     fun stopGuidance(showNotice: Boolean = true) {
+        voiceCaptureJob?.cancel()
+        voiceCaptureJob = null
+        earlyFinishVoiceRequested = false
         scope.launch {
             stateMutex.withLock {
                 activeGoal = null
@@ -275,6 +300,7 @@ class GuidanceController(
 
             handleStepResult(goal, result, snapshot, usedVision)
         } catch (e: Exception) {
+            android.util.Log.e("JomBantuGuidance", "pumpOnce failed", e)
             speak(currentStrings().errorGeneric)
         }
     }

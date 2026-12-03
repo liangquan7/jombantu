@@ -193,11 +193,24 @@ class FloatingOverlayService : Service() {
     private fun startInForeground() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+            val hasMic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            val fgsType = if (hasMic) {
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (e: Exception) {
+                android.util.Log.w("JomBantuOverlay", "Microphone FGS fallback to specialUse", e)
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -358,6 +371,10 @@ class FloatingOverlayService : Service() {
     }
 
     private fun onBubbleTapped(bubbleParams: WindowManager.LayoutParams) {
+        if (guidanceController.isRecordingVoiceGoal) {
+            guidanceController.finishVoiceGoalEarly()
+            return
+        }
         if (expandedPanel != null) {
             collapsePanel()
         } else {

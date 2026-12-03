@@ -103,8 +103,12 @@ class VoiceHelper private constructor(private val context: Context) {
         val dir = File(context.cacheDir, "voice").apply { mkdirs() }
         val file = File(dir, "recording_${System.currentTimeMillis()}.m4a")
         return try {
-            @Suppress("DEPRECATION")
-            val newRecorder = MediaRecorder()
+            val newRecorder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
             newRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
             newRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             newRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -119,6 +123,7 @@ class VoiceHelper private constructor(private val context: Context) {
             isRecording.set(true)
             file
         } catch (e: Exception) {
+            android.util.Log.e("JomBantuVoice", "startRecording failed", e)
             runCatching { recorder?.release() }
             recorder = null
             file.delete()
@@ -150,6 +155,7 @@ class VoiceHelper private constructor(private val context: Context) {
                 if (text.isEmpty()) null else text
             }
         } catch (e: Exception) {
+            android.util.Log.e("JomBantuVoice", "transcribeAudio failed", e)
             null
         } finally {
             file.delete()
