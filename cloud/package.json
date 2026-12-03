@@ -1,0 +1,15 @@
+{
+  "name": "jombantu-cloud",
+  "version": "1.0.0",
+  "private": true,
+  "description": "JomBantu Cloudflare Worker: Secure ILMU API proxy + Interactive Web Live Demo & APK portal",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "serve-local": "python local_dev_server.py"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

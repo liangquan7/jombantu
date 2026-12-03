@@ -1,0 +1,11 @@
+name = "jombantu-ilmu"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+# ILMU_API_KEY must be set as a Worker Secret, never in this file:
+#   npx wrangler secret put ILMU_API_KEY
+# The proxy injects Authorization: Bearer <ILMU_API_KEY> server-side so the
+# browser page and the Android APK never see the raw key.
+
+[observability]
+enabled = true
