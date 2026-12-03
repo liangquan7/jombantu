@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,8 +65,39 @@ class MainActivity : AppCompatActivity() {
         LanguageManager.init(this)
         setContent {
             JomBantuTheme {
-                JomBantuApp()
+                JomBantuApp(
+                    initialVaultPackage = intent?.getStringExtra(EXTRA_VAULT_PACKAGE),
+                    vaultQuickGenerate = intent?.getBooleanExtra(EXTRA_VAULT_QUICK_GENERATE, false) == true &&
+                        intent?.action == ACTION_OPEN_VAULT
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        vaultDeepLinkPackage = intent.getStringExtra(EXTRA_VAULT_PACKAGE)
+        vaultDeepLinkQuickGenerate =
+            intent.action == ACTION_OPEN_VAULT &&
+                intent.getBooleanExtra(EXTRA_VAULT_QUICK_GENERATE, false)
+    }
+
+    companion object {
+        const val ACTION_OPEN_VAULT = "com.jombantu.app.action.OPEN_VAULT"
+        const val EXTRA_VAULT_PACKAGE = "vault_package"
+        const val EXTRA_VAULT_QUICK_GENERATE = "vault_quick_generate"
+
+        /** Latest deep-link payload delivered via onNewIntent (snapshot state). */
+        var vaultDeepLinkPackage by mutableStateOf<String?>(null)
+            private set
+
+        var vaultDeepLinkQuickGenerate by mutableStateOf(false)
+            private set
+
+        fun clearVaultDeepLink() {
+            vaultDeepLinkPackage = null
+            vaultDeepLinkQuickGenerate = false
         }
     }
 }
@@ -78,13 +110,34 @@ private enum class AppTab(val labelKey: String) {
 }
 
 @Composable
-fun JomBantuApp() {
+fun JomBantuApp(
+    initialVaultPackage: String? = null,
+    vaultQuickGenerate: Boolean = false
+) {
     val context = LocalContext.current
     val language by LanguageManager.language.collectAsState()
     val strings = stringsFor(language)
 
-    var currentTab by remember { mutableStateOf(AppTab.HOME) }
+    var currentTab by remember {
+        mutableStateOf(if (initialVaultPackage != null || vaultQuickGenerate) AppTab.VAULT else AppTab.HOME)
+    }
     var showSettingsDialog by remember { mutableStateOf(false) }
+
+    // Deep-link state: foreground package + quick-generate flag from the bubble.
+    var vaultPackageFilter by remember { mutableStateOf(initialVaultPackage) }
+    var vaultQuickSignal by remember { mutableStateOf(if (vaultQuickGenerate) 1 else 0) }
+    val deepLinkPackage = MainActivity.vaultDeepLinkPackage
+    val deepLinkQuick = MainActivity.vaultDeepLinkQuickGenerate
+    LaunchedEffect(deepLinkPackage, deepLinkQuick) {
+        if (deepLinkPackage != null || deepLinkQuick) {
+            vaultPackageFilter = deepLinkPackage
+            if (deepLinkQuick) {
+                vaultQuickSignal += 1
+                currentTab = AppTab.VAULT
+            }
+            MainActivity.clearVaultDeepLink()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -164,7 +217,11 @@ fun JomBantuApp() {
                 AppTab.HOME -> HomeScreen(strings)
                 AppTab.SANDBOX -> SandboxScreen(strings)
                 AppTab.SETUP -> PermissionsScreen(strings)
-                AppTab.VAULT -> VaultScreen(strings)
+                AppTab.VAULT -> VaultScreen(
+                    strings = strings,
+                    initialPackageFilter = vaultPackageFilter,
+                    quickGenerateSignal = vaultQuickSignal
+                )
             }
         }
     }

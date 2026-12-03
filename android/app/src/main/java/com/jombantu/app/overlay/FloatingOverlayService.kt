@@ -509,17 +509,24 @@ class FloatingOverlayService : Service() {
     }
 
     /**
-     * Phase 2 placeholder for the vault quick action. Phase 3 replaces the body
-     * with the KeystoreVaultRepository flow (generate/copy/unlock) — the hook
-     * signature already receives the foreground package.
+     * Phase 3 vault quick action: launches MainActivity straight into the Vault
+     * tab, pre-filtered for the foreground app, with the quick-generate card
+     * open so the senior can generate & save (or view) a password for the app
+     * they are currently using — 1 tap from anywhere.
      */
     fun onQuickPasswordAction(foregroundPackage: String?) {
         val strings = stringsForCurrentLanguage()
-        Toast.makeText(
-            this,
-            strings.vaultQuickToast + (foregroundPackage ?: ""),
-            Toast.LENGTH_LONG
-        ).show()
+        val pkg = foregroundPackage?.takeIf { it.isNotBlank() && it != packageName }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = MainActivity.ACTION_OPEN_VAULT
+            putExtra(MainActivity.EXTRA_VAULT_PACKAGE, pkg)
+            putExtra(MainActivity.EXTRA_VAULT_QUICK_GENERATE, true)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure {
+                Toast.makeText(this, strings.vaultQuickToast + (pkg ?: ""), Toast.LENGTH_LONG).show()
+            }
     }
 
     private fun clearOverlayAndStopGuidance() {

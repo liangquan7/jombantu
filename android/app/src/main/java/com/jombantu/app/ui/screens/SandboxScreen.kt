@@ -77,6 +77,8 @@ fun SandboxScreen(strings: AppStrings) {
     var guidanceActive by remember { mutableStateOf(false) }
     var completedSteps by remember { mutableStateOf(listOf<String>()) }
     var translationResult by remember { mutableStateOf<TranslationBatchResult?>(null) }
+    var vaultTestDone by remember { mutableStateOf(false) }
+    val vault = remember { com.jombantu.app.vault.KeystoreVaultRepository.get(context) }
 
     val screens = selectedScenario.screens()
     val currentScreen = screens[screenIndex.coerceIn(0, screens.size - 1)]
@@ -327,6 +329,47 @@ fun SandboxScreen(strings: AppStrings) {
                 },
                 modifier = Modifier.weight(1f)
             )
+        }
+        // Phase 3: full password generation -> hardware-encrypted vault round-trip
+        // using a safe dummy account, so judges can test without any real account.
+        if (selectedScenario == SandboxScenario.SignUp) {
+            Spacer(Modifier.height(8.dp))
+            SeniorButton(
+                text = strings.sandboxTryVaultButton,
+                onClick = {
+                    // The sandbox test uses the dummy account only; unlock the
+                    // hardware vault first so first-time testers never hit a crash.
+                    if (!vault.isUnlocked) vault.unlock()
+                    val generated =
+                        com.jombantu.app.vault.PasswordGenerator.generate(
+                            com.jombantu.app.vault.PasswordGenerator.Mode.MEMORABLE
+                        )
+                    vault.saveOrUpdateEntry(
+                        appLabel = "Sandbox Demo Account",
+                        packageName = "com.jombantu.app.sandbox",
+                        username = "demo_ahmad@example.com",
+                        password = generated,
+                        notes = "Practice sandbox test entry"
+                    )
+                    com.jombantu.app.vault.ClipboardSafetyHelper.copyPassword(
+                        context,
+                        generated,
+                        strings.vaultCopiedToast
+                    )
+                    vaultTestDone = true
+                },
+                containerColor = MaterialTheme.colorScheme.tertiary,
+                contentColor = MaterialTheme.colorScheme.onTertiary
+            )
+            if (vaultTestDone) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = strings.sandboxTryVaultDone,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
         if (isBusy) {
             Spacer(Modifier.height(8.dp))

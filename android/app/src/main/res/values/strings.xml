@@ -4,4 +4,7 @@
     <string name="overlay_notification_channel">JomBantu Floating Helper</string>
     <string name="overlay_notification_title">JomBantu helper is running</string>
     <string name="overlay_notification_text">Tap to reopen JomBantu. The floating helper stays on your screen.</string>
+    <!-- Autofill service dataset presentations (kept in English, the autofill system UI language) -->
+    <string name="autofill_fill_saved">Fill saved account:</string>
+    <string name="autofill_generate_new">✨ JomBantu: generate a strong new password</string>
 </resources>

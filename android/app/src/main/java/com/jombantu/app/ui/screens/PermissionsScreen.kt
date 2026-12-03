@@ -73,6 +73,8 @@ fun PermissionsScreen(strings: AppStrings) {
         ActivityResultContracts.RequestPermission()
     ) { granted -> micGranted = granted }
 
+    var autofillEnabled by remember { mutableStateOf(isJomBantuTheAutofillProvider(context)) }
+
     // Re-check live states whenever we come back from a system Settings page.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -83,6 +85,7 @@ fun PermissionsScreen(strings: AppStrings) {
                     context, Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 accessibilityEnabledInSettings = isAccessibilityServiceEnabledInSettings(context)
+                autofillEnabled = isJomBantuTheAutofillProvider(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -168,6 +171,26 @@ fun PermissionsScreen(strings: AppStrings) {
             }
         )
 
+        // Step 5 (optional): make JomBantu the system password autofill provider.
+        PermissionCard(
+            icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
+            title = strings.stepAutofill,
+            description = strings.stepAutofillDesc,
+            granted = autofillEnabled,
+            strings = strings,
+            actionLabel = strings.openSettings,
+            onAction = {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                }
+            }
+        )
+
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -183,6 +206,14 @@ private fun isAccessibilityServiceEnabledInSettings(context: android.content.Con
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
     ) ?: return false
     return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+}
+
+/** True when JomBantu is the system's currently enabled autofill provider. */
+private fun isJomBantuTheAutofillProvider(context: android.content.Context): Boolean {
+    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return false
+    val manager = context.getSystemService(android.view.autofill.AutofillManager::class.java)
+        ?: return false
+    return manager.hasEnabledAutofillServices()
 }
 
 @Composable

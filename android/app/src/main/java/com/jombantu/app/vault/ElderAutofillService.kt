@@ -1,0 +1,323 @@
+package com.jombantu.app.vault
+
+import android.app.assist.AssistStructure
+import android.os.Build
+import android.os.CancellationSignal
+import android.service.autofill.AutofillService
+import android.service.autofill.Dataset
+import android.service.autofill.FillCallback
+import android.service.autofill.FillContext
+import android.service.autofill.FillRequest
+import android.service.autofill.FillResponse
+import android.service.autofill.SaveCallback
+import android.service.autofill.SaveInfo
+import android.service.autofill.SaveRequest
+import android.text.InputType
+import android.view.View
+import android.view.autofill.AutofillId
+import android.view.autofill.AutofillValue
+import android.widget.RemoteViews
+import androidx.annotation.RequiresApi
+import com.jombantu.app.R
+
+/**
+ * Mode A of the dual-mode offline password assistant: the official Android
+ * AutofillService. Detects login/registration fields by inputType / hint
+ * heuristics, offers a one-tap "generate strong new password & save locally"
+ * prompt whenever the user is creating an account, offers saved vault entries
+ * when unlocked, and stores newly submitted credentials into the hardware-encrypted
+ * [KeystoreVaultRepository] via onSaveRequest — 100% on-device, zero cloud.
+ */
+@RequiresApi(Build.VERSION_CODES.O)
+class ElderAutofillService : AutofillService() {
+
+    companion object {
+        private const val HINT_NEW_PASSWORD = "newPassword"
+        private const val HINT_NEW_USERNAME = "newUsername"
+    }
+
+    private data class DetectedFields(
+        val usernameFields: List<AssistStructure.ViewNode>,
+        val passwordFields: List<AssistStructure.ViewNode>
+    ) {
+        val hasUsername: Boolean get() = usernameFields.isNotEmpty()
+        val hasPassword: Boolean get() = passwordFields.isNotEmpty()
+    }
+
+    private fun detectFields(context: FillContext): DetectedFields {
+        val username = mutableListOf<AssistStructure.ViewNode>()
+        val password = mutableListOf<AssistStructure.ViewNode>()
+        val structure = context.structure
+
+        for (i in 0 until structure.windowNodeCount) {
+            walk(structure.getWindowNodeAt(i).rootViewNode, username, password)
+        }
+        return DetectedFields(username, password)
+    }
+
+    private fun walk(
+        node: AssistStructure.ViewNode?,
+        username: MutableList<AssistStructure.ViewNode>,
+        password: MutableList<AssistStructure.ViewNode>
+    ) {
+        node ?: return
+
+        val inputType = node.inputType
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val klass = inputType and InputType.TYPE_MASK_CLASS
+
+        val isPasswordHtml = node.htmlInfo?.attributes?.any { pair ->
+            pair.first.equals("type", ignoreCase = true) &&
+                pair.second.equals("password", ignoreCase = true)
+        } ?: false
+
+        val hints = node.autofillHints
+        if (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
+            hints?.contains(HINT_NEW_PASSWORD) == true ||
+            (klass == InputType.TYPE_CLASS_TEXT &&
+                (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) ||
+            isPasswordHtml ||
+            looksLikePasswordById(node.idEntry)
+        ) {
+            password.add(node)
+        } else if (hints?.any {
+                it == View.AUTOFILL_HINT_USERNAME ||
+                    it == HINT_NEW_USERNAME ||
+                    it == View.AUTOFILL_HINT_EMAIL_ADDRESS ||
+                    it == View.AUTOFILL_HINT_PHONE
+            } == true || (klass == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                    variation == InputType.TYPE_TEXT_VARIATION_URI
+                )) ||
+            looksLikeUsernameById(node.idEntry)
+        ) {
+            username.add(node)
+        }
+
+        for (i in 0 until node.childCount) {
+            walk(node.getChildAt(i), username, password)
+        }
+    }
+
+    private fun looksLikeUsernameById(idEntry: String?): Boolean {
+        if (idEntry.isNullOrBlank()) return false
+        val lower = idEntry.lowercase()
+        return listOf("username", "email", "phone", "userid", "user_id", "account", "login")
+            .any { lower.contains(it) }
+    }
+
+    private fun looksLikePasswordById(idEntry: String?): Boolean {
+        if (idEntry.isNullOrBlank()) return false
+        val lower = idEntry.lowercase()
+        return lower.contains("password") || lower.contains("passwd") || lower.contains("kata_laluan")
+    }
+
+    override fun onFillRequest(
+        request: FillRequest,
+        cancellationSignal: CancellationSignal,
+        callback: FillCallback
+    ) {
+        val context = request.fillContexts.lastOrNull() ?: run {
+            callback.onSuccess(null)
+            return
+        }
+        val fields = detectFields(context)
+        if (!fields.hasPassword && !fields.hasUsername) {
+            callback.onSuccess(null)
+            return
+        }
+
+        val targetPackage = context.structure.activityComponent?.packageName
+            ?: applicationContext.packageName
+        if (targetPackage == applicationContext.packageName ||
+            com.jombantu.app.accessibility.ElderAccessibilityService.isBankingPackage(targetPackage)
+        ) {
+            callback.onSuccess(null)
+            return
+        }
+
+        val vault = KeystoreVaultRepository.get(applicationContext)
+        val appLabel = appLabelFor(targetPackage)
+        val builder = FillResponse.Builder()
+        var offered = false
+
+        // Offer existing saved credentials once the senior has unlocked the Vault in-app.
+        if (vault.isUnlocked) {
+            findEntriesForApp(vault, targetPackage, appLabel).forEach { entry ->
+                builder.addDataset(
+                    buildDataset(
+                        fields = fields,
+                        presentationText = getString(R.string.autofill_fill_saved) + " ${entry.username}",
+                        usernameValue = entry.username,
+                        passwordValue = entry.password
+                    )
+                )
+                offered = true
+            }
+        }
+
+        // Always offer one-tap strong password generation & local encrypted save on password forms!
+        if (fields.hasPassword) {
+            val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.MEMORABLE)
+            builder.addDataset(
+                buildDataset(
+                    fields = fields,
+                    presentationText = getString(R.string.autofill_generate_new),
+                    usernameValue = null,
+                    passwordValue = generatedPwd
+                )
+            )
+            offered = true
+
+            val ids = fieldIds(fields)
+            if (ids.isNotEmpty()) {
+                val saveTypes = if (fields.hasUsername) {
+                    SaveInfo.SAVE_DATA_TYPE_USERNAME or SaveInfo.SAVE_DATA_TYPE_PASSWORD
+                } else {
+                    SaveInfo.SAVE_DATA_TYPE_PASSWORD
+                }
+                builder.setSaveInfo(SaveInfo.Builder(saveTypes, ids).build())
+            }
+        }
+
+        if (offered) {
+            callback.onSuccess(builder.build())
+        } else {
+            callback.onSuccess(null)
+        }
+    }
+
+    private fun fieldIds(fields: DetectedFields): Array<AutofillId> =
+        (fields.usernameFields + fields.passwordFields)
+            .mapNotNull { it.autofillId }
+            .distinct()
+            .toTypedArray()
+
+    private fun findEntriesForApp(
+        vault: KeystoreVaultRepository,
+        packageName: String,
+        appLabel: String
+    ): List<VaultEntry> {
+        val byPackage = vault.findEntriesForPackage(packageName)
+        if (byPackage.isNotEmpty()) return byPackage
+        return vault.entries.value.filter { it.appLabel.equals(appLabel, ignoreCase = true) }
+    }
+
+    private fun buildDataset(
+        fields: DetectedFields,
+        presentationText: String,
+        usernameValue: String?,
+        passwordValue: String?
+    ): Dataset {
+        val builder = Dataset.Builder()
+
+        if (usernameValue != null) {
+            fields.usernameFields.forEach { node ->
+                node.autofillId?.let {
+                    builder.setValue(
+                        it,
+                        AutofillValue.forText(usernameValue),
+                        datasetPresentation(presentationText)
+                    )
+                }
+            }
+        }
+        passwordValue?.let { pwd ->
+            fields.passwordFields.forEach { node ->
+                node.autofillId?.let {
+                    builder.setValue(
+                        it,
+                        AutofillValue.forText(pwd),
+                        datasetPresentation(presentationText)
+                    )
+                }
+            }
+        }
+        return builder.build()
+    }
+
+    private fun datasetPresentation(label: String): RemoteViews =
+        RemoteViews(packageName, R.layout.autofill_dataset_item).apply {
+            setTextViewText(R.id.autofill_dataset_label, label)
+        }
+
+    private fun appLabelFor(packageName: String): String = runCatching {
+        packageManager.getApplicationLabel(
+            packageManager.getApplicationInfo(packageName, 0)
+        ).toString()
+    }.getOrDefault(packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() })
+
+    override fun onSaveRequest(
+        request: SaveRequest,
+        callback: SaveCallback
+    ) {
+        val context = request.fillContexts.lastOrNull()
+        val structure = context?.structure
+        if (structure == null) {
+            callback.onSuccess()
+            return
+        }
+
+        var username: String? = null
+        var password: String? = null
+        val targetPackage = structure.activityComponent?.packageName
+            ?: applicationContext.packageName
+        val appLabel = appLabelFor(targetPackage)
+
+        for (i in 0 until structure.windowNodeCount) {
+            collectSavedValues(structure.getWindowNodeAt(i).rootViewNode) { node ->
+                val value = node.autofillValue?.textValue?.toString()
+                if (!value.isNullOrBlank()) {
+                    if (isPasswordNode(node)) password = value
+                    else if (username == null) username = value
+                }
+            }
+        }
+
+        val finalPassword = password
+        if (finalPassword.isNullOrBlank()) {
+            callback.onSuccess()
+            return
+        }
+
+        return try {
+            val vault = KeystoreVaultRepository.get(applicationContext)
+            vault.saveEntryFromAutofill(
+                appLabel = appLabel,
+                packageName = targetPackage,
+                username = username ?: "",
+                password = finalPassword
+            )
+            callback.onSuccess()
+        } catch (e: Exception) {
+            callback.onFailure("Could not save password locally")
+        }
+    }
+
+    private fun collectSavedValues(
+        node: AssistStructure.ViewNode?,
+        visit: (AssistStructure.ViewNode) -> Unit
+    ) {
+        node ?: return
+        visit(node)
+        for (i in 0 until node.childCount) {
+            collectSavedValues(node.getChildAt(i), visit)
+        }
+    }
+
+    private fun isPasswordNode(node: AssistStructure.ViewNode): Boolean {
+        val hints = node.autofillHints
+        if (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
+            hints?.contains(HINT_NEW_PASSWORD) == true
+        ) return true
+        val variation = node.inputType and InputType.TYPE_MASK_VARIATION
+        val klass = node.inputType and InputType.TYPE_MASK_CLASS
+        return (klass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            )) || looksLikePasswordById(node.idEntry)
+    }
+}
