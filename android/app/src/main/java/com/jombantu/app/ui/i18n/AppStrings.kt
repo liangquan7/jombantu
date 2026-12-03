@@ -106,7 +106,36 @@ data class AppStrings(
     val settingsCancel: String,
     val errorGeneric: String,
     val placeholderHint: String,
-    val privacyPaused: String
+    val privacyPaused: String,
+    // --- Floating helper toggle (HomeScreen) ---
+    val startFloatingHelper: String,
+    val stopFloatingHelper: String,
+    val floatingHelperRunning: String,
+    val floatingHelperStopped: String,
+    // --- Bubble panel ---
+    val bubbleGuideMe: String,
+    val bubblePresetFacebook: String,
+    val bubblePresetExplain: String,
+    val bubbleTranslate: String,
+    val bubbleVault: String,
+    val bubbleClear: String,
+    val bubbleClose: String,
+    // --- Guidance flow ---
+    val guidanceStarted: String,
+    val guidanceListeningForGoal: String,
+    val guidanceVoiceNotHeard: String,
+    val guidanceStopped: String,
+    val guidanceLimitReached: String,
+    val guidanceNoScreen: String,
+    val guidanceNextStepFallback: String,
+    val guidanceNeedsAccessibility: String,
+    // --- Translation flow ---
+    val translationNeedsAccessibility: String,
+    val translationNoContent: String,
+    val translationDoneSpoken: String,
+    val translationFailed: String,
+    // --- Vault quick action placeholder ---
+    val vaultQuickToast: String
 )
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {
@@ -164,7 +193,31 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         settingsCancel = "取消",
         errorGeneric = "出了点问题，请再试一次",
         placeholderHint = "正在准备中…",
-        privacyPaused = "隐私保护已启动，屏幕阅读已暂停"
+        privacyPaused = "隐私保护已启动，屏幕阅读已暂停",
+        startFloatingHelper = "启动悬浮小助手",
+        stopFloatingHelper = "关闭悬浮小助手",
+        floatingHelperRunning = "悬浮小助手运行中",
+        floatingHelperStopped = "悬浮小助手已关闭",
+        bubbleGuideMe = "🎤 语音教我操作",
+        bubblePresetFacebook = "📘 发 Facebook",
+        bubblePresetExplain = "👀 解释当前页面",
+        bubbleTranslate = "🌐 翻译当前屏幕",
+        bubbleVault = "🔐 存/查密码",
+        bubbleClear = "⏹ 停止指导 / 清除",
+        bubbleClose = "✕ 关闭悬浮球",
+        guidanceStarted = "好的，我来一步步教您。请看红色方框。",
+        guidanceListeningForGoal = "请说出您想做什么，我在听。",
+        guidanceVoiceNotHeard = "我没有听清楚，请再试一次。",
+        guidanceStopped = "已停止指导。",
+        guidanceLimitReached = "我们已经试了很多步，先休息一下吧。",
+        guidanceNoScreen = "现在读不到屏幕内容，请回到您要操作的页面。",
+        guidanceNextStepFallback = "请跟着屏幕上的提示继续。",
+        guidanceNeedsAccessibility = "请先在设置里开启无障碍服务，我才能看到屏幕。",
+        translationNeedsAccessibility = "请先在设置里开启无障碍服务，我才能翻译屏幕。",
+        translationNoContent = "这个页面上没有找到可以翻译的文字。",
+        translationDoneSpoken = "翻译好了，一共 %d 条。",
+        translationFailed = "翻译暂时失败了，请稍后再试。",
+        vaultQuickToast = "密码助手即将上线（适用于："
     )
 
     AppLanguage.BM -> AppStrings(
@@ -221,7 +274,31 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         settingsCancel = "Batal",
         errorGeneric = "Ada masalah, sila cuba lagi",
         placeholderHint = "Sedang menyediakan…",
-        privacyPaused = "Perisai privasi aktif, pembacaan skrin dijeda"
+        privacyPaused = "Perisai privasi aktif, pembacaan skrin dijeda",
+        startFloatingHelper = "Mula Pembantu Terapung",
+        stopFloatingHelper = "Tutup Pembantu Terapung",
+        floatingHelperRunning = "Pembantu terapung berjalan",
+        floatingHelperStopped = "Pembantu terapung ditutup",
+        bubbleGuideMe = "🎤 Pandu Saya (Suara)",
+        bubblePresetFacebook = "📘 Hantar Facebook",
+        bubblePresetExplain = "👀 Terangkan Skrin Ini",
+        bubbleTranslate = "🌐 Terjemah Skrin",
+        bubbleVault = "🔐 Simpan/Cari Kata Laluan",
+        bubbleClear = "⏹ Berhenti Panduan / Kosongkan",
+        bubbleClose = "✕ Tutup Buih",
+        guidanceStarted = "Baik, saya pandu anda langkah demi langkah. Ikut kotak merah.",
+        guidanceListeningForGoal = "Cakap apa yang anda mahu buat, saya sedang dengar.",
+        guidanceVoiceNotHeard = "Saya tak dengar jelas, cuba lagi ya.",
+        guidanceStopped = "Panduan dihentikan.",
+        guidanceLimitReached = "Kita dah cuba banyak langkah, rehat dulu ya.",
+        guidanceNoScreen = "Saya tak dapat baca skrin sekarang, kembali ke halaman anda.",
+        guidanceNextStepFallback = "Ikut petunjuk di skrin untuk teruskan.",
+        guidanceNeedsAccessibility = "Buka perkhidmatan kebolehcapaian dalam Tetapan dahulu.",
+        translationNeedsAccessibility = "Buka perkhidmatan kebolehcapaian dahulu untuk terjemah skrin.",
+        translationNoContent = "Tiada teks untuk diterjemah di halaman ini.",
+        translationDoneSpoken = "Siap diterjemah, %d ayat.",
+        translationFailed = "Terjemahan gagal buat sekarang, cuba lagi nanti.",
+        vaultQuickToast = "Pembantu kata laluan akan datang (untuk: "
     )
 
     AppLanguage.EN -> AppStrings(
@@ -278,6 +355,30 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         settingsCancel = "Cancel",
         errorGeneric = "Something went wrong, please try again",
         placeholderHint = "Preparing…",
-        privacyPaused = "Privacy Shield active, screen reading paused"
+        privacyPaused = "Privacy Shield active, screen reading paused",
+        startFloatingHelper = "Start Floating Helper",
+        stopFloatingHelper = "Stop Floating Helper",
+        floatingHelperRunning = "Floating helper is running",
+        floatingHelperStopped = "Floating helper stopped",
+        bubbleGuideMe = "🎤 Guide Me (Voice)",
+        bubblePresetFacebook = "📘 Post Facebook",
+        bubblePresetExplain = "👀 Explain This Screen",
+        bubbleTranslate = "🌐 Translate Screen",
+        bubbleVault = "🔐 Save/Find Password",
+        bubbleClear = "⏹ Stop Guidance / Clear",
+        bubbleClose = "✕ Close Bubble",
+        guidanceStarted = "Alright, I will guide you step by step. Follow the red box.",
+        guidanceListeningForGoal = "Tell me what you want to do, I am listening.",
+        guidanceVoiceNotHeard = "I did not catch that clearly, please try again.",
+        guidanceStopped = "Guidance stopped.",
+        guidanceLimitReached = "We have tried many steps, let's take a rest.",
+        guidanceNoScreen = "I cannot read the screen right now, go back to your page.",
+        guidanceNextStepFallback = "Please continue following the on-screen hints.",
+        guidanceNeedsAccessibility = "Please enable the Accessibility service in Settings first.",
+        translationNeedsAccessibility = "Please enable the Accessibility service first to translate.",
+        translationNoContent = "No text found to translate on this page.",
+        translationDoneSpoken = "Translation done, %d items.",
+        translationFailed = "Translation failed for now, please try again later.",
+        vaultQuickToast = "Password assistant coming soon (for: "
     )
 }

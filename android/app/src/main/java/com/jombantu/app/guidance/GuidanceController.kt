@@ -1,0 +1,422 @@
+package com.jombantu.app.guidance
+
+import android.content.Context
+import android.graphics.Rect
+import com.jombantu.app.accessibility.ElderAccessibilityService
+import com.jombantu.app.accessibility.PrivacyShieldState
+import com.jombantu.app.api.IlmuApiClient
+import com.jombantu.app.model.GuidanceStatus
+import com.jombantu.app.model.GuidanceStepResult
+import com.jombantu.app.overlay.BannerKind
+import com.jombantu.app.ui.i18n.AppLanguage
+import com.jombantu.app.ui.i18n.LanguageManager
+import com.jombantu.app.voice.VoiceHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * Event-driven multi-step guidance state machine.
+ *
+ * Coordinates ElderAccessibilityService + IlmuApiClient + VoiceHelper + the
+ * overlay bridge. Token protection: a 1200ms debounce after user interaction,
+ * a screenSignature cache so identical screens never re-query the model, and
+ * a hard cap of 12 steps per goal. The UI-tree plan is the primary path; when
+ * the tree lacks meaningful labels the controller falls back to a vision step
+ * (normalized [ymin, xmin, ymax, xmax] boxes mapped to real screen pixels).
+ */
+class GuidanceController(
+    context: Context,
+    private val overlay: OverlayBridge
+) {
+    companion object {
+        private const val MAX_STEPS = 12
+        private const val DEBOUNCE_MS = 1200L
+        private const val EVENT_POLL_MS = 400L
+    }
+
+    interface OverlayBridge {
+        fun showHighlight(rect: Rect, label: String)
+        fun clearHighlight()
+        fun showBanner(kind: BannerKind, text: String)
+        fun clearBanner()
+        suspend fun hideOverlayForScreenshot()
+        fun restoreOverlayAfterScreenshot()
+    }
+
+    private val appContext = context.applicationContext
+    private val apiClient = IlmuApiClient.get(appContext)
+    private val voiceHelper = VoiceHelper.get(appContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val stateMutex = Mutex()
+
+    @Volatile private var activeGoal: String? = null
+    @Volatile private var completedSteps = mutableListOf<String>()
+    @Volatile private var stepCount = 0
+    @Volatile private var lastScreenSignature: String? = null
+    @Volatile private var visionFailed = false
+    private var loopJob: Job? = null
+    private var voiceCaptureJob: Job? = null
+
+    val isGuidanceActive: Boolean
+        get() = activeGoal != null
+
+    // ------------------------------------------------------------------
+    // Public API
+    // ------------------------------------------------------------------
+
+    /** Starts a guidance loop for [goal] (language-neutral English goal text). */
+    fun startGuidance(goal: String) {
+        scope.launch {
+            stateMutex.withLock {
+                activeGoal = goal
+                completedSteps = mutableListOf()
+                stepCount = 0
+                lastScreenSignature = null
+                visionFailed = false
+            }
+            overlay.clearBanner()
+            val strings = currentStrings()
+            speak(strings.guidanceStarted)
+            beginEventLoop()
+            pumpOnce(force = true)
+        }
+    }
+
+    /**
+     * Records voice goal via ilmu-asr-v4.2 (VoiceHelper) and starts guidance.
+     * Preset-goal buttons avoid this path when the room is noisy.
+     */
+    fun startVoiceGoalCapture() {
+        if (voiceCaptureJob?.isActive == true) return
+        val strings = currentStrings()
+        voiceHelper.stopSpeaking()
+        overlay.showBanner(BannerKind.INSTRUCTION, "🎤 ${strings.guidanceListeningForGoal}")
+        voiceCaptureJob = scope.launch {
+            val file = voiceHelper.startRecording()
+            if (file == null) {
+                overlay.clearBanner()
+                speak(strings.errorGeneric)
+                return@launch
+            }
+            // Give the senior ~5 seconds to state their goal without TTS speaking into the mic.
+            val startedAt = System.currentTimeMillis()
+            while (System.currentTimeMillis() - startedAt < 5000L && scope.isActive) {
+                delay(200)
+            }
+            overlay.showBanner(BannerKind.INSTRUCTION, strings.assistantThinking)
+            val spoken = voiceHelper.stopRecordingAndTranscribe()
+            if (spoken.isNullOrBlank()) {
+                overlay.clearBanner()
+                speak(strings.guidanceVoiceNotHeard)
+            } else {
+                startGuidance(spoken)
+            }
+        }
+    }
+
+    /** Clears all guidance visuals and stops the active loop. */
+    fun stopGuidance(showNotice: Boolean = true) {
+        scope.launch {
+            stateMutex.withLock {
+                activeGoal = null
+                completedSteps = mutableListOf()
+                stepCount = 0
+                lastScreenSignature = null
+                loopJob?.cancel()
+                loopJob = null
+            }
+            voiceHelper.cancelRecording()
+            overlay.clearHighlight()
+            overlay.clearBanner()
+            if (showNotice) {
+                speak(currentStrings().guidanceStopped)
+            }
+        }
+    }
+
+    fun shutdown() {
+        loopJob?.cancel()
+        voiceCaptureJob?.cancel()
+        voiceHelper.cancelRecording()
+        scope.cancel()
+    }
+
+    // ------------------------------------------------------------------
+    // Event loop
+    // ------------------------------------------------------------------
+
+    /**
+     * Watches accessibility window events (user taps / screen changes). After
+     * the [DEBOUNCE_MS] debounce window with a NEW screen signature, the next
+     * guidance step is planned. Stale red boxes are cleared immediately when
+     * the user interacts, so no outdated highlight survives a transition.
+     */
+    private fun beginEventLoop() {
+        loopJob?.cancel()
+        loopJob = scope.launch {
+            var lastSeenEventAt = 0L
+            while (isActive && activeGoal != null) {
+                val service = ElderAccessibilityService.instance
+                if (service == null) {
+                    delay(EVENT_POLL_MS * 2)
+                    continue
+                }
+                val eventAt = service.lastWindowEventAt
+                if (eventAt > lastSeenEventAt) {
+                    // New interaction: drop the stale highlight instantly.
+                    overlay.clearHighlight()
+                    lastSeenEventAt = eventAt
+                    // Wait for the screen to settle (debounce) before re-planning.
+                    val settledAt = waitAndCheckDebounce(eventAt, service)
+                    if (settledAt && activeGoal != null) {
+                        pumpOnce(force = false)
+                    }
+                } else {
+                    delay(EVENT_POLL_MS)
+                }
+            }
+        }
+    }
+
+    /** Suspends until [DEBOUNCE_MS] of quiet or the goal is cancelled. */
+    private suspend fun waitAndCheckDebounce(
+        initialEventAt: Long,
+        service: ElderAccessibilityService
+    ): Boolean {
+        var latest = initialEventAt
+        while (scope.isActive && activeGoal != null) {
+            delay(150)
+            val now = service.lastWindowEventAt
+            if (now > latest) {
+                latest = now
+                overlay.clearHighlight()
+            }
+            if (System.currentTimeMillis() - latest >= DEBOUNCE_MS) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // ------------------------------------------------------------------
+    // Step planning
+    // ------------------------------------------------------------------
+
+    private suspend fun pumpOnce(force: Boolean) {
+        val goal = activeGoal ?: return
+        val service = ElderAccessibilityService.instance ?: run {
+            speak(currentStrings().guidanceNeedsAccessibility)
+            stopGuidanceQuietly()
+            return
+        }
+
+        // Privacy Shield has absolute priority over any reading.
+        if (service.currentShieldState == PrivacyShieldState.PAUSED) {
+            overlay.clearHighlight()
+            val strings = currentStrings()
+            overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+            speak(strings.privacyPaused)
+            return
+        }
+
+        val snapshot = service.captureScreenSnapshot()
+        if (snapshot == null) {
+            when (service.currentShieldState) {
+                PrivacyShieldState.PAUSED -> {
+                    val strings = currentStrings()
+                    overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                    speak(strings.privacyPaused)
+                }
+                else -> speak(currentStrings().guidanceNoScreen)
+            }
+            return
+        }
+
+        if (stepCount >= MAX_STEPS) {
+            finishGuidance(reachedLimit = true)
+            return
+        }
+
+        if (!force && snapshot.screenSignature == lastScreenSignature) {
+            return
+        }
+        lastScreenSignature = snapshot.screenSignature
+
+        val language: AppLanguage = LanguageManager.language.value
+        val meaningfulLabels = snapshot.nodes.count { it.visibleText.isNotBlank() }
+
+        try {
+            var result: GuidanceStepResult? = null
+            var usedVision = false
+
+            if (meaningfulLabels >= 2) {
+                result = apiClient.planNextGuidanceStep(
+                    userGoal = goal,
+                    previousSteps = completedSteps.toList(),
+                    nodes = snapshot.nodes,
+                    language = language
+                )
+            }
+
+            if (!visionFailed && (result?.status == GuidanceStatus.NEED_VISION ||
+                (result == null && meaningfulLabels < 2))
+            ) {
+                usedVision = true
+                result = planWithVision(goal, language, service)
+            }
+
+            handleStepResult(goal, result, snapshot, usedVision)
+        } catch (e: Exception) {
+            speak(currentStrings().errorGeneric)
+        }
+    }
+
+    private suspend fun planWithVision(
+        goal: String,
+        language: AppLanguage,
+        service: ElderAccessibilityService
+    ): GuidanceStepResult? {
+        if (visionFailed) {
+            // Vision already failed once this goal — do not retry per step.
+            return null
+        }
+        val screenshot = service.captureCompressedScreenshotBase64 { overlay.hideOverlayForScreenshot() }
+        overlay.restoreOverlayAfterScreenshot()
+        if (screenshot == null) {
+            visionFailed = true
+            return null
+        }
+        return try {
+            apiClient.planVisionGuidanceStep(goal, screenshot, language)
+        } catch (e: Exception) {
+            visionFailed = true
+            null
+        }
+    }
+
+    private suspend fun handleStepResult(
+        goal: String,
+        result: GuidanceStepResult?,
+        snapshot: com.jombantu.app.accessibility.ScreenSnapshot,
+        usedVision: Boolean
+    ) {
+        val strings = currentStrings()
+
+        if (result == null) {
+            speak(strings.guidanceNoScreen)
+            return
+        }
+
+        // Scam alerts take precedence over the normal step rendering.
+        if (result.status == GuidanceStatus.SCAM_ALERT || result.scamWarning != null) {
+            val warning = "${strings.scamWarningTitle} ${result.scamWarning ?: ""}".trim()
+            overlay.showBanner(BannerKind.SCAM, warning)
+            speak(warning)
+            return
+        }
+
+        when (result.status) {
+            GuidanceStatus.DONE -> {
+                completedSteps.add(result.spokenInstruction.ifBlank { "done" })
+                finishGuidance(reachedLimit = false, message = result.spokenInstruction)
+                return
+            }
+            GuidanceStatus.PRIVACY_PAUSED -> {
+                overlay.clearHighlight()
+                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                speak(strings.privacyPaused)
+                return
+            }
+            GuidanceStatus.ERROR -> {
+                speak(strings.errorGeneric)
+                return
+            }
+            else -> { /* CONTINUE / NEED_VISION handled below */ }
+        }
+
+        // CONTINUE: resolve the target rect (node id or vision box) and highlight.
+        val screenW = appContext.resources.displayMetrics.widthPixels
+        val screenH = appContext.resources.displayMetrics.heightPixels
+        val targetRect: Rect? = when {
+            usedVision -> result.normalizedBox?.let { box ->
+                normalizedToRect(box, screenW, screenH)
+            }
+            else -> result.targetNodeId?.let { id ->
+                snapshot.nodes.firstOrNull { it.id == id }?.bounds
+            }
+        }
+
+        if (targetRect != null && !targetRect.isEmpty) {
+            overlay.showHighlight(targetRect, result.shortLabel)
+        } else {
+            // No resolvable target — still speak the instruction so the senior
+            // is never left without guidance.
+            overlay.clearHighlight()
+        }
+
+        if (result.spokenInstruction.isNotBlank()) {
+            completedSteps.add(result.spokenInstruction)
+            stepCount++
+        }
+        speak(
+            result.spokenInstruction.ifBlank { strings.guidanceNextStepFallback }
+        )
+    }
+
+    private fun normalizedToRect(box: IntArray, screenW: Int, screenH: Int): Rect {
+        // [ymin, xmin, ymax, xmax] normalized 0..1000 -> screen pixels.
+        val ymin = box[0].coerceIn(0, 1000)
+        val xmin = box[1].coerceIn(0, 1000)
+        val ymax = box[2].coerceIn(0, 1000)
+        val xmax = box[3].coerceIn(0, 1000)
+        val top = (ymin * screenH / 1000f).toInt()
+        val left = (xmin * screenW / 1000f).toInt()
+        val bottom = (maxOf(ymax, ymin + 30) * screenH / 1000f).toInt()
+        val right = (maxOf(xmax, xmin + 30) * screenW / 1000f).toInt()
+        return Rect(left, top, right, bottom)
+    }
+
+    private suspend fun finishGuidance(reachedLimit: Boolean, message: String? = null) {
+        val strings = currentStrings()
+        stateMutex.withLock {
+            activeGoal = null
+            loopJob?.cancel()
+            loopJob = null
+        }
+        overlay.clearHighlight()
+        val spoken = when {
+            message?.isNotBlank() == true -> "${strings.guidanceDone} $message"
+            reachedLimit -> strings.guidanceLimitReached
+            else -> strings.guidanceDone
+        }
+        overlay.showBanner(BannerKind.INSTRUCTION, strings.guidanceDone)
+        speak(spoken)
+    }
+
+    private suspend fun stopGuidanceQuietly() {
+        stateMutex.withLock {
+            activeGoal = null
+            loopJob?.cancel()
+            loopJob = null
+        }
+        overlay.clearHighlight()
+    }
+
+    private fun speak(text: String) {
+        val language = LanguageManager.language.value
+        scope.launch {
+            voiceHelper.speak(text, language)
+        }
+    }
+
+    private fun currentStrings() =
+        com.jombantu.app.ui.i18n.stringsFor(LanguageManager.language.value)
+}

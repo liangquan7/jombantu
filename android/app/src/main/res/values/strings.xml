@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">JomBantu</string>
+    <string name="accessibility_service_description">JomBantu reads on-screen text to guide you step by step, translate screens, and protect your privacy. It never reads banking or password screens.</string>
+    <string name="overlay_notification_channel">JomBantu Floating Helper</string>
+    <string name="overlay_notification_title">JomBantu helper is running</string>
+    <string name="overlay_notification_text">Tap to reopen JomBantu. The floating helper stays on your screen.</string>
 </resources>

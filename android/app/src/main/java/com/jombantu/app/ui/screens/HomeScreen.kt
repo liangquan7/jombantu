@@ -1,7 +1,10 @@
 package com.jombantu.app.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -49,6 +52,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.jombantu.app.accessibility.ElderAccessibilityService
+import com.jombantu.app.overlay.FloatingOverlayService
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.AppStrings
 import com.jombantu.app.ui.i18n.LanguageManager
@@ -97,6 +102,26 @@ fun HomeScreen(strings: AppStrings) {
             override fun onSpeechFinished() { isSpeaking = false }
             override fun onSpeechFailed() { isSpeaking = false }
         })
+    }
+
+    // Live floating-helper state (service lifecycle) + accessibility connection.
+    val overlayRunning by FloatingOverlayService.runningState.collectAsState()
+    val accessibilityConnected by ElderAccessibilityService.isConnected.collectAsState()
+    val overlayPermissionGranted = Settings.canDrawOverlays(context)
+
+    fun toggleFloatingHelper() {
+        if (overlayRunning) {
+            FloatingOverlayService.stop(context)
+        } else if (!overlayPermissionGranted) {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                )
+            )
+        } else {
+            FloatingOverlayService.start(context)
+        }
     }
 
     fun sendMessage(message: String) {
@@ -166,6 +191,41 @@ fun HomeScreen(strings: AppStrings) {
         }
 
         Spacer(Modifier.height(8.dp))
+
+        // Floating helper master toggle — most prominent action for seniors.
+        SeniorButton(
+            text = if (overlayRunning) strings.stopFloatingHelper else strings.startFloatingHelper,
+            onClick = { toggleFloatingHelper() },
+            containerColor = if (overlayRunning) MaterialTheme.colorScheme.errorContainer
+            else MaterialTheme.colorScheme.secondary,
+            contentColor = if (overlayRunning) MaterialTheme.colorScheme.onErrorContainer
+            else MaterialTheme.colorScheme.onSecondaryContainer
+        )
+        if (overlayRunning) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .background(
+                            color = if (accessibilityConnected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.tertiary,
+                            shape = CircleShape
+                        )
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    text = if (accessibilityConnected) strings.floatingHelperRunning
+                    else strings.guidanceNeedsAccessibility,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (accessibilityConnected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.tertiary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
 
         // Chat conversation list
         LazyColumn(

@@ -44,6 +44,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.collectAsState
+import com.jombantu.app.accessibility.ElderAccessibilityService
 import com.jombantu.app.ui.i18n.AppStrings
 import com.jombantu.app.ui.components.SeniorButton
 
@@ -58,6 +60,14 @@ fun PermissionsScreen(strings: AppStrings) {
         )
     }
     var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var accessibilityEnabledInSettings by remember {
+        mutableStateOf(isAccessibilityServiceEnabledInSettings(context))
+    }
+
+    // Live connection state straight from the service (updates instantly when
+    // the user toggles it in system Settings, no resume needed).
+    val accessibilityConnected by ElderAccessibilityService.isConnected.collectAsState()
+    val accessibilityGranted = accessibilityConnected && accessibilityEnabledInSettings
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -72,6 +82,7 @@ fun PermissionsScreen(strings: AppStrings) {
                 micGranted = ContextCompat.checkSelfPermission(
                     context, Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
+                accessibilityEnabledInSettings = isAccessibilityServiceEnabledInSettings(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -149,10 +160,9 @@ fun PermissionsScreen(strings: AppStrings) {
             icon = { Icon(Icons.Filled.Accessibility, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
             title = strings.stepAccessibility,
             description = strings.stepAccessibilityDesc,
-            granted = false,
+            granted = accessibilityGranted,
             strings = strings,
             actionLabel = strings.openSettings,
-            showGrantedBadge = false,
             onAction = {
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
@@ -160,6 +170,19 @@ fun PermissionsScreen(strings: AppStrings) {
 
         Spacer(Modifier.height(16.dp))
     }
+}
+
+/**
+ * Checks Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES for our component. Used
+ * together with the service's live StateFlow so the badge shows the true state.
+ */
+private fun isAccessibilityServiceEnabledInSettings(context: android.content.Context): Boolean {
+    val expected = "com.jombantu.app/com.jombantu.app.accessibility.ElderAccessibilityService"
+    val enabled = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+    ) ?: return false
+    return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
 }
 
 @Composable

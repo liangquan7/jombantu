@@ -1,0 +1,385 @@
+package com.jombantu.app.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.hardware.HardwareBuffer
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.jombantu.app.model.UiNodeItem
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlin.coroutines.resume
+
+/** Privacy Shield tri-state: ACTIVE (reading), PAUSED (banking/password detected). */
+enum class PrivacyShieldState {
+    ACTIVE,
+    PAUSED
+}
+
+data class ScreenSnapshot(
+    val nodes: List<UiNodeItem>,
+    val packageName: String,
+    val screenSignature: String
+)
+
+/**
+ * System-wide screen reader for guidance and translation.
+ *
+ * Anti-Self-Loop: windows from our own package (floating bubble etc.) and the
+ * SystemUI status bar are strictly ignored, so the app never analyzes itself.
+ *
+ * Privacy Shield: all reading is refused while the foreground package belongs
+ * to a Malaysian banking/e-wallet app or a password field is focused.
+ */
+class ElderAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: ElderAccessibilityService? = null
+            private set
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected
+
+        private const val MAX_NODES = 80
+        private const val MIN_NODE_SIZE = 12
+
+        /** Malaysian banking & e-wallet blocklist for the Privacy Shield. */
+        private val BANKING_PACKAGES = setOf(
+            "com.maybank2u.life",
+            "my.com.tngdigital.ewallet",
+            "com.TouchNGo.ewallet",
+            "com.cimb.octo",
+            "com.cimbclicks.my",
+            "com.pbebank.pbeengage",
+            "com.hongleongconnect.mobile",
+            "com.rhbgroup.rhbmobilebanking",
+            "com.ambank.ambankonline",
+            "com.bankislam.bimbmobile",
+            "com.shopee.my"
+        )
+
+        /** Screens belonging to these are pure noise for reading purposes. */
+        private val NOISE_PACKAGES = setOf("com.android.systemui")
+
+        fun isBankingPackage(packageName: String): Boolean =
+            packageName in BANKING_PACKAGES
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val callbackExecutor: Executor = Executor { runnable -> mainHandler.post(runnable) }
+
+    /** Timestamp of the latest consumable window event (debounce input). */
+    @Volatile
+    var lastWindowEventAt: Long = 0L
+        private set
+
+    @Volatile
+    var lastEventPackageName: String? = null
+        private set
+
+    @Volatile
+    var currentShieldState: PrivacyShieldState = PrivacyShieldState.ACTIVE
+        private set
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        _isConnected.value = true
+
+        serviceInfo = serviceInfo?.apply {
+            flags = flags or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        }
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        _isConnected.value = false
+        super.onDestroy()
+    }
+
+    override fun onInterrupt() {
+        // No spoken feedback is emitted by this service itself; VoiceHelper handles TTS.
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val event = event ?: return
+        val pkg = event.packageName?.toString() ?: return
+
+        // Anti-Self-Loop: never react to our own overlay windows or system noise.
+        if (pkg == packageName) return
+        if (pkg in NOISE_PACKAGES) return
+
+        lastWindowEventAt = System.currentTimeMillis()
+        lastEventPackageName = pkg
+
+        val eventType = event.eventType
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
+        ) {
+            refreshShieldState(pkg)
+        }
+    }
+
+    /**
+     * Evaluates the Privacy Shield against the active window: banking package,
+     * focused password field, or a password-entry screen pauses all reading.
+     */
+    private fun refreshShieldState(pkg: String) {
+        val banking = isBankingPackage(pkg)
+        val passwordFocused = findFocusedPasswordNode() != null
+        currentShieldState = if (banking || passwordFocused) {
+            PrivacyShieldState.PAUSED
+        } else {
+            PrivacyShieldState.ACTIVE
+        }
+    }
+
+    private fun findFocusedPasswordNode(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        var found: AccessibilityNodeInfo? = null
+        walkNodeTree(root) { node ->
+            if (found == null && node.isPassword && (node.isFocused || node.isEditable)) {
+                found = node
+            }
+            found == null
+        }
+        return found
+    }
+
+    /**
+     * Extracts the visible UI tree of the active window as numbered [UiNodeItem]s
+     * (ids 1..N, capped at [MAX_NODES]). Clickable parent bounds are inherited by
+     * non-clickable text children sitting inside clickable containers — essential
+     * on Compose/Facebook screens where the TextView itself is not clickable.
+     *
+     * Returns null when the Privacy Shield is active or no window is readable.
+     */
+    fun captureScreenSnapshot(): ScreenSnapshot? {
+        refreshShieldStateIfNeeded()
+        if (currentShieldState == PrivacyShieldState.PAUSED) return null
+
+        val root = rootInActiveWindow ?: return null
+        val rootPkg = root.packageName?.toString() ?: return null
+
+        // Anti-Self-Loop: never extract our own windows.
+        if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return null
+
+        val screenBounds = screenBounds()
+        val collected = mutableListOf<UiNodeItem>()
+        var nextId = 1
+        var passwordFocused = false
+
+        walkNodeTree(root) { node ->
+            if (nextId > MAX_NODES) return@walkNodeTree false
+
+            if (node.isPassword) {
+                if (node.isFocused) passwordFocused = true
+                // Never extract text from password fields, even unfocused ones.
+                return@walkNodeTree true
+            }
+
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString().orEmpty()
+            } else ""
+
+            val label = text.ifBlank { desc }.ifBlank { hintText }
+            if (label.isBlank() && !node.isClickable && !node.isEditable) {
+                return@walkNodeTree true
+            }
+
+            val bounds = Rect().also { node.getBoundsInScreen(it) }
+            if (bounds.width() <= MIN_NODE_SIZE || bounds.height() <= MIN_NODE_SIZE) {
+                return@walkNodeTree true
+            }
+            if (!Rect.intersects(bounds, screenBounds)) return@walkNodeTree true
+
+            // Inherit clickability + bounds from the nearest clickable ancestor so
+            // taps land on the real touch target (Compose/Facebook containers).
+            var effectiveClickable = node.isClickable
+            var effectiveBounds = bounds
+            if (!effectiveClickable && label.isNotBlank()) {
+                var parent = node.parent
+                var hops = 0
+                while (parent != null && hops < 4) {
+                    if (parent.isClickable) {
+                        val pb = Rect().also { parent.getBoundsInScreen(it) }
+                        if (pb.width() > MIN_NODE_SIZE && pb.height() > MIN_NODE_SIZE &&
+                            Rect.intersects(pb, bounds)
+                        ) {
+                            effectiveClickable = true
+                            effectiveBounds = pb
+                        }
+                        break
+                    }
+                    parent = parent.parent
+                    hops++
+                }
+            }
+
+            collected.add(
+                UiNodeItem(
+                    id = nextId,
+                    text = text,
+                    contentDesc = desc,
+                    bounds = effectiveBounds,
+                    clickable = effectiveClickable,
+                    editable = node.isEditable,
+                    isPassword = node.isPassword,
+                    packageName = rootPkg
+                )
+            )
+            nextId++
+            nextId <= MAX_NODES
+        }
+
+        if (passwordFocused) {
+            currentShieldState = PrivacyShieldState.PAUSED
+            return null
+        }
+
+        val visibleTexts = collected.joinToString("|") { it.visibleText }
+        val signature = "${rootPkg.hashCode()}_${visibleTexts.hashCode()}"
+        return ScreenSnapshot(
+            nodes = collected,
+            packageName = rootPkg,
+            screenSignature = signature
+        )
+    }
+
+    private fun refreshShieldStateIfNeeded() {
+        val pkg = lastEventPackageName
+            ?: rootInActiveWindow?.packageName?.toString()
+        if (pkg != null && pkg != packageName && pkg !in NOISE_PACKAGES) {
+            refreshShieldState(pkg)
+        }
+    }
+
+    /**
+     * API 30+ on-demand screenshot. Hides the overlay (130ms), captures,
+     * downscales to max width 720px, JPEG 60%, Base64 (NO_WRAP). The overlay is
+     * restored afterwards in all cases. Returns null on API < 30 or failure
+     * (e.g. FLAG_SECURE screens) — callers must treat null as a graceful skip.
+     */
+    suspend fun captureCompressedScreenshotBase64(
+        hideOverlayFirst: suspend () -> Unit
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        refreshShieldStateIfNeeded()
+        if (currentShieldState == PrivacyShieldState.PAUSED) return null
+
+        val root = rootInActiveWindow
+        val rootPkg = root?.packageName?.toString()
+        if (root == null || rootPkg == null || rootPkg == packageName) return null
+
+        var base64: String? = null
+        try {
+            // Overlay views may only be touched on the main thread.
+            withContext(Dispatchers.Main) { hideOverlayFirst() }
+            delay(130)
+
+            val hardwareBuffer = takeScreenshotOnCallbackExecutor()
+            if (hardwareBuffer != null) {
+                try {
+                    val bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, null)
+                    if (bitmap != null) {
+                        val softwareBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+                        base64 = encodeJpegBase64(softwareBitmap)
+                        runCatching { bitmap.recycle() }
+                    }
+                } finally {
+                    hardwareBuffer.close()
+                }
+            }
+        } catch (e: Exception) {
+            base64 = null
+        }
+        return base64
+    }
+
+    /** Runs AccessibilityService.takeScreenshot (API 30+) and awaits its callback. */
+    private suspend fun takeScreenshotOnCallbackExecutor(): HardwareBuffer? =
+        suspendCancellableCoroutine { cont ->
+            takeScreenshot(
+                android.view.Display.DEFAULT_DISPLAY,
+                callbackExecutor,
+                object : android.accessibilityservice.AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
+                        cont.resume(screenshot.hardwareBuffer)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        cont.resume(null)
+                    }
+                }
+            )
+        }
+
+    private fun encodeJpegBase64(source: Bitmap?): String? {
+        if (source == null) return null
+        val maxWidth = 720
+        val bitmap = if (source.width > maxWidth) {
+            val scaledHeight = (source.height * (maxWidth.toFloat() / source.width)).toInt()
+            Bitmap.createScaledBitmap(source, maxWidth, scaledHeight, true)
+        } else {
+            source
+        }
+        val bytes = ByteArrayOutputStream().use { stream ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 60, stream)
+            stream.toByteArray()
+        }
+        if (bitmap !== source) runCatching { source.recycle() }
+        return if (bytes.isEmpty()) null else Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    private fun screenBounds(): Rect {
+        val metrics = resources.displayMetrics
+        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+    }
+
+    /**
+     * Depth-first walk of the active window tree. Nodes whose package equals our
+     * own package (floating overlays) are pruned entirely. The lambda returns true
+     * to continue into children, false to prune the branch.
+     */
+    private inline fun walkNodeTree(
+        root: AccessibilityNodeInfo,
+        visit: (AccessibilityNodeInfo) -> Boolean
+    ) {
+        val selfPkg = packageName
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(root)
+        var guard = 0
+        while (stack.isNotEmpty() && guard < 1200) {
+            guard++
+            val node = stack.removeLast()
+            val nodePkg = node.packageName?.toString()
+            if (nodePkg != null && nodePkg == selfPkg) {
+                continue
+            }
+            if (visit(node)) {
+                for (i in node.childCount - 1 downTo 0) {
+                    val child = runCatching { node.getChild(i) }.getOrNull()
+                    if (child != null) stack.addLast(child)
+                }
+            }
+        }
+    }
+}
