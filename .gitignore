@@ -1,0 +1,39 @@
+# Secrets & local machine config (NEVER commit API keys!)
+local.properties
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+secrets.properties
+google-services.json
+
+# Android / Gradle build outputs
+.gradle/
+build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# Node / Proxy (e.g. Cloudflare Worker / Vercel)
+node_modules/
+.wrangler/
+.vercel/
+dist/
+
+# OS files
+.DS_Store
+Thumbs.db
