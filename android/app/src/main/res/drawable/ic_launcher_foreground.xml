@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Heart-hands companion mark -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M54,30c-6,-8 -18,-8 -24,0c-5,7 -5,16 0,23l24,26l24,-26c5,-7 5,-16 0,-23c-6,-8 -18,-8 -24,0z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,46m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0"
+        android:fillAlpha="0.0" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:pathData="M44,56c3,4 6,7 10,7c4,0 7,-3 10,-7"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+</vector>

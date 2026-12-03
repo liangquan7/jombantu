@@ -1,0 +1,418 @@
+package com.jombantu.app.ui.screens
+
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import com.jombantu.app.model.GuidanceStatus
+import com.jombantu.app.model.GuidanceStepResult
+import com.jombantu.app.model.TranslationBatchResult
+import com.jombantu.app.model.UiNodeItem
+import com.jombantu.app.ui.i18n.AppStrings
+import com.jombantu.app.ui.i18n.LanguageManager
+import com.jombantu.app.ui.sandbox.SandboxScenario
+import com.jombantu.app.ui.components.SeniorButton
+import com.jombantu.app.voice.VoiceHelper
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+private val RedBox = Color(0xFFDC2626)
+private val ScamRed = Color(0xFFB91C1C)
+
+@Composable
+fun SandboxScreen(strings: AppStrings) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val voiceHelper = remember { VoiceHelper.get(context) }
+    val apiClient = remember { com.jombantu.app.api.IlmuApiClient.get(context) }
+
+    var selectedScenario by remember { mutableStateOf<SandboxScenario>(SandboxScenario.Facebook) }
+    var screenIndex by remember { mutableStateOf(0) }
+    var highlightNodeId by remember { mutableStateOf<Int?>(null) }
+    var spokenInstruction by remember { mutableStateOf<String?>(null) }
+    var scamWarning by remember { mutableStateOf<String?>(null) }
+    var isBusy by remember { mutableStateOf(false) }
+    var isDone by remember { mutableStateOf(false) }
+    var guidanceActive by remember { mutableStateOf(false) }
+    var completedSteps by remember { mutableStateOf(listOf<String>()) }
+    var translationResult by remember { mutableStateOf<TranslationBatchResult?>(null) }
+
+    val screens = selectedScenario.screens()
+    val currentScreen = screens[screenIndex.coerceIn(0, screens.size - 1)]
+
+    fun resetScenario(scenario: SandboxScenario) {
+        selectedScenario = scenario
+        screenIndex = 0
+        highlightNodeId = null
+        spokenInstruction = null
+        scamWarning = null
+        isBusy = false
+        isDone = false
+        guidanceActive = false
+        completedSteps = emptyList()
+        translationResult = null
+    }
+
+    suspend fun requestNextGuidanceStep() {
+        isBusy = true
+        scamWarning = null
+        try {
+            val goal = when (selectedScenario) {
+                SandboxScenario.Facebook -> "Post an update on Facebook"
+                SandboxScenario.Notices -> "Read and understand all notices on this screen"
+                SandboxScenario.SignUp -> "Create a new account"
+            }
+            val result: GuidanceStepResult = apiClient.planNextGuidanceStep(
+                userGoal = goal,
+                previousSteps = completedSteps,
+                nodes = currentScreen.nodes,
+                language = LanguageManager.language.value
+            )
+            when (result.status) {
+                GuidanceStatus.DONE -> {
+                    isDone = true
+                    guidanceActive = false
+                    spokenInstruction = result.spokenInstruction
+                }
+                GuidanceStatus.SCAM_ALERT -> {
+                    scamWarning = result.scamWarning ?: strings.scamWarningTitle
+                    spokenInstruction = result.spokenInstruction
+                    highlightNodeId = result.targetNodeId
+                }
+                GuidanceStatus.PRIVACY_PAUSED -> {
+                    spokenInstruction = strings.privacyPaused
+                    highlightNodeId = null
+                }
+                GuidanceStatus.ERROR -> {
+                    spokenInstruction = strings.errorGeneric
+                }
+                else -> {
+                    guidanceActive = true
+                    highlightNodeId = result.targetNodeId
+                    spokenInstruction = result.spokenInstruction
+                    result.scamWarning?.let { scamWarning = it }
+                }
+            }
+            if (result.spokenInstruction.isNotBlank()) {
+                voiceHelper.speak(result.spokenInstruction, LanguageManager.language.value)
+            }
+        } catch (e: Exception) {
+            spokenInstruction = strings.errorGeneric
+        } finally {
+            isBusy = false
+        }
+    }
+
+    fun onSandboxNodeTapped(node: UiNodeItem) {
+        if (isBusy) return
+        if (highlightNodeId != null && node.id == highlightNodeId && guidanceActive) {
+            completedSteps = completedSteps + currentScreen.stepName
+            highlightNodeId = null
+            if (screenIndex < screens.size - 1) {
+                screenIndex += 1
+                translationResult = null
+                scope.launch { requestNextGuidanceStep() }
+            } else {
+                isDone = true
+                guidanceActive = false
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+    // Scenario selector
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        listOf(
+            SandboxScenario.Facebook to strings.scenarioFacebook,
+            SandboxScenario.Notices to strings.scenarioNotice,
+            SandboxScenario.SignUp to strings.scenarioSignup
+        ).forEach { (scenario, label) ->
+            AssistChip(
+                onClick = { resetScenario(scenario) },
+                label = {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (scenario == selectedScenario) FontWeight.Bold else FontWeight.Normal
+                    )
+                },
+                leadingIcon = if (scenario == selectedScenario) {
+                    { Icon(Icons.Filled.Refresh, contentDescription = null, Modifier.size(18.dp)) }
+                } else null
+            )
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+            .verticalScroll(rememberScrollState())
+    ) {
+        Text(strings.sandboxSubtitle, style = MaterialTheme.typography.bodyMedium)
+
+        Spacer(Modifier.height(10.dp))
+
+        // Scam warning banner
+        scamWarning?.let { warning ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = ScamRed
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(
+                        text = "⚠ ${strings.scamWarningTitle}",
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(warning, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        // Simulated phone screen with overlays
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(380.dp)
+                .border(
+                    width = 2.dp,
+                    color = MaterialTheme.colorScheme.outline,
+                    shape = RoundedCornerShape(18.dp)
+                )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 56.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = "${selectedScenario.title} — ${currentScreen.stepName}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(6.dp))
+                currentScreen.nodes.forEach { node ->
+                    SandboxNode(
+                        node = node,
+                        translatedText = translationResult?.items
+                            ?.firstOrNull { it.nodeId == node.id }?.translatedText,
+                        isHighlighted = guidanceActive && node.id == highlightNodeId,
+                        onTap = { onSandboxNodeTapped(node) }
+                    )
+                }
+                if (isDone) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = strings.guidanceDone,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Pulsing spoken instruction banner at the bottom of the simulated screen
+            spokenInstruction?.let { instruction ->
+                if (!isDone && instruction.isNotBlank()) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(8.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xCC0F766E)
+                    ) {
+                        Text(
+                            text = instruction,
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        spokenInstruction?.let {
+            Text(it, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(8.dp))
+        }
+
+        // Action buttons
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SeniorButton(
+                text = strings.translateScreen,
+                onClick = {
+                    if (isBusy) return@SeniorButton
+                    isBusy = true
+                    scope.launch {
+                        try {
+                            translationResult = apiClient.translateNodes(
+                                nodes = currentScreen.nodes,
+                                language = LanguageManager.language.value
+                            )
+                            translationResult?.scamWarning?.let { scamWarning = it }
+                        } catch (e: Exception) {
+                            spokenInstruction = strings.errorGeneric
+                        } finally {
+                            isBusy = false
+                        }
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                containerColor = MaterialTheme.colorScheme.secondary,
+                contentColor = MaterialTheme.colorScheme.onSecondary
+            )
+            SeniorButton(
+                text = strings.guideMe,
+                onClick = {
+                    if (isBusy) return@SeniorButton
+                    isDone = false
+                    scope.launch { requestNextGuidanceStep() }
+                },
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (isBusy) {
+            Spacer(Modifier.height(8.dp))
+            Text(strings.assistantThinking, style = MaterialTheme.typography.bodyMedium)
+        }
+        Spacer(Modifier.height(8.dp))
+        SeniorButton(
+            text = strings.resetScenario,
+            onClick = { resetScenario(selectedScenario) },
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(16.dp))
+    }
+    }
+}
+
+@Composable
+private fun SandboxNode(
+    node: UiNodeItem,
+    translatedText: String?,
+    isHighlighted: Boolean,
+    onTap: () -> Unit
+) {
+    val transition = rememberInfiniteTransition(label = "pulse")
+    val pulse by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+        label = "alpha"
+    )
+    val label = node.visibleText.ifBlank {
+        when {
+            node.isPassword -> "••••••••"
+            node.editable -> "________"
+            else -> node.contentDesc
+        }
+    }
+    val shape = RoundedCornerShape(10.dp)
+    @OptIn(ExperimentalMaterial3Api::class)
+    Surface(
+        onClick = { if (node.clickable || isHighlighted) onTap() },
+        shape = shape,
+        color = if (isHighlighted) MaterialTheme.colorScheme.secondaryContainer
+        else MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .then(
+                if (isHighlighted) {
+                    Modifier
+                        .offset { IntOffset(0, (3 * pulse).roundToInt()) }
+                        .border(width = 4.dp, color = RedBox.copy(alpha = pulse.coerceIn(0.25f, 1f)), shape = shape)
+                } else Modifier
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isHighlighted) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = null,
+                    tint = RedBox,
+                    modifier = Modifier.alpha(0.6f + 0.4f * pulse)
+                )
+                Spacer(Modifier.padding(start = 6.dp))
+            }
+            Column {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                translatedText?.let { translated ->
+                    if (translated != node.visibleText) {
+                        Text(
+                            text = translated,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

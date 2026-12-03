@@ -1,0 +1,534 @@
+package com.jombantu.app.api
+
+import android.content.Context
+import android.util.LruCache
+import com.jombantu.app.BuildConfig
+import com.jombantu.app.model.GuidanceStatus
+import com.jombantu.app.model.GuidanceStepResult
+import com.jombantu.app.model.TranslationBatchResult
+import com.jombantu.app.model.TranslatedItem
+import com.jombantu.app.model.UiNodeItem
+import com.jombantu.app.ui.i18n.AppLanguage
+import com.jombantu.app.ui.i18n.LanguageManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Single shared client for the ILMU multimodal stack. All calls run on Dispatchers.IO.
+ * Settings overrides (proxy URL / custom key) live in SharedPreferences and take priority
+ * over BuildConfig values baked in from local.properties.
+ */
+class IlmuApiClient private constructor(context: Context) {
+
+    companion object {
+        private const val PREFS_NAME = "jombantu_prefs"
+        private const val KEY_BASE_URL = "api_base_url"
+        private const val KEY_API_KEY = "api_api_key"
+
+        private const val MODEL_CHAT = "ilmu-glm-5.3"
+        private const val MODEL_FLASH = "ilmu-glm-5.3-flash"
+        private const val MODEL_VISION = "ilmu-vision-v1.3"
+        private const val MODEL_ASR = "ilmu-asr-v4.2"
+        private const val MODEL_TTS = "ilmu-tts-v2.1"
+        private const val TTS_VOICE = "alloy"
+
+        @Volatile
+        private var instance: IlmuApiClient? = null
+
+        fun get(context: Context): IlmuApiClient =
+            instance ?: synchronized(this) {
+                instance ?: IlmuApiClient(context.applicationContext).also { instance = it }
+            }
+    }
+
+    private val appContext = context.applicationContext
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private val translationCache = LruCache<String, String>(200)
+
+    private val apiBaseUrl: String
+        get() = prefs.getString(KEY_BASE_URL, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: BuildConfig.API_BASE_URL.removeSuffix("/")
+
+    private val apiKey: String
+        get() = prefs.getString(KEY_API_KEY, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: BuildConfig.ILMU_API_KEY
+
+    fun overrideApiConfig(baseUrl: String?, apiKeyOverride: String?) {
+        prefs.edit().apply {
+            if (baseUrl != null) putString(KEY_BASE_URL, baseUrl.trim())
+            if (apiKeyOverride != null) putString(KEY_API_KEY, apiKeyOverride.trim())
+            apply()
+        }
+        translationCache.evictAll()
+    }
+
+    fun currentBaseUrl(): String = apiBaseUrl
+    fun currentApiKey(): String = apiKey
+
+    private fun isDirectIlmuHost(): Boolean =
+        apiBaseUrl.contains("api.ilmu.ai", ignoreCase = true)
+
+    private fun bearerToken(): String {
+        val key = apiKey
+        if (key.isBlank() && isDirectIlmuHost()) {
+            throw IOException("ILMU API key is not configured. Set it in Settings or local.properties.")
+        }
+        return key.ifBlank { "PROXY_MANAGED" }
+    }
+
+    private fun postJson(path: String, jsonBody: String): String {
+        val token = bearerToken()
+        val request = Request.Builder()
+            .url("$apiBaseUrl$path")
+            .header("Authorization", "Bearer $token")
+            .header("Content-Type", "application/json")
+            .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return execute(request)
+    }
+
+    private fun postJsonBytes(path: String, jsonBody: String): ByteArray {
+        val token = bearerToken()
+        val request = Request.Builder()
+            .url("$apiBaseUrl$path")
+            .header("Authorization", "Bearer $token")
+            .header("Content-Type", "application/json")
+            .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            val bytes = response.body?.bytes() ?: ByteArray(0)
+            if (!response.isSuccessful) {
+                val preview = bytes.toString(Charsets.UTF_8).take(300)
+                throw IOException("ILMU API ${response.code}: $preview")
+            }
+            return bytes
+        }
+    }
+
+    private fun execute(request: Request): String {
+        httpClient.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("ILMU API ${response.code}: ${body.take(300)}")
+            }
+            return body
+        }
+    }
+
+    private fun chatRequestBody(model: String, messages: List<Pair<String, String>>): String {
+        val msgArray = JSONArray()
+        messages.forEach { (role, content) ->
+            msgArray.put(JSONObject().put("role", role).put("content", content))
+        }
+        return JSONObject()
+            .put("model", model)
+            .put("messages", msgArray)
+            .put("temperature", 0.4)
+            .toString()
+    }
+
+    private fun extractAssistantContent(rawBody: String): String {
+        val json = JSONObject(rawBody)
+        val choices = json.optJSONArray("choices") ?: return ""
+        if (choices.length() == 0) return ""
+        return choices.getJSONObject(0)
+            .optJSONObject("message")
+            ?.optString("content")
+            .orEmpty()
+    }
+
+    /** Strips ```json ... ``` fences the models sometimes wrap around JSON. */
+    private fun stripCodeFences(text: String): String {
+        var cleaned = text.trim()
+        if (cleaned.startsWith("```")) {
+            cleaned = cleaned.removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+            val endFence = cleaned.lastIndexOf("```")
+            if (endFence >= 0) {
+                cleaned = cleaned.substring(0, endFence)
+            }
+            cleaned = cleaned.trim()
+        }
+        return cleaned
+    }
+
+    suspend fun chatWithCompanion(
+        history: List<Pair<String, String>>,
+        userMessage: String,
+        language: AppLanguage
+    ): String = withContext(Dispatchers.IO) {
+        bearerToken()
+        val systemPrompt = """
+            You are JomBantu (贴心助手), a warm, patient and respectful phone assistant for
+            middle-aged and elderly Malaysians. You speak ${language.aiLanguageName} naturally
+            and understand Manglish/Rojak. Keep answers SHORT (3 sentences or less), concrete,
+            and encouraging — like a kind grandchild guiding a beloved grandparent.
+            If the user asks how to DO something on their phone (post on Facebook, send WhatsApp,
+            top up e-wallet and so on), acknowledge warmly and say you can guide them step by step
+            on the screen when they use the Guide Me button. Never ask for passwords, TAC or OTP codes.
+        """.trimIndent()
+
+        val messages = buildList {
+            add("system" to systemPrompt)
+            history.takeLast(10).forEach { (role, content) ->
+                if (content.isNotBlank() && role in setOf("user", "assistant")) add(role to content)
+            }
+            add("user" to userMessage)
+        }
+
+        val body = chatRequestBody(MODEL_CHAT, messages)
+        val raw = postJson("/chat/completions", body)
+        extractAssistantContent(raw)
+    }
+
+    suspend fun planNextGuidanceStep(
+        userGoal: String,
+        previousSteps: List<String>,
+        nodes: List<UiNodeItem>,
+        language: AppLanguage
+    ): GuidanceStepResult = withContext(Dispatchers.IO) {
+        bearerToken()
+        val nodeList = JSONArray()
+        nodes.forEach { node ->
+            nodeList.put(
+                JSONObject()
+                    .put("id", node.id)
+                    .put("text", node.visibleText)
+                    .put("clickable", node.clickable)
+                    .put("editable", node.editable)
+                    .put("is_password", node.isPassword)
+            )
+        }
+
+        val systemPrompt = """
+            You are the screen-guidance engine of an Android accessibility app for elderly users.
+            You receive a numbered list of UI elements on the current screen and the user's goal.
+            Reply with ONLY a JSON object, no prose, no markdown fences, in this exact schema:
+            {
+              "status": "CONTINUE" | "DONE" | "NEED_VISION" | "SCAM_ALERT" | "PRIVACY_PAUSED" | "ERROR",
+              "target_node_id": <integer id of the element the user should tap next, or null>,
+              "spoken_instruction": "<one warm sentence in ${language.aiLanguageName} telling the user exactly what to tap>",
+              "short_label": "<2-4 word label in ${language.aiLanguageName} for the highlighted button>",
+              "scam_warning": "<null, or a warning sentence if the screen shows TAC/OTP requests, .apk download links, fake prizes or account-suspended threats>"
+            }
+            Rules:
+            - Choose the single most likely next element to tap toward the goal.
+            - If the goal appears completed, return status DONE.
+            - If text nodes are insufficient to decide (icon-only screen), return NEED_VISION.
+            - If a password field is focused or the screen belongs to a banking app, return PRIVACY_PAUSED.
+            - Never invent node ids that are not in the list.
+            - spoken_instruction must be simple, patient, and respectful for a senior.
+        """.trimIndent()
+
+        val userPrompt = buildString {
+            append("USER GOAL: ").append(userGoal).append('\n')
+            if (previousSteps.isNotEmpty()) {
+                append("STEPS ALREADY COMPLETED:\n")
+                previousSteps.forEachIndexed { i, s -> append(i + 1).append(". ").append(s).append('\n') }
+            }
+            append("SCREEN ELEMENTS:\n").append(nodeList.toString())
+        }
+
+        val body = chatRequestBody(
+            MODEL_FLASH,
+            listOf("system" to systemPrompt, "user" to userPrompt)
+        )
+        val raw = postJson("/chat/completions", body)
+        val content = stripCodeFences(extractAssistantContent(raw))
+        parseGuidanceResult(content)
+    }
+
+    private fun parseGuidanceResult(content: String): GuidanceStepResult {
+        return try {
+            val json = JSONObject(content)
+            val status = when (json.optString("status", "CONTINUE").uppercase()) {
+                "DONE" -> GuidanceStatus.DONE
+                "NEED_VISION" -> GuidanceStatus.NEED_VISION
+                "SCAM_ALERT" -> GuidanceStatus.SCAM_ALERT
+                "PRIVACY_PAUSED" -> GuidanceStatus.PRIVACY_PAUSED
+                "ERROR" -> GuidanceStatus.ERROR
+                else -> GuidanceStatus.CONTINUE
+            }
+            GuidanceStepResult(
+                status = status,
+                targetNodeId = if (json.isNull("target_node_id")) null
+                else json.optInt("target_node_id", -1).let { id -> if (id < 0) null else id },
+                normalizedBox = null,
+                spokenInstruction = json.optString("spoken_instruction", ""),
+                shortLabel = json.optString("short_label", ""),
+                scamWarning = if (json.isNull("scam_warning")) null
+                else json.optString("scam_warning").orNullIfBlank()
+            )
+        } catch (e: Exception) {
+            GuidanceStepResult(
+                status = GuidanceStatus.ERROR,
+                targetNodeId = null,
+                normalizedBox = null,
+                spokenInstruction = "",
+                shortLabel = "",
+                scamWarning = null
+            )
+        }
+    }
+
+    suspend fun planVisionGuidanceStep(
+        userGoal: String,
+        jpegBase64: String,
+        language: AppLanguage
+    ): GuidanceStepResult = withContext(Dispatchers.IO) {
+        bearerToken()
+        val systemPrompt = """
+            You are the visual screen-guidance engine of an Android app for elderly users.
+            You receive a screenshot of the current phone screen and the user's goal.
+            Reply with ONLY a JSON object, no prose, no markdown fences, in this exact schema:
+            {
+              "status": "CONTINUE" | "DONE" | "SCAM_ALERT" | "PRIVACY_PAUSED" | "ERROR",
+              "box": [ymin, xmin, ymax, xmax] (integers 0..1000, normalized screen coordinates
+                       of the button the user should tap next, or null),
+              "spoken_instruction": "<one warm sentence in ${language.aiLanguageName} telling the user exactly what to tap>",
+              "short_label": "<2-4 word label in ${language.aiLanguageName}>",
+              "scam_warning": "<null, or a warning sentence if the screen shows scam indicators>"
+            }
+            Rules:
+            - Estimate the bounding box of the single next element to tap toward the goal.
+            - If the goal appears completed, return status DONE with box null.
+            - If the screen shows a password field or a banking app, return PRIVACY_PAUSED.
+            - Never ask for sensitive data. Keep instructions simple and patient.
+        """.trimIndent()
+
+        val userContent = JSONObject()
+            .put("type", "text")
+            .put("text", "USER GOAL: $userGoal")
+        val imageContent = JSONObject()
+            .put("type", "image_url")
+            .put(
+                "image_url",
+                JSONObject().put("url", "data:image/jpeg;base64,$jpegBase64")
+            )
+        val contentArray = JSONArray().put(userContent).put(imageContent)
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
+            .put(JSONObject().put("role", "user").put("content", contentArray))
+
+        val body = JSONObject()
+            .put("model", MODEL_VISION)
+            .put("messages", messages)
+            .put("temperature", 0.2)
+            .toString()
+
+        val raw = postJson("/chat/completions", body)
+        val content = stripCodeFences(extractAssistantContent(raw))
+        parseVisionResult(content)
+    }
+
+    private fun parseVisionResult(content: String): GuidanceStepResult {
+        return try {
+            val json = JSONObject(content)
+            val status = when (json.optString("status", "CONTINUE").uppercase()) {
+                "DONE" -> GuidanceStatus.DONE
+                "SCAM_ALERT" -> GuidanceStatus.SCAM_ALERT
+                "PRIVACY_PAUSED" -> GuidanceStatus.PRIVACY_PAUSED
+                "ERROR" -> GuidanceStatus.ERROR
+                else -> GuidanceStatus.CONTINUE
+            }
+            val box: IntArray? = if (json.isNull("box")) null else runCatching {
+                val arr = json.getJSONArray("box")
+                if (arr.length() == 4) {
+                    intArrayOf(arr.getInt(0), arr.getInt(1), arr.getInt(2), arr.getInt(3))
+                } else null
+            }.getOrNull()
+            GuidanceStepResult(
+                status = status,
+                targetNodeId = null,
+                normalizedBox = box,
+                spokenInstruction = json.optString("spoken_instruction", ""),
+                shortLabel = json.optString("short_label", ""),
+                scamWarning = if (json.isNull("scam_warning")) null
+                else json.optString("scam_warning").orNullIfBlank()
+            )
+        } catch (e: Exception) {
+            GuidanceStepResult(
+                status = GuidanceStatus.ERROR,
+                targetNodeId = null,
+                normalizedBox = null,
+                spokenInstruction = "",
+                shortLabel = "",
+                scamWarning = null
+            )
+        }
+    }
+
+    suspend fun translateNodes(
+        nodes: List<UiNodeItem>,
+        language: AppLanguage
+    ): TranslationBatchResult = withContext(Dispatchers.IO) {
+        bearerToken()
+        val targetName = language.aiLanguageName
+
+        val toTranslate = nodes.filter { it.visibleText.isNotBlank() }
+        val items = mutableListOf<TranslatedItem>()
+        var combinedScamWarning: String? = null
+
+        // Cheap per-node cache hit path first.
+        val misses = mutableListOf<UiNodeItem>()
+        toTranslate.forEach { node ->
+            val cacheKey = "t:${node.visibleText}:$targetName"
+            val cached = translationCache.get(cacheKey)
+            if (cached != null) {
+                items.add(
+                    TranslatedItem(
+                        nodeId = node.id,
+                        originalText = node.visibleText,
+                        translatedText = cached,
+                        bounds = node.bounds
+                    )
+                )
+            } else {
+                misses.add(node)
+            }
+        }
+
+        if (misses.isNotEmpty()) {
+            val payload = JSONArray()
+            misses.forEach { node ->
+                payload.put(
+                    JSONObject()
+                        .put("id", node.id)
+                        .put("text", node.visibleText)
+                )
+            }
+
+            val systemPrompt = """
+                You are the batch screen translator of an Android app for elderly Malaysians.
+                Translate each text into $targetName. Reply with ONLY a JSON object, no markdown:
+                {"translations": [{"id": <same id>, "text": "<translation>"}]}
+                Keep translations natural and short. Preserve numbers, names and currency exactly.
+                Also detect scam indicators anywhere in the input texts: TAC/OTP code requests,
+                .apk download links sent via chat, fake prizes, or account-suspended threats.
+                If found, add: "scam_warning": "<one warning sentence in $targetName>".
+            """.trimIndent()
+
+            val body = chatRequestBody(
+                MODEL_FLASH,
+                listOf("system" to systemPrompt, "user" to payload.toString())
+            )
+            val raw = postJson("/chat/completions", body)
+            val content = stripCodeFences(extractAssistantContent(raw))
+
+            runCatching {
+                val json = JSONObject(content)
+                val translations = json.optJSONArray("translations") ?: JSONArray()
+                val byId = mutableMapOf<Int, String>()
+                for (i in 0 until translations.length()) {
+                    val entry = translations.getJSONObject(i)
+                    byId[entry.optInt("id", -1)] = entry.optString("text", "")
+                }
+                misses.forEach { node ->
+                    val translated = byId[node.id]
+                    if (!translated.isNullOrBlank()) {
+                        translationCache.put("t:${node.visibleText}:$targetName", translated)
+                        items.add(
+                            TranslatedItem(
+                                nodeId = node.id,
+                                originalText = node.visibleText,
+                                translatedText = translated,
+                                bounds = node.bounds
+                            )
+                        )
+                    }
+                }
+                combinedScamWarning = json.optString("scam_warning").orNullIfBlank()
+            }
+        }
+
+        // Local scam-pattern double-check that works even if the model misses it.
+        val localScam = detectLocalScamPatterns(toTranslate.map { it.visibleText })
+        TranslationBatchResult(
+            items = items.sortedBy { it.nodeId },
+            scamWarning = combinedScamWarning ?: localScam
+        )
+    }
+
+    private fun detectLocalScamPatterns(texts: List<String>): String? {
+        val joined = texts.joinToString(" \n ")
+        val scamRegex = Regex(
+            "(\\b(tac|otp)\\b|\\.apk\\b|tahniah!?\\s+anda|congratulations\\s+you\\s+have\\s+won|akaun\\s+anda\\s+telah\\s+disekat|your\\s+account\\s+has\\s+been\\s+suspended|sebutkan\\s+kod|sila\\s+berikan\\s+kod)",
+            RegexOption.IGNORE_CASE
+        )
+        return if (scamRegex.containsMatchIn(joined)) {
+            when (LanguageManager.language.value) {
+                AppLanguage.ZH -> "检测到可疑内容：可能要求您提供验证码或下载不明文件。请勿透露任何验证码！"
+                AppLanguage.BM -> "Kandungan mencurigakan dikesan: mungkin meminta kod TAC/OTP atau muat turun fail .apk. JANGAN berikan mana-mana kod!"
+                AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code or an .apk download. NEVER share any code!"
+            }
+        } else null
+    }
+
+    suspend fun transcribeAudio(audioFile: File): String = withContext(Dispatchers.IO) {
+        val token = bearerToken()
+        val mediaType = "audio/mp4".toMediaType()
+        val filePart = MultipartBody.Part.createFormData(
+            "file",
+            audioFile.name,
+            audioFile.readBytes().toRequestBody(mediaType)
+        )
+        val form = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("model", MODEL_ASR)
+            .addPart(filePart)
+            .build()
+
+        val request = Request.Builder()
+            .url("$apiBaseUrl/audio/transcriptions")
+            .header("Authorization", "Bearer $token")
+            .post(form)
+            .build()
+
+        val raw = execute(request)
+        JSONObject(raw).optString("text", "")
+    }
+
+    suspend fun synthesizeSpeech(text: String): ByteArray = withContext(Dispatchers.IO) {
+        bearerToken()
+        val body = JSONObject()
+            .put("model", MODEL_TTS)
+            .put("input", text)
+            .put("voice", TTS_VOICE)
+            .toString()
+        val bytes = postJsonBytes("/audio/speech", body)
+        if (looksLikeJsonError(bytes)) {
+            throw IOException("ILMU TTS returned an error payload instead of audio/mpeg")
+        }
+        bytes
+    }
+
+    private fun looksLikeJsonError(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return true
+        // audio/mpeg frames start with 0xFF 0xFB/0xFF 0xF3/0xFF 0xF2 or an ID3 tag.
+        val first = bytes[0].toInt() and 0xFF
+        val second = bytes[1].toInt() and 0xFF
+        val isMpegFrame = first == 0xFF && (second and 0xE0) == 0xE0
+        val isId3 = first == 0x49 && second == 0x44 && (bytes[2].toInt() and 0xFF) == 0x33
+        return !(isMpegFrame || isId3)
+    }
+}
+
+private fun String.orNullIfBlank(): String? = if (isBlank()) null else this
