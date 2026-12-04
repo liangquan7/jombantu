@@ -11,9 +11,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-/** Big senior-friendly button: min 56dp height, >=20sp label. */
+/** Big senior-friendly button: min 56dp height, >=18sp label, gentle elevation. */
 @Composable
 fun SeniorButton(
     text: String,
@@ -31,6 +33,10 @@ fun SeniorButton(
             .heightIn(min = 56.dp),
         shape = RoundedCornerShape(16.dp),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+        elevation = ButtonDefaults.buttonElevation(
+            pressedElevation = 4.dp,
+            defaultElevation = 2.dp
+        ),
         colors = ButtonDefaults.buttonColors(
             containerColor = containerColor,
             contentColor = contentColor,
@@ -38,6 +44,12 @@ fun SeniorButton(
             disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
         )
     ) {
-        Text(text = text, style = MaterialTheme.typography.labelLarge)
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
