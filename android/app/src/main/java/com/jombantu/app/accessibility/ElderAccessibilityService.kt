@@ -2,6 +2,7 @@ package com.jombantu.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.hardware.HardwareBuffer
@@ -95,8 +96,32 @@ class ElderAccessibilityService : AccessibilityService() {
             "enter 6-digit pin",
             "masukkan pin 6",
             "kata laluan",
-            "enter your pin"
+            "enter your pin",
+            "enter pin",
+            "6-digit",
+            "输入密码",
+            "支付密码",
+            "交易密码"
         )
+
+        private const val PREFS_NAME = "jombantu_prefs"
+        private const val KEY_ALLOW_BANKING_ASSIST = "allow_banking_redacted_assist"
+
+        /**
+         * User consent flag for the redacted financial-assist mode. Strictly
+         * default OFF: banking apps stay fully blocked until explicitly opted in.
+         */
+        fun isBankingAssistAllowed(context: Context): Boolean =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_ALLOW_BANKING_ASSIST, false)
+
+        fun setBankingAssistAllowed(context: Context, allowed: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ALLOW_BANKING_ASSIST, allowed)
+                .apply()
+            instance?.refreshShieldStateIfNeeded()
+        }
 
         fun isBankingPackage(packageName: String): Boolean {
             if (packageName in BANKING_PACKAGES) return true
@@ -196,9 +221,10 @@ class ElderAccessibilityService : AccessibilityService() {
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             refreshShieldState(pkg)
         } else if (eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
-            // Fast path: banking packages and password-field focus are checked
-            // before any tree walk so a focused PIN field pauses reading instantly.
-            if (isBankingPackage(pkg)) {
+            // Fast path: banking packages (when not opted in) and password-field
+            // focus are checked before any tree walk so a focused PIN field
+            // pauses reading instantly.
+            if (isBankingPackage(pkg) && !isBankingAssistAllowed(this)) {
                 currentShieldState = PrivacyShieldState.PAUSED
             } else if (event.source?.isPassword == true || findFocusedPasswordNode() != null) {
                 currentShieldState = PrivacyShieldState.PAUSED
@@ -213,9 +239,9 @@ class ElderAccessibilityService : AccessibilityService() {
      * focused password field, or a password-entry screen pauses all reading.
      */
     private fun refreshShieldState(pkg: String) {
-        val banking = isBankingPackage(pkg)
+        val bankingBlocked = isBankingPackage(pkg) && !isBankingAssistAllowed(this)
         val passwordFocused = findFocusedPasswordNode() != null
-        currentShieldState = if (banking || passwordFocused) {
+        currentShieldState = if (bankingBlocked || passwordFocused) {
             PrivacyShieldState.PAUSED
         } else {
             PrivacyShieldState.ACTIVE
@@ -252,11 +278,15 @@ class ElderAccessibilityService : AccessibilityService() {
         // Anti-Self-Loop: never extract our own windows.
         if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return null
 
-        // Consistent with the screenshot gate: banking windows are never read.
-        if (isBankingPackage(rootPkg)) {
+        // Banking windows are fully blocked unless the user explicitly opted in
+        // to the redacted financial-assist mode (still never screenshotted).
+        val isBanking = isBankingPackage(rootPkg)
+        if (isBanking && !isBankingAssistAllowed(this)) {
             currentShieldState = PrivacyShieldState.PAUSED
             return null
         }
+
+        val scrubText: (String) -> String = if (isBanking) Redactor::scrubFinancial else Redactor::scrub
 
         val screenBounds = screenBounds()
         val collected = mutableListOf<UiNodeItem>()
@@ -284,8 +314,8 @@ class ElderAccessibilityService : AccessibilityService() {
                 // Typed user input NEVER leaves the device: only whether the
                 // field is filled, so guidance can still say "type here".
                 val safeText = ""
-                val safeDesc = Redactor.scrub(node.contentDescription?.toString().orEmpty())
-                val safeHint = Redactor.scrub(hintText)
+                val safeDesc = scrubText(node.contentDescription?.toString().orEmpty())
+                val safeHint = scrubText(hintText)
                 val label = safeText.ifBlank { safeDesc }.ifBlank { safeHint }
                 if (label.isBlank() && !node.isClickable) {
                     return@walkNodeTree true
@@ -312,8 +342,8 @@ class ElderAccessibilityService : AccessibilityService() {
                 return@walkNodeTree nextId <= MAX_NODES
             }
 
-            val text = Redactor.scrub(rawText)
-            val desc = Redactor.scrub(node.contentDescription?.toString().orEmpty())
+            val text = scrubText(rawText)
+            val desc = scrubText(node.contentDescription?.toString().orEmpty())
 
             val label = text.ifBlank { desc }.ifBlank { hintText }
             if (label.isBlank() && !node.isClickable) {
@@ -405,8 +435,15 @@ class ElderAccessibilityService : AccessibilityService() {
         val rootPkg = root.packageName?.toString()
         if (rootPkg.isNullOrBlank()) return false
         if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return false
+
+        // HARD GUARDRAIL: screenshots are NEVER allowed inside banking/e-wallet
+        // apps, even when the user opted into redacted assist. When opted in,
+        // return false cleanly so the Vision fallback is skipped without
+        // falsely pausing the (redacted) UI-tree guidance.
         if (isBankingPackage(rootPkg)) {
-            currentShieldState = PrivacyShieldState.PAUSED
+            if (!isBankingAssistAllowed(this)) {
+                currentShieldState = PrivacyShieldState.PAUSED
+            }
             return false
         }
         if (findFocusedPasswordNode() != null) {

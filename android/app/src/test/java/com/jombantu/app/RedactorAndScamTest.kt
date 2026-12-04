@@ -41,6 +41,22 @@ class RedactorAndScamTest {
     }
 
     @Test
+    fun scrubFinancialMasksBalancesPhonesAndEmailsWhileKeepingUiButtons() {
+        val out = Redactor.scrubFinancial(
+            "Baki RM 358.10 • 012-345 6789 • ahma@mail.com • GOfinance • 账单 • RM1,250.00"
+        )
+        assertFalse("Balance leaked: $out", out.contains("358.10"))
+        assertFalse("Balance leaked: $out", out.contains("1,250.00"))
+        assertFalse("Phone leaked: $out", out.contains("012-345 6789"))
+        assertFalse("Email leaked: $out", out.contains("ahma@mail.com"))
+        assertTrue("Expected [RM] marker: $out", out.contains("[RM]"))
+        assertTrue("Expected [PHONE] marker: $out", out.contains("[PHONE]"))
+        assertTrue("Expected [EMAIL] marker: $out", out.contains("[EMAIL]"))
+        assertTrue("UI button lost: $out", out.contains("GOfinance"))
+        assertTrue("UI button lost: $out", out.contains("账单"))
+    }
+
+    @Test
     fun needsTranslationSkipsNoiseAndSameLanguage() {
         assertFalse(IlmuApiClient.needsTranslation("14:30", AppLanguage.ZH))
         assertFalse(IlmuApiClient.needsTranslation("85%", AppLanguage.ZH))

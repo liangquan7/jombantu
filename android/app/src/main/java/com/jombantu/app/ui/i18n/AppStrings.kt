@@ -210,7 +210,15 @@ data class AppStrings(
     // --- Restricted Settings manual guide ---
     val restrictedGuideLine1: String,
     val restrictedGuideLine2: String,
-    val restrictedGuideLine3: String
+    val restrictedGuideLine3: String,
+    // --- Redacted Banking / E-Wallet Assist opt-in ---
+    val bankingAssistTitle: String,
+    val bankingAssistDescOff: String,
+    val bankingAssistDescOn: String,
+    val bankingAssistDialogTitle: String,
+    val bankingAssistDialogBody: String,
+    val bankingAssistConfirm: String,
+    val bankingAssistCancel: String
 )
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {
@@ -362,7 +370,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         stepAutofillDesc = "让 JomBantu 在登录页自动填入已保存的密码",
         restrictedGuideLine1 = "1. 打开「应用」→ 找到 JomBantu",
         restrictedGuideLine2 = "2. 点右上角 ⋮ → 选择「允许受限设置」",
-        restrictedGuideLine3 = "3. 返回这里，继续第 4 步（用 USB/ADB 安装的无需此步，可直接跳到第 4 步）"
+        restrictedGuideLine3 = "3. 返回这里，继续第 4 步（用 USB/ADB 安装的无需此步，可直接跳到第 4 步）",
+        bankingAssistTitle = "金融/电子钱包脱敏指导",
+        bankingAssistDescOff = "默认已开启严格屏蔽：进入银行或 TNG 等电子钱包时完全暂停读取。开启后可在脱敏保护下指导账单、扫码、转账按钮位置。",
+        bankingAssistDescOn = "已开启安全脱敏模式：仅读取按钮名称；余额(RM)/手机号/IC/卡号自动脱敏；严禁截图；遇到密码、6位PIN或Secure2u仍100%自动暂停。",
+        bankingAssistDialogTitle = "开启金融/电子钱包脱敏指导？",
+        bankingAssistDialogBody = "开启后，JomBantu 可在 Touch 'n Go、银行等应用里帮您找按钮和翻译菜单，但始终强制执行 4 项安全底线：\n\n1. 自动隐藏余额(RM)、手机号、邮箱、身份证、验证码与长账号，仅上传按钮文字。\n2. 您在输入框打的字绝不上传。\n3. 金融应用内永远禁止截图。\n4. 遇到密码框、6位 PIN 或 Secure2u 确认页仍 100% 立即暂停。\n\n您随时可在此关闭。",
+        bankingAssistConfirm = "同意并开启",
+        bankingAssistCancel = "保持严格屏蔽"
     )
 
     AppLanguage.BM -> AppStrings(
@@ -513,7 +528,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         stepAutofillDesc = "Benarkan JomBantu mengisi kata laluan tersimpan pada halaman log masuk",
         restrictedGuideLine1 = "1. Buka \"Apl\" → cari JomBantu",
         restrictedGuideLine2 = "2. Tekan ⋮ (kanan atas) → \"Benarkan tetapan terhad\"",
-        restrictedGuideLine3 = "3. Kembali ke sini, kemudian teruskan ke Langkah 4 (pasangan USB/ADB boleh terus ke Langkah 4)"
+        restrictedGuideLine3 = "3. Kembali ke sini, kemudian teruskan ke Langkah 4 (pasangan USB/ADB boleh terus ke Langkah 4)",
+        bankingAssistTitle = "Bantuan Terlindung e-Dompet / Bank",
+        bankingAssistDescOff = "Sekatan ketat aktif secara lalai: pembacaan dihentikan dalam aplikasi bank & e-dompet. Aktifkan untuk panduan berlabel terlindung (bil, imbas QR).",
+        bankingAssistDescOn = "Mod terlindung AKTIF: hanya label butang dibaca; baki(RM)/telefon/IC/akaun ditapis; tiada tangkapan skrin; skrin kata laluan/PIN/Secure2u kekal 100% disekat.",
+        bankingAssistDialogTitle = "Aktifkan Bantuan Terlindung e-Dompet?",
+        bankingAssistDialogBody = "JomBantu boleh membantu mencari butang dalam Touch 'n Go atau aplikasi bank dengan 4 perlindungan wajib:\n\n1. Baki (RM), nombor telefon, e-mel, IC, TAC & nombor akaun ditapis automatik pada peranti.\n2. Teks yang anda taip tidak pernah dihantar.\n3. Tiada tangkapan skrin dibenarkan dalam aplikasi kewangan.\n4. Skrin kata laluan, PIN 6 digit & Secure2u kekal 100% disekat.\n\nAnda boleh matikan bila-bila masa.",
+        bankingAssistConfirm = "Setuju & Aktifkan",
+        bankingAssistCancel = "Kekal Sekatan Ketat"
     )
 
     AppLanguage.EN -> AppStrings(
@@ -664,6 +686,13 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         stepAutofillDesc = "Let JomBantu fill in your saved passwords on login screens",
         restrictedGuideLine1 = "1. Open Apps → find JomBantu",
         restrictedGuideLine2 = "2. Tap ⋮ (top right) → \"Allow restricted settings\"",
-        restrictedGuideLine3 = "3. Come back here, then continue to Step 4 (USB/ADB installs can skip straight to Step 4)"
+        restrictedGuideLine3 = "3. Come back here, then continue to Step 4 (USB/ADB installs can skip straight to Step 4)",
+        bankingAssistTitle = "Redacted E-Wallet / Banking Assist",
+        bankingAssistDescOff = "Strict block is ON by default in banking & e-wallet apps. Enable to allow redacted UI-button guidance (bills, QR scan, reload) with strict guardrails.",
+        bankingAssistDescOn = "Redacted Assist ON: UI buttons only; balances (RM), phone, IC & accounts scrubbed; zero screenshots; password, 6-digit PIN & Secure2u screens stay 100% blocked.",
+        bankingAssistDialogTitle = "Enable Redacted Banking Assist?",
+        bankingAssistDialogBody = "JomBantu can guide you through buttons in Touch 'n Go and banking apps with 4 permanent guardrails:\n\n1. Balances (RM), phone numbers, emails, NRIC, TAC & account numbers are masked on-device.\n2. Typed input fields are never uploaded.\n3. Zero screenshots are ever taken in financial apps.\n4. Password fields, 6-digit PIN & Secure2u screens remain 100% blocked.\n\nYou can turn this off anytime.",
+        bankingAssistConfirm = "Agree & Enable",
+        bankingAssistCancel = "Keep Strict Block"
     )
 }

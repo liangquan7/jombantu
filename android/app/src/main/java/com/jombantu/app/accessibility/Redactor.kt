@@ -29,6 +29,22 @@ object Redactor {
      */
     private val LONG_NUMBER = Regex("\\b(?:\\d[ -]?){9,19}\\b")
 
+    /** Currency amounts / balances, e.g. "RM 358.10", "MYR1,250.00", "50.20 RM". */
+    private val CURRENCY_PREFIX = Regex(
+        "(?i)\\b(?:RM|MYR|USD|SGD)\\s?\\d[\\d,]*(?:\\.\\d{1,2})?\\b"
+    )
+
+    private val CURRENCY_SUFFIX = Regex(
+        "(?i)\\b\\d[\\d,]*(?:\\.\\d{1,2})?\\s?(?:RM|MYR)\\b"
+    )
+
+    /** Malaysian / international phone numbers, e.g. "012-345 6789", "+60 12-345 6789". */
+    private val PHONE = Regex(
+        "(?<!\\d)(?:\\+?60|01)[ -]?\\d{1,2}[ -]?\\d{3,4}[ -]?\\d{3,4}(?!\\d)"
+    )
+
+    private val EMAIL = Regex("\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b")
+
     fun scrub(raw: String): String {
         if (raw.isBlank()) return raw
         var out = NRIC.replace(raw, "[IC]")
@@ -45,5 +61,21 @@ object Redactor {
             if (digitCount >= 9) "[NUM]" else m.value
         }
         return out
+    }
+
+    /**
+     * Financial-assist redaction for opted-in banking screens: everything [scrub]
+     * masks, plus balances (RM), phone numbers and email addresses. UI button
+     * labels ("GOfinance", "账单", "Scan", "Transfer") stay readable so guidance
+     * can still locate them. Phone/email/currency run before the generic pass so
+     * they get their specific tags instead of the generic [NUM] mask.
+     */
+    fun scrubFinancial(raw: String): String {
+        if (raw.isBlank()) return raw
+        var out = CURRENCY_PREFIX.replace(raw, "[RM]")
+        out = CURRENCY_SUFFIX.replace(out, "[RM]")
+        out = PHONE.replace(out, "[PHONE]")
+        out = EMAIL.replace(out, "[EMAIL]")
+        return scrub(out)
     }
 }

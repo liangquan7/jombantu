@@ -36,8 +36,12 @@ Millions of middle-aged and elderly Malaysians use smartphones daily yet struggl
 
 ### C. Malaysian Banking, PII Redaction & Password Privacy Shield ("Eyes Closed" Mode)
 - Automatically detects Malaysian financial apps (**Maybank MAE, Touch 'n Go eWallet, CIMB Octo, Public Bank, Hong Leong Connect, RHB, AmBank, Bank Islam, Boost, DuitNow**, etc.), browser Secure2u/PIN prompts, and any focused password input (`isPassword == true`).
-- **On-Device PII Redaction (`Redactor.kt`)**: Masks Malaysian NRIC (`[IC]`), TAC/OTP codes (`••••`), and 9–19 digit account/card numbers (`[NUM]`) before any screen text is sent to the cloud. Typed text inside editable input fields (`isEditable == true`) is **never** exported (only a boolean `filled` indicator is sent), and a trilingual **First-Launch Privacy Consent** dialog explains this clearly upfront.
-- Double-checks live active window state both before hiding overlays and immediately prior to API 30+ screenshot capture to prevent mid-transition privacy races; refuses all reads and announces once when Privacy Shield is active.
+- **Safe-by-Default + Optional Redacted Financial Assist Mode**: Banking & e-wallet apps are **strictly blocked by default**. Seniors who want UI-button guidance inside Touch 'n Go or banking apps (e.g., finding *Bills*, *Scan*, *BUDI MADANI*, or *Reload*) can explicitly opt in via a confirmation dialog in **Setup (设置)**. Even when enabled, **4 permanent guardrails remain locked ON**:
+  1. **Financial-Grade On-Device Redaction (`Redactor.scrubFinancial`)**: Automatically strips balances/currency amounts (`[RM]`), phone numbers (`[PHONE]`), emails (`[EMAIL]`), Malaysian NRIC (`[IC]`), TAC/OTP codes (`••••`), and 9–19 digit account/card numbers (`[NUM]`) before anything leaves the device.
+  2. **Typed Inputs Never Leave the Device**: Editable input fields (`isEditable == true`) never export text (only a boolean `filled` indicator).
+  3. **Zero Screenshots in Financial Apps**: API 30+ screen capture stays 100% disabled inside banking/e-wallet packages (UI-tree buttons only).
+  4. **Permanent Password/PIN/Secure2u Block**: Focused password fields, 6-digit PIN screens, and Secure2u approval screens remain 100% blocked at all times.
+- A trilingual **First-Launch Privacy Consent** dialog explains cloud screen-text redaction and the 100% offline vault upfront; double-checks live active window state before hiding overlays and immediately prior to API 30+ screenshot capture to prevent mid-transition privacy races.
 
 ### D. 100% Offline Hardware-Encrypted Password Assistant (Zero Cloud)
 - **Dual-Mode Account Registration Support**:

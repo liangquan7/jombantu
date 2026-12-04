@@ -25,22 +25,25 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PictureInPicture
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -74,6 +77,10 @@ fun PermissionsScreen(strings: AppStrings) {
     ) { granted -> micGranted = granted }
 
     var autofillEnabled by remember { mutableStateOf(isJomBantuTheAutofillProvider(context)) }
+    var bankingAssistEnabled by remember {
+        mutableStateOf(ElderAccessibilityService.isBankingAssistAllowed(context))
+    }
+    var showBankingAssistDialog by remember { mutableStateOf(false) }
 
     // Re-check live states whenever we come back from a system Settings page.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -191,6 +198,41 @@ fun PermissionsScreen(strings: AppStrings) {
             }
         )
 
+        PrivacyShieldSettingsCard(
+            strings = strings,
+            enabled = bankingAssistEnabled,
+            onToggle = { turnOn ->
+                if (turnOn) {
+                    showBankingAssistDialog = true
+                } else {
+                    ElderAccessibilityService.setBankingAssistAllowed(context, false)
+                    bankingAssistEnabled = false
+                }
+            }
+        )
+
+        if (showBankingAssistDialog) {
+            AlertDialog(
+                onDismissRequest = { showBankingAssistDialog = false },
+                title = { Text(strings.bankingAssistDialogTitle) },
+                text = { Text(strings.bankingAssistDialogBody) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        ElderAccessibilityService.setBankingAssistAllowed(context, true)
+                        bankingAssistEnabled = true
+                        showBankingAssistDialog = false
+                    }) {
+                        Text(strings.bankingAssistConfirm)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBankingAssistDialog = false }) {
+                        Text(strings.bankingAssistCancel)
+                    }
+                }
+            )
+        }
+
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -214,6 +256,46 @@ private fun isJomBantuTheAutofillProvider(context: android.content.Context): Boo
     val manager = context.getSystemService(android.view.autofill.AutofillManager::class.java)
         ?: return false
     return manager.hasEnabledAutofillServices()
+}
+
+@Composable
+private fun PrivacyShieldSettingsCard(
+    strings: AppStrings,
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+                Spacer(Modifier.padding(8.dp))
+                Text(
+                    strings.bankingAssistTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggle
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = if (enabled) strings.bankingAssistDescOn else strings.bankingAssistDescOff,
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+    }
 }
 
 @Composable
