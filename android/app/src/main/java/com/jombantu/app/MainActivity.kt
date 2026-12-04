@@ -3,6 +3,7 @@ package com.jombantu.app
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,16 +13,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,7 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
@@ -146,32 +151,40 @@ fun JomBantuApp(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = "JomBantu",
                             color = MaterialTheme.colorScheme.onPrimary,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = strings.appTitle,
                             color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
-                            style = MaterialTheme.typography.bodySmall
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(Modifier.width(6.dp))
                     LanguagePillSelector(
                         current = language,
                         onSelected = {
                             LanguageManager.setLanguage(it)
                         }
                     )
-                    Spacer(Modifier.padding(3.dp))
                     IconButton(onClick = { showSettingsDialog = true }) {
                         Icon(
-                            Icons.Filled.Fingerprint,
+                            Icons.Filled.Tune,
                             contentDescription = strings.settings,
                             tint = MaterialTheme.colorScheme.onPrimary
                         )
@@ -239,14 +252,26 @@ private fun LanguagePillSelector(
     current: AppLanguage,
     onSelected: (AppLanguage) -> Unit
 ) {
-    Row {
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         AppLanguage.entries.forEach { lang ->
-            FilterChip(
-                selected = lang == current,
+            val selected = lang == current
+            Surface(
                 onClick = { onSelected(lang) },
-                label = { Text(lang.displayName, style = MaterialTheme.typography.labelMedium) }
-            )
-            Spacer(Modifier.padding(2.dp))
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) MaterialTheme.colorScheme.secondary
+                else MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                border = if (selected) null
+                else BorderStroke(1.dp, MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.4f))
+            ) {
+                Text(
+                    text = lang.displayName,
+                    color = if (selected) MaterialTheme.colorScheme.onSecondary
+                    else MaterialTheme.colorScheme.onPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
         }
     }
 }
