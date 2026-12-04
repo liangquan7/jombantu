@@ -467,6 +467,60 @@ class IlmuApiClient private constructor(context: Context) {
         )
     }
 
+    /**
+     * Explains what the current screen is showing in warm, simple language for an elderly user.
+     * Returns Pair(explanationText, optionalScamWarning).
+     */
+    suspend fun explainScreen(
+        nodes: List<UiNodeItem>,
+        language: AppLanguage
+    ): Pair<String, String?> = withContext(Dispatchers.IO) {
+        bearerToken()
+        val texts = nodes.mapNotNull { it.visibleText.takeIf { t -> t.isNotBlank() } }.distinct().take(60)
+        val systemPrompt = """
+            You are JomBantu (贴心助手), a warm, patient phone companion for elderly Malaysians.
+            Explain clearly in ${language.aiLanguageName} what the current phone screen is showing
+            and what the main buttons or information mean.
+            Keep it concise (2 to 4 short, easy-to-understand sentences, no markdown, no bullet symbols).
+            Do NOT say "Done! You did it!" or act like a multi-step tutorial finished.
+            Just explain the screen directly like a helpful family member.
+        """.trimIndent()
+        val userPrompt = "TEXT ON CURRENT SCREEN:\n" + texts.joinToString("\n")
+        val body = chatRequestBody(MODEL_FLASH, listOf("system" to systemPrompt, "user" to userPrompt))
+        val raw = postJson("/chat/completions", body)
+        val explanation = extractAssistantContent(raw).trim()
+        val localScam = detectLocalScamPatterns(texts)
+        explanation to localScam
+    }
+
+    suspend fun explainScreenVision(
+        jpegBase64: String,
+        language: AppLanguage
+    ): Pair<String, String?> = withContext(Dispatchers.IO) {
+        bearerToken()
+        val systemPrompt = """
+            You are JomBantu (贴心助手), a warm, patient phone companion for elderly Malaysians.
+            Look at this phone screenshot and explain clearly in ${language.aiLanguageName}
+            what is on the screen and what the main options mean in 2 to 4 short, simple sentences.
+            No markdown or bullet points. Do NOT say "Done! You did it!".
+        """.trimIndent()
+        val userContent = JSONObject().put("type", "text").put("text", "Please explain this screen simply.")
+        val imageContent = JSONObject()
+            .put("type", "image_url")
+            .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$jpegBase64"))
+        val contentArray = JSONArray().put(userContent).put(imageContent)
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
+            .put(JSONObject().put("role", "user").put("content", contentArray))
+        val body = JSONObject()
+            .put("model", MODEL_VISION)
+            .put("messages", messages)
+            .put("temperature", 0.3)
+            .toString()
+        val raw = postJson("/chat/completions", body)
+        extractAssistantContent(raw).trim() to null
+    }
+
     private fun detectLocalScamPatterns(texts: List<String>): String? {
         val joined = texts.joinToString(" \n ")
         val scamRegex = Regex(

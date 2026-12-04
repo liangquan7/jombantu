@@ -144,6 +144,96 @@ class GuidanceController(
         }
     }
 
+    /** Explains the current screen directly without entering step-by-step guidance or saying "Done". */
+    fun explainCurrentScreen() {
+        voiceCaptureJob?.cancel()
+        voiceCaptureJob = null
+        scope.launch {
+            stateMutex.withLock {
+                activeGoal = null
+                completedSteps = mutableListOf()
+                stepCount = 0
+                lastScreenSignature = null
+                loopJob?.cancel()
+                loopJob = null
+            }
+            voiceHelper.stopSpeaking()
+            overlay.clearHighlight()
+
+            val strings = currentStrings()
+            val service = ElderAccessibilityService.instance
+            if (service == null) {
+                speak(strings.guidanceNeedsAccessibility)
+                return@launch
+            }
+            if (service.currentShieldState == PrivacyShieldState.PAUSED) {
+                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                speak(strings.privacyPaused)
+                return@launch
+            }
+
+            val loadingText = when (LanguageManager.language.value) {
+                AppLanguage.ZH -> "👀 正在帮您看这个页面…"
+                AppLanguage.BM -> "👀 Sedang meneliti halaman ini…"
+                AppLanguage.EN -> "👀 Reading this screen for you…"
+            }
+            overlay.showBanner(BannerKind.INSTRUCTION, loadingText)
+
+            val snapshot = service.captureScreenSnapshot()
+            if (snapshot == null) {
+                if (service.currentShieldState == PrivacyShieldState.PAUSED) {
+                    overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                    speak(strings.privacyPaused)
+                } else {
+                    overlay.clearBanner()
+                    speak(strings.guidanceNoScreen)
+                }
+                return@launch
+            }
+
+            try {
+                val language = LanguageManager.language.value
+                val meaningful = snapshot.nodes.count { it.visibleText.isNotBlank() }
+                val (explanation, scamWarning) = if (meaningful >= 2) {
+                    apiClient.explainScreen(snapshot.nodes, language)
+                } else {
+                    val shot = service.captureCompressedScreenshotBase64 { overlay.hideOverlayForScreenshot() }
+                    overlay.restoreOverlayAfterScreenshot()
+                    if (shot != null) apiClient.explainScreenVision(shot, language)
+                    else apiClient.explainScreen(snapshot.nodes, language)
+                }
+
+                if (scamWarning != null) {
+                    val warnText = "${strings.scamWarningTitle} $scamWarning"
+                    overlay.showBanner(BannerKind.SCAM, warnText)
+                    speak("$warnText $explanation")
+                } else if (explanation.isNotBlank()) {
+                    overlay.showBanner(BannerKind.INSTRUCTION, explanation)
+                    speak(explanation)
+                } else {
+                    overlay.clearBanner()
+                    speak(strings.guidanceNoScreen)
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("JomBantuGuidance", "explainCurrentScreen failed", e)
+                overlay.clearBanner()
+                speak(strings.errorGeneric)
+            }
+        }
+    }
+
+    /** Synchronously cancels any active guidance loop without wiping a newly shown banner. */
+    fun cancelActiveGuidanceOnly() {
+        voiceCaptureJob?.cancel()
+        voiceCaptureJob = null
+        earlyFinishVoiceRequested = false
+        activeGoal = null
+        loopJob?.cancel()
+        loopJob = null
+        voiceHelper.cancelRecording()
+        overlay.clearHighlight()
+    }
+
     /** Clears all guidance visuals and stops the active loop. */
     fun stopGuidance(showNotice: Boolean = true) {
         voiceCaptureJob?.cancel()
@@ -412,18 +502,26 @@ class GuidanceController(
 
     private suspend fun finishGuidance(reachedLimit: Boolean, message: String? = null) {
         val strings = currentStrings()
+        val hadSteps = stepCount > 0
         stateMutex.withLock {
             activeGoal = null
             loopJob?.cancel()
             loopJob = null
         }
         overlay.clearHighlight()
-        val spoken = when {
-            message?.isNotBlank() == true -> "${strings.guidanceDone} $message"
+        val cleanMsg = message?.trim().orEmpty()
+        val bannerText = when {
+            cleanMsg.isNotBlank() -> cleanMsg
             reachedLimit -> strings.guidanceLimitReached
             else -> strings.guidanceDone
         }
-        overlay.showBanner(BannerKind.INSTRUCTION, strings.guidanceDone)
+        val spoken = when {
+            cleanMsg.isNotBlank() && hadSteps -> "$cleanMsg ${strings.guidanceDone}"
+            cleanMsg.isNotBlank() -> cleanMsg
+            reachedLimit -> strings.guidanceLimitReached
+            else -> strings.guidanceDone
+        }
+        overlay.showBanner(BannerKind.INSTRUCTION, bannerText)
         speak(spoken)
     }
 

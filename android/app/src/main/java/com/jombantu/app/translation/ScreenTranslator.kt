@@ -63,6 +63,14 @@ class ScreenTranslator(
             return
         }
 
+        bridge.clearBanner()
+        val loadingText = when (language) {
+            AppLanguage.ZH -> "🌐 正在翻译当前屏幕…"
+            AppLanguage.BM -> "🌐 Sedang menterjemah skrin…"
+            AppLanguage.EN -> "🌐 Translating this screen…"
+        }
+        bridge.showBanner(BannerKind.INSTRUCTION, loadingText)
+
         val snapshot = service.captureScreenSnapshot()
         if (snapshot == null) {
             when (service.currentShieldState) {
@@ -70,19 +78,17 @@ class ScreenTranslator(
                     bridge.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
                     bridge.speak(strings.privacyPaused)
                 }
-                else -> bridge.speak(strings.translationNoContent)
+                else -> {
+                    bridge.clearBanner()
+                    bridge.speak(strings.translationNoContent)
+                }
             }
             return
         }
 
-        // Signature cache: identical screens never call the API twice.
-        if (snapshot.screenSignature == lastSignature) {
-            return
-        }
-        lastSignature = snapshot.screenSignature
-
         val translatable = snapshot.nodes.filter { it.visibleText.isNotBlank() }
         if (translatable.isEmpty()) {
+            bridge.clearBanner()
             bridge.speak(strings.translationNoContent)
             return
         }
@@ -90,20 +96,28 @@ class ScreenTranslator(
         try {
             val result = apiClient.translateNodes(snapshot.nodes, language)
             if (result.items.isEmpty()) {
+                bridge.clearBanner()
                 bridge.speak(strings.translationNoContent)
                 return
             }
             bridge.showTranslations(result.items)
-            val count = result.items.size
-            val spoken = strings.translationDoneSpoken.format(count)
+            val translatedPreview = result.items
+                .map { it.translatedText.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(4)
+                .joinToString("；")
+                .take(120)
             if (result.scamWarning != null) {
                 val warning = "${strings.scamWarningTitle} ${result.scamWarning}"
                 bridge.showBanner(BannerKind.SCAM, warning)
                 bridge.speak(warning)
             } else {
-                bridge.speak(spoken)
+                bridge.clearBanner()
+                bridge.speak(translatedPreview.ifBlank { strings.translationDoneSpoken.format(result.items.size) })
             }
         } catch (e: Exception) {
+            bridge.clearBanner()
             bridge.speak(strings.translationFailed)
         }
     }

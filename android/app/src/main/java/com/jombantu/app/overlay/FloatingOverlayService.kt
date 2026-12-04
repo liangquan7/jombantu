@@ -419,26 +419,24 @@ class FloatingOverlayService : Service() {
                 setOnClickListener { onClick() }
             }
 
-        // 1. Guide me (voice) + 2 one-tap preset goals
+        // 1. Guide me (voice) & Explain current screen
         panel.addView(actionButton(strings.bubbleGuideMe, Color.parseColor("#FF064E3B")) {
             collapsePanel()
+            highlightView?.clearTranslations()
             serviceScope.launch { startVoiceGuidance() }
-        })
-        panel.addView(spacing(6f, density))
-        panel.addView(actionButton(strings.bubblePresetFacebook, Color.parseColor("#FF0B6E4F")) {
-            collapsePanel()
-            startPresetGuidance(strings.bubblePresetFacebook)
         })
         panel.addView(spacing(6f, density))
         panel.addView(actionButton(strings.bubblePresetExplain, Color.parseColor("#FF0B6E4F")) {
             collapsePanel()
-            startPresetGuidance(strings.bubblePresetExplain)
+            highlightView?.clearTranslations()
+            guidanceController.explainCurrentScreen()
         })
 
         // 2. Translate screen
         panel.addView(spacing(6f, density))
         panel.addView(actionButton(strings.bubbleTranslate, Color.parseColor("#FF0288D1")) {
             collapsePanel()
+            guidanceController.cancelActiveGuidanceOnly()
             serviceScope.launch { screenTranslator.translateCurrentScreen() }
         })
 
@@ -510,19 +508,6 @@ class FloatingOverlayService : Service() {
 
     private fun startVoiceGuidance() {
         guidanceController.startVoiceGoalCapture()
-    }
-
-    private fun startPresetGuidance(presetGoal: String) {
-        // Preset labels are UI strings; map them to language-neutral goals so the
-        // flash model interprets them consistently regardless of UI language.
-        val strings = stringsForCurrentLanguage()
-        val neutralGoal = when (presetGoal) {
-            strings.bubblePresetFacebook -> "Post on Facebook (create and publish a new post)"
-            else -> "Explain what the current screen shows"
-        }
-        serviceScope.launch {
-            guidanceController.startGuidance(neutralGoal)
-        }
     }
 
     /**
