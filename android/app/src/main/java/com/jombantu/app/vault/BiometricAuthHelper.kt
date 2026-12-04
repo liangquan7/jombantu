@@ -24,6 +24,12 @@ object BiometricAuthHelper {
     private const val KEY_PIN_SALT = "vault_pin_salt"
     private const val PBKDF2_ITERATIONS = 60_000
 
+    private const val KEY_PIN_FAILED_ATTEMPTS = "pin_failed_attempts"
+    private const val KEY_PIN_LOCKOUT_UNTIL_MS = "pin_lockout_until_ms"
+    private const val MAX_PIN_ATTEMPTS = 5
+    private const val BASE_LOCKOUT_SEC = 30L
+    private const val MAX_LOCKOUT_SEC = 600L
+
     // ------------------------------------------------------------------
     // Capability checks
     // ------------------------------------------------------------------
@@ -67,7 +73,8 @@ object BiometricAuthHelper {
         subtitle: String,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
-        onUnavailable: () -> Unit
+        onUnavailable: () -> Unit,
+        onCancelled: () -> Unit = {}
     ) {
         val biometricManager = BiometricManager.from(activity)
 
@@ -116,10 +123,11 @@ object BiometricAuthHelper {
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                        errorCode == BiometricPrompt.ERROR_USER_CANCELED
+                        errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
                     ) {
-                        // User backed out — not a hard failure.
-                        onUnavailable()
+                        // User backed out — keep the vault locked, no fallback prompt.
+                        onCancelled()
                     } else {
                         onError(errString.toString())
                     }
@@ -149,13 +157,51 @@ object BiometricAuthHelper {
     }
 
     fun verifyVaultPin(context: Context, pin: String): Boolean {
+        if (pinLockoutRemainingSec(context) > 0) return false
         val prefs = prefs(context)
         val saltB64 = prefs.getString(KEY_PIN_SALT, null) ?: return false
         val hashB64 = prefs.getString(KEY_PIN_HASH, null) ?: return false
         val salt = android.util.Base64.decode(saltB64, android.util.Base64.NO_WRAP)
         val expected = android.util.Base64.decode(hashB64, android.util.Base64.NO_WRAP)
         val actual = hashPin(pin, salt)
-        return java.security.MessageDigest.isEqual(expected, actual)
+        val ok = java.security.MessageDigest.isEqual(expected, actual)
+        if (ok) {
+            prefs.edit()
+                .putInt(KEY_PIN_FAILED_ATTEMPTS, 0)
+                .putLong(KEY_PIN_LOCKOUT_UNTIL_MS, 0L)
+                .apply()
+        } else {
+            registerFailedPinAttempt(prefs)
+        }
+        return ok
+    }
+
+    /** Seconds remaining in the PIN lockout, or 0 when unlocked. */
+    fun pinLockoutRemainingSec(context: Context): Long {
+        val until = prefs(context).getLong(KEY_PIN_LOCKOUT_UNTIL_MS, 0L)
+        if (until <= 0L) return 0L
+        val remaining = (until - System.currentTimeMillis()) / 1000L
+        return if (remaining > 0L) remaining else 0L
+    }
+
+    // After 5 wrong PINs, exponential backoff: 30s, 60s, 120s, 240s, capped at 600s.
+    private fun registerFailedPinAttempt(prefs: SharedPreferences) {
+        val attempts = prefs.getInt(KEY_PIN_FAILED_ATTEMPTS, 0) + 1
+        if (attempts >= MAX_PIN_ATTEMPTS) {
+            val lockoutSec = minOf(
+                BASE_LOCKOUT_SEC shl (attempts - MAX_PIN_ATTEMPTS),
+                MAX_LOCKOUT_SEC
+            )
+            prefs.edit()
+                .putInt(KEY_PIN_FAILED_ATTEMPTS, attempts)
+                .putLong(
+                    KEY_PIN_LOCKOUT_UNTIL_MS,
+                    System.currentTimeMillis() + lockoutSec * 1000L
+                )
+                .apply()
+        } else {
+            prefs.edit().putInt(KEY_PIN_FAILED_ATTEMPTS, attempts).apply()
+        }
     }
 
     private fun hashPin(pin: String, salt: ByteArray): ByteArray {

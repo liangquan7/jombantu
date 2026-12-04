@@ -198,6 +198,16 @@ class VoiceHelper private constructor(private val context: Context) {
         }
     }
 
+    /**
+     * Speaks via the offline Android TTS only — zero network/ILMU API calls,
+     * used for secrets like spelled-out vault passwords.
+     */
+    fun speakLocalOnly(text: String, language: AppLanguage) {
+        if (text.isBlank()) return
+        stopSpeaking()
+        speakWithAndroidTts(text, language)
+    }
+
     private fun playIlmuAudio(audio: ByteArray, fallbackText: String, language: AppLanguage) {
         val dir = File(context.cacheDir, "tts").apply { mkdirs() }
         val file = File(dir, "speech_${System.currentTimeMillis()}.mp3")

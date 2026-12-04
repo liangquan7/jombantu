@@ -12,17 +12,10 @@ val localProperties = Properties().apply {
     }
 }
 
-// Safety guard: a release APK must never embed a dev API key — release builds
-// are expected to run against the hosted proxy URL with a blank key.
-gradle.taskGraph.whenReady {
-    val isReleaseBuild = allTasks.any {
-        it.name.contains("release", ignoreCase = true) ||
-            (it.name == "assemble" && project.hasProperty("release"))
-    }
-    if (isReleaseBuild && !localProperties.getProperty("ILMU_API_KEY").isNullOrBlank()) {
-        throw GradleException(
-            "Do not embed ILMU_API_KEY in release APKs; leave it blank and use the hosted proxy URL."
-        )
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
     }
 }
 
@@ -32,6 +25,17 @@ android {
         version = release(37)
     }
 
+    if (keystoreProperties.isNotEmpty()) {
+        signingConfigs {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     defaultConfig {
         applicationId = "com.jombantu.app"
         minSdk = 26
@@ -39,19 +43,23 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
+        // Release builds run against the hosted proxy URL with a blank key.
+        buildConfigField("String", "ILMU_API_KEY", "\"\"")
         buildConfigField(
             "String",
             "API_BASE_URL",
             "\"${localProperties.getProperty("API_BASE_URL") ?: "https://jombantu-ilmu.jombantu-cloud.workers.dev/v1"}\""
         )
-        buildConfigField(
-            "String",
-            "ILMU_API_KEY",
-            "\"${localProperties.getProperty("ILMU_API_KEY") ?: ""}\""
-        )
     }
 
     buildTypes {
+        debug {
+            buildConfigField(
+                "String",
+                "ILMU_API_KEY",
+                "\"${localProperties.getProperty("ILMU_API_KEY") ?: ""}\""
+            )
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -59,6 +67,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -91,4 +100,5 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.biometric)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    testImplementation(libs.junit)
 }

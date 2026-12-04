@@ -1,5 +1,6 @@
 package com.jombantu.app
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
@@ -58,12 +59,18 @@ import com.jombantu.app.ui.screens.PermissionsScreen
 import com.jombantu.app.ui.screens.SandboxScreen
 import com.jombantu.app.ui.screens.VaultScreen
 import com.jombantu.app.ui.theme.JomBantuTheme
+import com.jombantu.app.vault.KeystoreVaultRepository
 
 /**
  * AppCompatActivity (a FragmentActivity) so Phase 3's BiometricPrompt works seamlessly
  * alongside the Compose UI.
  */
 class MainActivity : AppCompatActivity() {
+
+    private val vaultAutoLockHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val vaultAutoLockRunnable = Runnable {
+        KeystoreVaultRepository.get(applicationContext).lock()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,8 +82,25 @@ class MainActivity : AppCompatActivity() {
                     vaultQuickGenerate = intent?.getBooleanExtra(EXTRA_VAULT_QUICK_GENERATE, false) == true &&
                         intent?.action == ACTION_OPEN_VAULT
                 )
+                FirstLaunchPrivacyConsentDialog()
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vaultAutoLockHandler.removeCallbacks(vaultAutoLockRunnable)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Lock the vault 60 seconds after the app goes to the background.
+        vaultAutoLockHandler.postDelayed(vaultAutoLockRunnable, 60_000L)
+    }
+
+    override fun onDestroy() {
+        vaultAutoLockHandler.removeCallbacks(vaultAutoLockRunnable)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -276,9 +300,67 @@ private fun LanguagePillSelector(
     }
 }
 
+// ------------------------------------------------------------------
+// First-launch privacy consent (persisted, one-time, trilingual)
+// ------------------------------------------------------------------
+
+private const val CONSENT_PREFS = "jombantu_prefs"
+private const val KEY_PRIVACY_CONSENT = "privacy_consent_accepted"
+
 @Composable
-private fun ApiSettingsDialog(
-    strings: com.jombantu.app.ui.i18n.AppStrings,
+private fun FirstLaunchPrivacyConsentDialog() {
+    val context = LocalContext.current
+    val language by LanguageManager.language.collectAsState()
+    var show by remember { mutableStateOf(!hasPrivacyConsent(context)) }
+
+    if (!show) return
+
+    val (title, body, accept) = when (language) {
+        AppLanguage.ZH -> Triple(
+            "隐私保护说明",
+            "欢迎使用贴心助手 JomBantu！\n\n" +
+                "1️⃣ 当您点击「帮助 / 翻译」时，屏幕上经过脱敏的文字（绝不包含密码、银行应用内容或您输入的文字框）会发送到 YTL ILMU 云端进行 AI 分析。\n" +
+                "2️⃣ 密码箱 100% 只保存在这台手机上，绝不上传任何服务器。",
+            "我明白了，开始使用"
+        )
+        AppLanguage.BM -> Triple(
+            "Penjelasan Privasi",
+            "Selamat datang ke JomBantu!\n\n" +
+                "1️⃣ Apabila anda tekan butang Bantuan / Terjemah, teks skrin yang telah disunting (tidak sekali-kali kata laluan, aplikasi perbankan, atau medan taipan anda) dihantar ke awan YTL ILMU untuk analisis AI.\n" +
+                "2️⃣ Peti Kunci kata laluan 100% disimpan dalam telefon ini sahaja dan tidak dihantar ke mana-mana pelayan.",
+            "Saya faham, mula guna"
+        )
+        AppLanguage.EN -> Triple(
+            "Privacy Notice",
+            "Welcome to JomBantu!\n\n" +
+                "1️⃣ When you tap Help / Translate, redacted screen text (never passwords, banking apps, or anything you type) is sent to YTL ILMU Cloud for AI analysis.\n" +
+                "2️⃣ The Password Vault is 100% offline on this phone and never sent to any server.",
+            "I understand, let's start"
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = { /* consent must be accepted once */ },
+        title = { Text(title, fontWeight = FontWeight.Bold) },
+        text = { Text(body, style = MaterialTheme.typography.bodyMedium) },
+        confirmButton = {
+            TextButton(onClick = {
+                context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(KEY_PRIVACY_CONSENT, true).apply()
+                show = false
+            }) {
+                Text(accept, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    )
+}
+
+private fun hasPrivacyConsent(context: android.content.Context): Boolean =
+    context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
+        .getBoolean(KEY_PRIVACY_CONSENT, false)
+
+@Composable
+private fun ApiSettingsDialog(    strings: com.jombantu.app.ui.i18n.AppStrings,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current

@@ -1,6 +1,7 @@
 package com.jombantu.app.api
 
 import android.content.Context
+import android.util.Log
 import android.util.LruCache
 import com.jombantu.app.BuildConfig
 import com.jombantu.app.model.GuidanceStatus
@@ -10,13 +11,19 @@ import com.jombantu.app.model.TranslatedItem
 import com.jombantu.app.model.UiNodeItem
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -37,10 +44,13 @@ class IlmuApiClient private constructor(context: Context) {
 
         private const val MODEL_CHAT = "ilmu-glm-5.3"
         private const val MODEL_FLASH = "ilmu-glm-5.3-flash"
+        private const val MODEL_MINI = "ilmu-mini-v3.3"
         private const val MODEL_VISION = "ilmu-vision-v1.3"
         private const val MODEL_ASR = "ilmu-asr-v4.2"
         private const val MODEL_TTS = "ilmu-tts-v2.1"
         private const val TTS_VOICE = "alloy"
+
+        private const val TAG = "IlmuApiClient"
 
         @Volatile
         private var instance: IlmuApiClient? = null
@@ -71,12 +81,24 @@ class IlmuApiClient private constructor(context: Context) {
             if (letters.all { it.isDigit() }) return false
 
             val cjkCount = letters.count { it.code in 0x4E00..0x9FFF }
+            val tamilCount = letters.count { it.code in 0x0B80..0x0BFF }
             val latinWord = Regex("[A-Za-z]{3,}").containsMatchIn(letters)
 
             if (target == AppLanguage.ZH) {
                 // Mostly-Chinese text with no meaningful Latin words is already
                 // in the target language — no badge needed.
                 if (cjkCount * 2 >= letters.length && !latinWord) return false
+            }
+            if (target == AppLanguage.EN && cjkCount == 0 && tamilCount == 0) {
+                // Pure ASCII/English text without Malay keywords needs no
+                // translation to English — do not waste tokens on English UI.
+                val malayKeyword = Regex(
+                    "\\b(sila|anda|untuk|dengan|yang|jangan|klik|tekan|masuk|log|daftar|" +
+                        "hantar|simpan|cari|tutup|buka|seterusnya|semak|baiki|" +
+                        "perlu|ingin|boleh|kami|mereka|telah|akan|dari|kepada)\\b",
+                    RegexOption.IGNORE_CASE
+                )
+                if (!malayKeyword.containsMatchIn(letters)) return false
             }
             return true
         }
@@ -91,12 +113,20 @@ class IlmuApiClient private constructor(context: Context) {
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    // Guidance planning must be snappy: the step planner falls back to vision
+    // or voice-only guidance, so 20s read is enough and never hangs the flow.
+    private val guidanceHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
     // TTS must fail fast so VoiceHelper can fall back to offline Android TTS
     // within seconds instead of hanging for the full 90s read timeout.
     private val ttsHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
         .build()
 
     private val translationCache = LruCache<String, String>(200)
@@ -134,7 +164,11 @@ class IlmuApiClient private constructor(context: Context) {
         return key.ifBlank { "PROXY_MANAGED" }
     }
 
-    private fun postJson(path: String, jsonBody: String): String {
+    private suspend fun postJson(
+        path: String,
+        jsonBody: String,
+        client: OkHttpClient = httpClient
+    ): String {
         val token = bearerToken()
         val request = Request.Builder()
             .url("$apiBaseUrl$path")
@@ -142,7 +176,21 @@ class IlmuApiClient private constructor(context: Context) {
             .header("Content-Type", "application/json")
             .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        return execute(request)
+        return execute(request, client)
+    }
+
+    /** Cancellable OkHttp await so caller coroutines can be cancelled cleanly. */
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onResponse(call: Call, response: Response) {
+                cont.resume(response)
+            }
+
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+        })
     }
 
     private fun postJsonBytes(path: String, jsonBody: String, client: OkHttpClient = httpClient): ByteArray {
@@ -163,8 +211,8 @@ class IlmuApiClient private constructor(context: Context) {
         }
     }
 
-    private fun execute(request: Request): String {
-        httpClient.newCall(request).execute().use { response ->
+    private suspend fun execute(request: Request, client: OkHttpClient = httpClient): String {
+        client.newCall(request).await().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw IOException("ILMU API ${response.code}: ${body.take(300)}")
@@ -173,7 +221,11 @@ class IlmuApiClient private constructor(context: Context) {
         }
     }
 
-    private fun chatRequestBody(model: String, messages: List<Pair<String, String>>): String {
+    private fun chatRequestBody(
+        model: String,
+        messages: List<Pair<String, String>>,
+        temperature: Double = 0.4
+    ): String {
         val msgArray = JSONArray()
         messages.forEach { (role, content) ->
             msgArray.put(JSONObject().put("role", role).put("content", content))
@@ -181,7 +233,7 @@ class IlmuApiClient private constructor(context: Context) {
         return JSONObject()
             .put("model", model)
             .put("messages", msgArray)
-            .put("temperature", 0.4)
+            .put("temperature", temperature)
             .toString()
     }
 
@@ -195,8 +247,12 @@ class IlmuApiClient private constructor(context: Context) {
             .orEmpty()
     }
 
-    /** Strips ```json ... ``` fences the models sometimes wrap around JSON. */
-    private fun stripCodeFences(text: String): String {
+    /**
+     * Extracts a JSON object string from model output: strips markdown fences
+     * and slices from the first `{` to the last `}` so stray prose never breaks
+     * the parse.
+     */
+    private fun extractJsonObject(text: String): String {
         var cleaned = text.trim()
         if (cleaned.startsWith("```")) {
             cleaned = cleaned.removePrefix("```json").removePrefix("```JSON").removePrefix("```")
@@ -206,7 +262,22 @@ class IlmuApiClient private constructor(context: Context) {
             }
             cleaned = cleaned.trim()
         }
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start >= 0 && end > start) {
+            return cleaned.substring(start, end + 1)
+        }
         return cleaned
+    }
+
+    /** optString that treats JSON null / blank / "null" / "none" as absent. */
+    private fun JSONObject.optStringOrNull(key: String): String? {
+        if (isNull(key)) return null
+        val value = optString(key, "").trim()
+        if (value.isEmpty()) return null
+        val lower = value.lowercase()
+        if (lower == "null" || lower == "none") return null
+        return value
     }
 
     suspend fun chatWithCompanion(
@@ -288,10 +359,11 @@ class IlmuApiClient private constructor(context: Context) {
 
         val body = chatRequestBody(
             MODEL_FLASH,
-            listOf("system" to systemPrompt, "user" to userPrompt)
+            listOf("system" to systemPrompt, "user" to userPrompt),
+            temperature = 0.15
         )
-        val raw = postJson("/chat/completions", body)
-        val content = stripCodeFences(extractAssistantContent(raw))
+        val raw = postJson("/chat/completions", body, guidanceHttpClient)
+        val content = extractJsonObject(extractAssistantContent(raw))
         parseGuidanceResult(content)
     }
 
@@ -311,12 +383,12 @@ class IlmuApiClient private constructor(context: Context) {
                 targetNodeId = if (json.isNull("target_node_id")) null
                 else json.optInt("target_node_id", -1).let { id -> if (id < 0) null else id },
                 normalizedBox = null,
-                spokenInstruction = json.optString("spoken_instruction", ""),
-                shortLabel = json.optString("short_label", ""),
-                scamWarning = if (json.isNull("scam_warning")) null
-                else json.optString("scam_warning").orNullIfBlank()
+                spokenInstruction = json.optStringOrNull("spoken_instruction").orEmpty(),
+                shortLabel = json.optStringOrNull("short_label").orEmpty(),
+                scamWarning = json.optStringOrNull("scam_warning")
             )
         } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse guidance JSON: ${e.message}")
             GuidanceStepResult(
                 status = GuidanceStatus.ERROR,
                 targetNodeId = null,
@@ -374,7 +446,7 @@ class IlmuApiClient private constructor(context: Context) {
             .toString()
 
         val raw = postJson("/chat/completions", body)
-        val content = stripCodeFences(extractAssistantContent(raw))
+        val content = extractJsonObject(extractAssistantContent(raw))
         parseVisionResult(content)
     }
 
@@ -398,12 +470,12 @@ class IlmuApiClient private constructor(context: Context) {
                 status = status,
                 targetNodeId = null,
                 normalizedBox = box,
-                spokenInstruction = json.optString("spoken_instruction", ""),
-                shortLabel = json.optString("short_label", ""),
-                scamWarning = if (json.isNull("scam_warning")) null
-                else json.optString("scam_warning").orNullIfBlank()
+                spokenInstruction = json.optStringOrNull("spoken_instruction").orEmpty(),
+                shortLabel = json.optStringOrNull("short_label").orEmpty(),
+                scamWarning = json.optStringOrNull("scam_warning")
             )
         } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse vision JSON: ${e.message}")
             GuidanceStepResult(
                 status = GuidanceStatus.ERROR,
                 targetNodeId = null,
@@ -467,36 +539,62 @@ class IlmuApiClient private constructor(context: Context) {
                 If found, add: "scam_warning": "<one warning sentence in $targetName>".
             """.trimIndent()
 
-            val body = chatRequestBody(
-                MODEL_FLASH,
-                listOf("system" to systemPrompt, "user" to payload.toString())
-            )
-            val raw = postJson("/chat/completions", body)
-            val content = stripCodeFences(extractAssistantContent(raw))
+            val messages = listOf("system" to systemPrompt, "user" to payload.toString())
 
-            runCatching {
-                val json = JSONObject(content)
-                val translations = json.optJSONArray("translations") ?: JSONArray()
-                val byId = mutableMapOf<Int, String>()
-                for (i in 0 until translations.length()) {
-                    val entry = translations.getJSONObject(i)
-                    byId[entry.optInt("id", -1)] = entry.optString("text", "")
-                }
-                misses.forEach { node ->
-                    val translated = byId[node.id]
-                    if (!translated.isNullOrBlank()) {
-                        translationCache.put("t:${node.visibleText}:$targetName", translated)
-                        items.add(
-                            TranslatedItem(
-                                nodeId = node.id,
-                                originalText = node.visibleText,
-                                translatedText = translated,
-                                bounds = node.bounds
-                            )
-                        )
+            fun parseBatch(content: String): Boolean {
+                return try {
+                    val json = JSONObject(content)
+                    val translations = json.optJSONArray("translations") ?: JSONArray()
+                    if (translations.length() == 0) return false
+                    val byId = mutableMapOf<Int, String>()
+                    for (i in 0 until translations.length()) {
+                        val entry = translations.getJSONObject(i)
+                        byId[entry.optInt("id", -1)] = entry.optString("text", "")
                     }
+                    // Commit only after the whole payload parsed (no partial items
+                    // duplicated by the fallback run).
+                    val batch = mutableListOf<TranslatedItem>()
+                    misses.forEach { node ->
+                        val translated = byId[node.id]
+                        if (!translated.isNullOrBlank()) {
+                            batch.add(
+                                TranslatedItem(
+                                    nodeId = node.id,
+                                    originalText = node.visibleText,
+                                    translatedText = translated,
+                                    bounds = node.bounds
+                                )
+                            )
+                        }
+                    }
+                    batch.forEach { item ->
+                        translationCache.put("t:${item.originalText}:$targetName", item.translatedText)
+                    }
+                    items.addAll(batch)
+                    combinedScamWarning = json.optStringOrNull("scam_warning")
+                    true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to parse translation JSON: ${e.message}")
+                    false
                 }
-                combinedScamWarning = json.optString("scam_warning").orNullIfBlank()
+            }
+
+            // Cheapest model first; flash handles mini outages or unparseable output.
+            val parsed = runCatching {
+                val raw = postJson(
+                    "/chat/completions",
+                    chatRequestBody(MODEL_MINI, messages),
+                    guidanceHttpClient
+                )
+                parseBatch(extractJsonObject(extractAssistantContent(raw)))
+            }.getOrDefault(false)
+
+            if (!parsed) {
+                val raw = postJson(
+                    "/chat/completions",
+                    chatRequestBody(MODEL_FLASH, messages)
+                )
+                parseBatch(extractJsonObject(extractAssistantContent(raw)))
             }
         }
 
@@ -562,17 +660,55 @@ class IlmuApiClient private constructor(context: Context) {
         extractAssistantContent(raw).trim() to null
     }
 
-    private fun detectLocalScamPatterns(texts: List<String>): String? {
+    /**
+     * Local scam-pattern double-check that works even if the model misses it.
+     * Public (internal) so JVM unit tests can exercise it without the API.
+     *
+     * The TAC/OTP rule requires a request/sharing verb nearby, so a legitimate
+     * bank TAC SMS notification ("Your TAC is 123456") does NOT trigger a scam
+     * warning, while "please send me the TAC" does.
+     */
+    fun detectLocalScamPatterns(texts: List<String>): String? {
         val joined = texts.joinToString(" \n ")
-        val scamRegex = Regex(
-            "(\\b(tac|otp)\\b|\\.apk\\b|tahniah!?\\s+anda|congratulations\\s+you\\s+have\\s+won|akaun\\s+anda\\s+telah\\s+disekat|your\\s+account\\s+has\\s+been\\s+suspended|sebutkan\\s+kod|sila\\s+berikan\\s+kod)",
+
+        // Someone asking the user to SHARE a TAC/OTP/验证码/kod pengesahan.
+        val askCode = Regex(
+            "(?i)\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b[^.\\n]{0,40}\\b(?:tac|otp|验证码|驗證碼|kod(?:\\s+pengesahan)?)\\b" +
+                "|\\b(?:tac|otp|验证码|驗證碼|kod(?:\\s+pengesahan)?)\\b[^.\\n]{0,40}\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b" +
+                "|给我验证码|告诉我验证码|转发验证码|提供验证码"
+        )
+
+        val apkLink = Regex("\\.apk\\b", RegexOption.IGNORE_CASE)
+
+        // Macau-scam impersonation: authority + urgent transfer/arrest/warrant/freeze.
+        val authority = Regex(
+            "\\b(pdrm|lhdn|bank\\s*negara|mahkamah|polis\\s*diraja|inland\\s*revenue)\\b|公安局|法院",
             RegexOption.IGNORE_CASE
         )
-        return if (scamRegex.containsMatchIn(joined)) {
+        val threat = Regex(
+            "\\b(arrest|warrant|freeze|frozen|transfer\\s+(?:now|immediately)|tahanan|waran|sekat|dibekukan|segera)\\b|冻结|通缉|立即转账",
+            RegexOption.IGNORE_CASE
+        )
+
+        // Fake prize / account suspended bait.
+        val bait = Regex(
+            "(congratulations\\s+you\\s+have\\s+won|you\\s+have\\s+won|tahniah!?\\s+anda\\s+menang|menang\\s+hadiah|hadiah\\s+utama|" +
+                "your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended|" +
+                "akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+dibekukan|" +
+                "恭喜中奖|账户被冻结|账号被冻结)",
+            RegexOption.IGNORE_CASE
+        )
+
+        val isScam = askCode.containsMatchIn(joined) ||
+            apkLink.containsMatchIn(joined) ||
+            (authority.containsMatchIn(joined) && threat.containsMatchIn(joined)) ||
+            bait.containsMatchIn(joined)
+
+        return if (isScam) {
             when (LanguageManager.language.value) {
-                AppLanguage.ZH -> "检测到可疑内容：可能要求您提供验证码或下载不明文件。请勿透露任何验证码！"
-                AppLanguage.BM -> "Kandungan mencurigakan dikesan: mungkin meminta kod TAC/OTP atau muat turun fail .apk. JANGAN berikan mana-mana kod!"
-                AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code or an .apk download. NEVER share any code!"
+                AppLanguage.ZH -> "检测到可疑内容：可能要求您提供验证码、转账或下载不明文件。请勿透露任何验证码，谨防诈骗！"
+                AppLanguage.BM -> "Kandungan mencurigakan dikesan: mungkin meminta kod TAC/OTP, pemindahan wang atau muat turun fail .apk. JANGAN berikan mana-mana kod!"
+                AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code, an urgent transfer or an .apk download. NEVER share any code!"
             }
         } else null
     }
@@ -597,7 +733,7 @@ class IlmuApiClient private constructor(context: Context) {
             .post(form)
             .build()
 
-        val raw = execute(request)
+        val raw = execute(request, httpClient)
         JSONObject(raw).optString("text", "")
     }
 
@@ -625,5 +761,3 @@ class IlmuApiClient private constructor(context: Context) {
         return !(isMpegFrame || isId3)
     }
 }
-
-private fun String.orNullIfBlank(): String? = if (isBlank()) null else this

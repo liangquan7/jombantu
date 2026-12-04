@@ -6,9 +6,9 @@ import java.security.SecureRandom
  * Strong yet senior-readable password generator.
  *
  * Entropy (exact):
- *  - [Mode.MEMORABLE]: 3 distinct words from 128 (log2(128·127·126) ≈ 20.9 bits)
- *    + 4 digits from 8 (12 bits) + 2 symbols from 7 ordered (≈ 11.8 bits)
- *    ≈ **44.7 bits** — practical for seniors who may need to hand-type it once.
+ *  - [Mode.MEMORABLE]: 3 distinct words from 128 + 4 digits from 8 + 2 symbols
+ *    from 7 (128 * 127 * 126 * 8^4 * 7^2) ≈ **38.6 bits** — practical for
+ *    seniors who may need to hand-type it once.
  *  - [Mode.RANDOM]: 16 chars from a 63-char alphabet (log2(63^16) ≈ 95.6 bits)
  *    ≈ **95 bits** — recommended whenever Android Autofill types it for you.
  *  - [generateBackupPassphrase]: 4 distinct words from 128 (≈ 27.4 bits) + 4
@@ -46,6 +46,8 @@ object PasswordGenerator {
         "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#\$%&*?"
     private const val RANDOM_LENGTH = 16
     private const val DIGITS = "23456789" // 0 and 1 removed
+    private const val LOWERCASE = "abcdefghjkmnpqrstuvwxyz" // l removed
+    private const val UPPERCASE = "ABCDEFGHJKLMNPQRSTUVWXYZ" // I and O removed
 
     private val SYMBOLS = listOf('!', '@', '#', '$', '%', '&', '*')
 
@@ -97,6 +99,17 @@ object PasswordGenerator {
         for (i in chars.indices) {
             chars[i] = RANDOM_ALPHABET[random.nextInt(RANDOM_ALPHABET.length)]
         }
+        // Guarantee one char from each class in distinct positions so strict
+        // sites never reject the password.
+        val positions = mutableListOf<Int>()
+        while (positions.size < 4) {
+            val p = random.nextInt(RANDOM_LENGTH)
+            if (p !in positions) positions.add(p)
+        }
+        chars[positions[0]] = LOWERCASE[random.nextInt(LOWERCASE.length)]
+        chars[positions[1]] = UPPERCASE[random.nextInt(UPPERCASE.length)]
+        chars[positions[2]] = DIGITS[random.nextInt(DIGITS.length)]
+        chars[positions[3]] = SYMBOLS[random.nextInt(SYMBOLS.size)]
         return String(chars)
     }
 
@@ -109,6 +122,11 @@ object PasswordGenerator {
                 ch == '!' -> "exclamation"
                 ch == '@' -> "at"
                 ch == '#' -> "hash"
+                ch == '$' -> "dollar"
+                ch == '%' -> "percent"
+                ch == '&' -> "and"
+                ch == '*' -> "star"
+                ch == '?' -> "question mark"
                 else -> ch.toString()
             }
         }.joinToString(", ")

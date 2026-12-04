@@ -68,14 +68,43 @@ class ElderAccessibilityService : AccessibilityService() {
             "com.rhbgroup.rhbmobilebanking",
             "com.ambank.ambankonline",
             "com.bankislam.bimbmobile",
-            "com.shopee.my"
+            "my.com.myboost",
+            "com.duitnow"
+        )
+
+        /** Lowercase substrings catching banking apps not in the exact blocklist. */
+        private val BANKING_KEYWORDS = listOf(
+            "bank", "ewallet", "maybank", "cimb", "pbebank",
+            "rhb", "ambank", "hongleong", "bankislam", "tngdigital",
+            "duitnow", "boost"
         )
 
         /** Screens belonging to these are pure noise for reading purposes. */
         private val NOISE_PACKAGES = setOf("com.android.systemui")
 
-        fun isBankingPackage(packageName: String): Boolean =
-            packageName in BANKING_PACKAGES
+        /**
+         * Screen-text markers of banking/PIN entry, so the Privacy Shield also
+         * pauses on mobile-browser banking pages (Secure2u, DuitNow PIN forms).
+         */
+        private val SENSITIVE_TEXT_MARKERS = listOf(
+            "secure2u",
+            "enter 6-digit pin",
+            "masukkan pin 6",
+            "kata laluan",
+            "enter your pin"
+        )
+
+        fun isBankingPackage(packageName: String): Boolean {
+            if (packageName in BANKING_PACKAGES) return true
+            val lower = packageName.lowercase()
+            return BANKING_KEYWORDS.any { lower.contains(it) }
+        }
+
+        fun isSensitiveScreenText(text: String): Boolean {
+            if (text.isBlank()) return false
+            val lower = text.lowercase()
+            return SENSITIVE_TEXT_MARKERS.any { lower.contains(it) }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -129,10 +158,18 @@ class ElderAccessibilityService : AccessibilityService() {
         lastEventPackageName = pkg
 
         val eventType = event.eventType
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
-        ) {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             refreshShieldState(pkg)
+        } else if (eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+            // Fast path: banking packages and password-field focus are checked
+            // before any tree walk so a focused PIN field pauses reading instantly.
+            if (isBankingPackage(pkg)) {
+                currentShieldState = PrivacyShieldState.PAUSED
+            } else if (event.source?.isPassword == true || findFocusedPasswordNode() != null) {
+                currentShieldState = PrivacyShieldState.PAUSED
+            } else {
+                refreshShieldState(pkg)
+            }
         }
     }
 
@@ -180,6 +217,12 @@ class ElderAccessibilityService : AccessibilityService() {
         // Anti-Self-Loop: never extract our own windows.
         if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return null
 
+        // Consistent with the screenshot gate: banking windows are never read.
+        if (isBankingPackage(rootPkg)) {
+            currentShieldState = PrivacyShieldState.PAUSED
+            return null
+        }
+
         val screenBounds = screenBounds()
         val collected = mutableListOf<UiNodeItem>()
         var nextId = 1
@@ -188,20 +231,57 @@ class ElderAccessibilityService : AccessibilityService() {
         walkNodeTree(root) { node ->
             if (nextId > MAX_NODES) return@walkNodeTree false
 
+            // Invisible nodes never reach the model.
+            if (!node.isVisibleToUser) return@walkNodeTree true
+
             if (node.isPassword) {
                 if (node.isFocused) passwordFocused = true
                 // Never extract text from password fields, even unfocused ones.
                 return@walkNodeTree true
             }
 
-            val text = node.text?.toString().orEmpty()
-            val desc = node.contentDescription?.toString().orEmpty()
+            val rawText = node.text?.toString().orEmpty()
             val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 node.hintText?.toString().orEmpty()
             } else ""
 
+            if (node.isEditable) {
+                // Typed user input NEVER leaves the device: only whether the
+                // field is filled, so guidance can still say "type here".
+                val safeText = ""
+                val safeDesc = Redactor.scrub(node.contentDescription?.toString().orEmpty())
+                val safeHint = Redactor.scrub(hintText)
+                val label = safeText.ifBlank { safeDesc }.ifBlank { safeHint }
+                if (label.isBlank() && !node.isClickable) {
+                    return@walkNodeTree true
+                }
+                val bounds = Rect().also { node.getBoundsInScreen(it) }
+                if (bounds.width() <= MIN_NODE_SIZE || bounds.height() <= MIN_NODE_SIZE) {
+                    return@walkNodeTree true
+                }
+                if (!Rect.intersects(bounds, screenBounds)) return@walkNodeTree true
+                collected.add(
+                    UiNodeItem(
+                        id = nextId,
+                        text = safeText,
+                        contentDesc = safeDesc.ifBlank { safeHint },
+                        bounds = bounds,
+                        clickable = node.isClickable,
+                        editable = true,
+                        isPassword = false,
+                        packageName = rootPkg,
+                        filled = rawText.isNotBlank()
+                    )
+                )
+                nextId++
+                return@walkNodeTree nextId <= MAX_NODES
+            }
+
+            val text = Redactor.scrub(rawText)
+            val desc = Redactor.scrub(node.contentDescription?.toString().orEmpty())
+
             val label = text.ifBlank { desc }.ifBlank { hintText }
-            if (label.isBlank() && !node.isClickable && !node.isEditable) {
+            if (label.isBlank() && !node.isClickable) {
                 return@walkNodeTree true
             }
 
@@ -256,6 +336,11 @@ class ElderAccessibilityService : AccessibilityService() {
         }
 
         val visibleTexts = collected.joinToString("|") { it.visibleText }
+        // Browser banking/PIN screens pause the shield even without a banking package.
+        if (isSensitiveScreenText(visibleTexts)) {
+            currentShieldState = PrivacyShieldState.PAUSED
+            return null
+        }
         val signature = "${rootPkg.hashCode()}_${visibleTexts.hashCode()}"
         return ScreenSnapshot(
             nodes = collected,

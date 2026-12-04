@@ -29,16 +29,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -56,7 +57,6 @@ import com.jombantu.app.voice.VoiceHelper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.launch
 
 /**
  * Phase 3 Password Vault UI: locked state (shield + biometric unlock with a
@@ -72,7 +72,6 @@ fun VaultScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
-    val scope = rememberCoroutineScope()
     val vault = remember { KeystoreVaultRepository.get(context) }
     val voiceHelper = remember { VoiceHelper.get(context) }
 
@@ -88,6 +87,15 @@ fun VaultScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<VaultEntry?>(null) }
+    var showResetVaultConfirm by remember { mutableStateOf(false) }
+
+    // Block screenshots/recents previews while vault secrets may be visible.
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val window = (view.context as? FragmentActivity)?.window
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+    }
 
     // Bubble deep-link: pre-filter + quick-generate card for the foreground app.
     var packageFilter by remember { mutableStateOf(initialPackageFilter) }
@@ -119,7 +127,7 @@ fun VaultScreen(
 
     fun tryBiometricUnlock() {
         if (activity == null) {
-            performUnlock()
+            showUnlockError = true
             return
         }
         if (BiometricAuthHelper.canUseBiometrics(context)) {
@@ -129,7 +137,8 @@ fun VaultScreen(
                 subtitle = strings.vaultUnlockSubtitle,
                 onSuccess = { performUnlock() },
                 onError = { showUnlockError = true },
-                onUnavailable = { onBiometricUnavailable() }
+                onUnavailable = { onBiometricUnavailable() },
+                onCancelled = { /* stay locked */ }
             )
         } else {
             onBiometricUnavailable()
@@ -153,6 +162,15 @@ fun VaultScreen(
                 showError = showUnlockError,
                 onUnlock = { tryBiometricUnlock() }
             )
+            if (showUnlockError) {
+                Spacer(Modifier.height(10.dp))
+                SeniorButton(
+                    text = strings.vaultResetCorruptedButton,
+                    onClick = { showResetVaultConfirm = true },
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         } else {
             // Hardware-encryption badge
             Surface(
@@ -228,12 +246,11 @@ fun VaultScreen(
                             )
                         },
                         onSpeak = {
-                            scope.launch {
-                                voiceHelper.speak(
-                                    PasswordGenerator.spellOut(entry.password),
-                                    com.jombantu.app.ui.i18n.LanguageManager.language.value
-                                )
-                            }
+                            // Spell out secrets via offline Android TTS only — never a network TTS.
+                            voiceHelper.speakLocalOnly(
+                                PasswordGenerator.spellOut(entry.password),
+                                com.jombantu.app.ui.i18n.LanguageManager.language.value
+                            )
                         },
                         onDelete = { deleteTarget = entry }
                     )
@@ -303,6 +320,30 @@ fun VaultScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) {
+                    Text(strings.settingsCancel)
+                }
+            }
+        )
+    }
+
+    if (showResetVaultConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetVaultConfirm = false },
+            title = { Text(strings.vaultResetConfirmTitle, fontWeight = FontWeight.Bold) },
+            text = { Text(strings.vaultResetConfirmDesc) },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (vault.resetVaultWithBackup()) {
+                        showResetVaultConfirm = false
+                        isUnlocked = true
+                        showUnlockError = false
+                    }
+                }) {
+                    Text(strings.vaultConfirm, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetVaultConfirm = false }) {
                     Text(strings.settingsCancel)
                 }
             }
@@ -593,7 +634,7 @@ private fun AddVaultEntryDialog(
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text(strings.vaultEntryDialogGenerate, style = MaterialTheme.typography.bodySmall) },
+                    label = { Text("密码 / Kata laluan / Password", style = MaterialTheme.typography.bodySmall) },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
                     singleLine = true
                 )
@@ -689,7 +730,7 @@ private fun QuickGenerateCard(
                     value = pwd,
                     onValueChange = {},
                     readOnly = true,
-                    label = { Text(strings.vaultEntryDialogGenerate, style = MaterialTheme.typography.bodySmall) },
+                    label = { Text("密码 / Kata laluan / Password", style = MaterialTheme.typography.bodySmall) },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -712,13 +753,25 @@ private fun QuickGenerateCard(
                 text = strings.vaultQuickGenerateButton,
                 onClick = {
                     val pwd = PasswordGenerator.generate(PasswordGenerator.Mode.MEMORABLE)
-                    vault.saveOrUpdateEntry(
-                        appLabel = appLabel,
-                        packageName = packageName,
-                        username = "",
-                        password = pwd,
-                        notes = ""
-                    )
+                    val existing = vault.findEntriesForPackage(packageName).firstOrNull()
+                    if (existing != null) {
+                        vault.saveOrUpdateEntry(
+                            appLabel = appLabel,
+                            packageName = packageName,
+                            username = existing.username,
+                            password = pwd,
+                            notes = existing.notes,
+                            existingId = existing.id
+                        )
+                    } else {
+                        vault.saveOrUpdateEntry(
+                            appLabel = appLabel,
+                            packageName = packageName,
+                            username = "",
+                            password = pwd,
+                            notes = ""
+                        )
+                    }
                     generated = pwd
                     android.widget.Toast.makeText(
                         context, strings.vaultQuickSavedToast, android.widget.Toast.LENGTH_SHORT
@@ -970,6 +1023,15 @@ private fun VaultPinEntryDialog(
     val context = LocalContext.current
     var pin by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
+    var lockoutSec by remember { mutableStateOf(BiometricAuthHelper.pinLockoutRemainingSec(context)) }
+
+    // Tick the lockout countdown down so the button re-enables when it expires.
+    LaunchedEffect(lockoutSec) {
+        if (lockoutSec > 0) {
+            kotlinx.coroutines.delay(1000L)
+            lockoutSec = BiometricAuthHelper.pinLockoutRemainingSec(context)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -985,7 +1047,13 @@ private fun VaultPinEntryDialog(
                     textStyle = MaterialTheme.typography.headlineSmall,
                     singleLine = true
                 )
-                if (wrong) {
+                if (lockoutSec > 0) {
+                    Text(
+                        strings.vaultPinLockedOut.format(lockoutSec),
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else if (wrong) {
                     Text(
                         strings.vaultPinWrong,
                         color = MaterialTheme.colorScheme.error,
@@ -996,13 +1064,14 @@ private fun VaultPinEntryDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = pin.length == 4,
+                enabled = pin.length == 4 && lockoutSec <= 0,
                 onClick = {
                     if (BiometricAuthHelper.verifyVaultPin(context, pin)) {
                         onVerified()
                     } else {
                         wrong = true
                         pin = ""
+                        lockoutSec = BiometricAuthHelper.pinLockoutRemainingSec(context)
                     }
                 }
             ) {

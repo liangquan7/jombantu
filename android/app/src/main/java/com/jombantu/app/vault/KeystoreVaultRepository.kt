@@ -28,12 +28,11 @@ data class VaultEntry(
 )
 
 /**
- * 100% offline, hardware-encrypted password vault.
- *
- * The entire credential list is serialized to JSON and encrypted with an
- * AndroidKeyStore AES-256-GCM master key (StrongBox when available), stored in
- * filesDir/vault_encrypted.bin with the IV prepended. This class performs ZERO
- * network calls by design — the vault package never touches the Internet.
+ * 100% offline password vault, encrypted with an AndroidKeyStore AES-256-GCM
+ * master key (TEE hardware-backed; no StrongBox claim unless explicitly
+ * enabled), stored in filesDir/vault_encrypted.bin with the IV prepended.
+ * This class performs ZERO network calls by design — the vault package never
+ * touches the Internet.
  *
  * Offline Encrypted Recovery Backup: exportEncryptedBackup() derives an
  * AES-256-GCM key from a user passphrase via PBKDF2WithHmacSHA256 (120,000
@@ -318,11 +317,31 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     // Persistence
     // ------------------------------------------------------------------
 
+    @Synchronized
     private fun persist(entries: List<VaultEntry>) {
         val plain = serializeEntries(entries).toByteArray(Charsets.UTF_8)
         val blob = encryptWithKey(getOrCreateMasterKey(), plain)
         writeAtomically(blob)
         _entries.value = entries
+    }
+
+    /**
+     * Recovery path for an undecryptable vault: backs up the corrupted file to
+     * `vault.corrupt.<timestamp>.bak`, deletes the active vault file, and
+     * unlocks with an empty vault. Returns true on success.
+     */
+    fun resetVaultWithBackup(): Boolean {
+        if (vaultFile.exists()) {
+            val backup = File(
+                context.filesDir,
+                "vault.corrupt.${System.currentTimeMillis()}.bak"
+            )
+            runCatching { vaultFile.copyTo(backup, overwrite = false) }
+            if (!vaultFile.delete()) return false
+        }
+        _entries.value = emptyList()
+        isUnlocked = true
+        return true
     }
 
     /**

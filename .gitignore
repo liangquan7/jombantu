@@ -1,5 +1,6 @@
 # Secrets & local machine config (NEVER commit API keys!)
 local.properties
+keystore.properties
 .env
 .env.*
 *.jks

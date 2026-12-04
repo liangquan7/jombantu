@@ -10,7 +10,9 @@ data class UiNodeItem(
     val clickable: Boolean,
     val editable: Boolean,
     val isPassword: Boolean,
-    val packageName: String
+    val packageName: String,
+    /** True when an editable node had typed content; the raw text itself is never exported. */
+    val filled: Boolean = false
 ) {
     val visibleText: String
         get() = text.ifBlank { contentDesc }
