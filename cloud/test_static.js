@@ -77,6 +77,7 @@ check("worker rebuilds clean FormData (no raw multipart smuggling)", workerSrc.i
 check("worker health checks key AND upstream", /handleHealth/.test(workerSrc) && workerSrc.includes("configured: keyConfigured") && workerSrc.includes("upstream: upstreamOk") && workerSrc.includes("503"));
 check("worker health probe has 60s cache + 5s timeout", workerSrc.includes("HEALTH_CACHE_MS = 60_000") && workerSrc.includes("AbortSignal.timeout(5000)"));
 check("ui health badge only shows LIVE on ok === true", PORTAL_HTML.includes("j.ok===true") && PORTAL_HTML.includes("Degraded / Demo Fallback"));
+check("footer no longer claims zero personal data collection (honest routing disclosure)", !PORTAL_HTML.includes("Zero personal data is collected") && PORTAL_HTML.includes("demo chat &amp; voice are routed transiently via Cloudflare to YTL ILMU Cloud") && PORTAL_HTML.includes("the Android Password Vault stays 100% offline on-device"));
 
 // ---- Safari compatibility ----
 check("ui wraps play() promise with .catch -> speechSynthesis fallback", PORTAL_HTML.includes("var p=currentAudio.play();") && PORTAL_HTML.includes("if(p&&p.catch)p.catch(function(){fallbackSpeak(text);});"));

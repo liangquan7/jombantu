@@ -346,11 +346,23 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
      * single `vault_corrupted.bak` (overwritten, so backups never accumulate
      * endlessly), deletes the active vault file, and unlocks with an empty
      * vault. Returns true on success.
+     *
+     * The original vault file is only deleted AFTER the backup copy exists,
+     * is fully readable and matches the original byte length — a failed copy
+     * returns false and leaves the vault file untouched (fail closed, never
+     * destroy the only copy).
      */
     fun resetVaultWithBackup(): Boolean {
         if (vaultFile.exists()) {
             val backup = File(context.filesDir, "vault_corrupted.bak")
-            runCatching { vaultFile.copyTo(backup, overwrite = true) }
+            try {
+                vaultFile.copyTo(backup, overwrite = true)
+            } catch (e: Exception) {
+                return false
+            }
+            if (!(backup.exists() && backup.length() == vaultFile.length() && backup.canRead())) {
+                return false
+            }
             if (!vaultFile.delete()) return false
         }
         _entries.value = emptyList()

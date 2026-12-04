@@ -91,9 +91,24 @@ class ScreenTranslator(
             bridge.speak(strings.translationNoContent)
             return
         }
+
+        // Scam check across ALL visible screen text BEFORE the foreign-language
+        // filter: an English scam SMS while the target is EN (or Chinese scam
+        // while target is ZH) must never hide behind "already in your language".
+        val localScam = IlmuApiClient.detectLocalScamPatterns(
+            translatable.map { it.visibleText },
+            language
+        )
+
         val foreignNodes = translatable.filter { needsTranslation(it.visibleText, language) }
         if (foreignNodes.isEmpty()) {
             bridge.showTranslations(emptyList())
+            if (localScam != null) {
+                val warning = "${strings.scamWarningTitle} $localScam"
+                bridge.showBanner(BannerKind.SCAM, warning, false)
+                bridge.speak(warning)
+                return
+            }
             val nothingNeeded = when (language) {
                 AppLanguage.ZH -> "这个页面的文字已经是中文了，不需要翻译。"
                 AppLanguage.BM -> "Teks di halaman ini sudah difahami, tiada terjemahan diperlukan."
@@ -125,6 +140,12 @@ class ScreenTranslator(
 
             if (cleanItems.isEmpty()) {
                 bridge.showTranslations(emptyList())
+                if (localScam != null) {
+                    val warning = "${strings.scamWarningTitle} $localScam"
+                    bridge.showBanner(BannerKind.SCAM, warning, false)
+                    bridge.speak(warning)
+                    return
+                }
                 val nothingNeeded = when (language) {
                     AppLanguage.ZH -> "这个页面的文字已经是中文了，不需要翻译。"
                     AppLanguage.BM -> "Teks di halaman ini sudah difahami, tiada terjemahan diperlukan."
@@ -149,8 +170,11 @@ class ScreenTranslator(
                 .joinToString("\n") { "• ${it.translatedText.trim()}" }
             val summaryText = "$summaryHeader\n$summaryLines"
 
-            if (result.scamWarning != null) {
-                val warning = "${strings.scamWarningTitle} ${result.scamWarning}"
+            // Model scam warning wins; otherwise fall back to the local check
+            // computed over ALL visible text (not just foreign nodes).
+            val finalScam = result.scamWarning ?: localScam
+            if (finalScam != null) {
+                val warning = "${strings.scamWarningTitle} $finalScam"
                 bridge.showBanner(BannerKind.SCAM, "$warning\n\n$summaryText", false)
                 bridge.speak(warning)
             } else {
@@ -165,7 +189,13 @@ class ScreenTranslator(
             }
         } catch (e: Exception) {
             bridge.clearBanner()
-            bridge.speak(strings.translationFailed)
+            if (localScam != null) {
+                val warning = "${strings.scamWarningTitle} $localScam"
+                bridge.showBanner(BannerKind.SCAM, warning, false)
+                bridge.speak(warning)
+            } else {
+                bridge.speak(strings.translationFailed)
+            }
         }
     }
 

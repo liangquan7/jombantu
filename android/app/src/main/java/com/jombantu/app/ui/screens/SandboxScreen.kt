@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,6 +82,10 @@ fun SandboxScreen(strings: AppStrings) {
     var privacyShieldActive by remember { mutableStateOf(false) }
     var offlineFallbackActive by remember { mutableStateOf(false) }
     var fallbackTranslations by remember { mutableStateOf<Map<Int, String>?>(null) }
+    // Epoch + active-job tracking: switching scenarios mid-request cancels the
+    // in-flight call and guards stale writes so results never bleed across.
+    var scenarioEpoch by remember { mutableIntStateOf(0) }
+    var activeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     val screens = selectedScenario.screens()
     val currentScreen = screens[screenIndex.coerceIn(0, screens.size - 1)]
@@ -163,6 +168,9 @@ fun SandboxScreen(strings: AppStrings) {
     }
 
     fun resetScenario(scenario: SandboxScenario) {
+        scenarioEpoch++
+        activeJob?.cancel()
+        activeJob = null
         selectedScenario = scenario
         screenIndex = 0
         highlightNodeId = null
@@ -179,7 +187,8 @@ fun SandboxScreen(strings: AppStrings) {
         fallbackTranslations = null
     }
 
-    suspend fun requestNextGuidanceStep() {
+    suspend fun requestNextGuidanceStep(myEpoch: Int) {
+        if (myEpoch != scenarioEpoch) return
         isBusy = true
         scamWarning = null
         offlineFallbackActive = false
@@ -211,6 +220,7 @@ fun SandboxScreen(strings: AppStrings) {
                 nodes = currentScreen.nodes,
                 language = LanguageManager.language.value
             )
+            if (myEpoch != scenarioEpoch) return
             when (result.status) {
                 GuidanceStatus.DONE -> {
                     isDone = true
@@ -240,9 +250,9 @@ fun SandboxScreen(strings: AppStrings) {
                 voiceHelper.speak(result.spokenInstruction, LanguageManager.language.value)
             }
         } catch (e: Exception) {
-            showFallbackStep()
+            if (myEpoch == scenarioEpoch) showFallbackStep()
         } finally {
-            isBusy = false
+            if (myEpoch == scenarioEpoch) isBusy = false
         }
     }
 
@@ -256,7 +266,8 @@ fun SandboxScreen(strings: AppStrings) {
                 translationResult = null
                 offlineFallbackActive = false
                 fallbackTranslations = null
-                scope.launch { requestNextGuidanceStep() }
+                activeJob?.cancel()
+                activeJob = scope.launch { requestNextGuidanceStep(scenarioEpoch) }
             } else {
                 isDone = true
                 guidanceActive = false
@@ -474,17 +485,22 @@ fun SandboxScreen(strings: AppStrings) {
                     privacyShieldActive = false
                     offlineFallbackActive = false
                     fallbackTranslations = null
-                    scope.launch {
+                    val myEpoch = scenarioEpoch
+                    activeJob?.cancel()
+                    activeJob = scope.launch {
                         try {
-                            translationResult = apiClient.translateNodes(
+                            val result = apiClient.translateNodes(
                                 nodes = currentScreen.nodes,
                                 language = LanguageManager.language.value
                             )
+                            if (myEpoch != scenarioEpoch) return@launch
+                            translationResult = result
                             translationResult?.scamWarning?.let { scamWarning = it }
                         } catch (e: Exception) {
+                            if (myEpoch != scenarioEpoch) return@launch
                             showFallbackTranslations()
                         } finally {
-                            isBusy = false
+                            if (myEpoch == scenarioEpoch) isBusy = false
                         }
                     }
                 },
@@ -497,7 +513,8 @@ fun SandboxScreen(strings: AppStrings) {
                 onClick = {
                     if (isBusy) return@SeniorButton
                     isDone = false
-                    scope.launch { requestNextGuidanceStep() }
+                    activeJob?.cancel()
+                    activeJob = scope.launch { requestNextGuidanceStep(scenarioEpoch) }
                 },
                 modifier = Modifier.weight(1f)
             )

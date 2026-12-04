@@ -444,7 +444,22 @@ class ElderAccessibilityService : AccessibilityService() {
             currentShieldState = PrivacyShieldState.PAUSED
             return null
         }
-        val signature = "${rootPkg.hashCode()}_${visibleTexts.hashCode()}"
+        // Bounds-aware signature: quantized bounds (÷16px) + clickable flag per
+        // node, so layout changes, keyboard popups, or scrolls that keep the
+        // same text still invalidate stale cached red-box coordinates.
+        val signature = buildString {
+            append(rootPkg).append('|')
+            collected.forEach { node ->
+                append(node.visibleText)
+                    .append('@')
+                    .append(node.bounds.left / 16).append(',')
+                    .append(node.bounds.top / 16).append(',')
+                    .append(node.bounds.right / 16).append(',')
+                    .append(node.bounds.bottom / 16)
+                    .append(if (node.clickable) 'c' else '-')
+                    .append('|')
+            }
+        }.hashCode().toString()
         return ScreenSnapshot(
             nodes = collected,
             packageName = rootPkg,

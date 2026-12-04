@@ -156,25 +156,43 @@ class VoiceHelper private constructor(private val context: Context) {
      * Falls back to the plain locale voice when nothing matches.
      *
      * When [requireOffline] is true (secrets like spelled-out passwords), only
-     * voices with no network requirement are eligible, so the local-only
-     * read-aloud never silently picks a cloud-backed Android TTS voice.
+     * voices verified `!isNetworkConnectionRequired` are eligible; English is
+     * an acceptable fallback locale because spellOut() spells letters/symbols
+     * as English words ("capital A, dash, dollar"). If no verified offline
+     * voice exists at all, this FAILS CLOSED by returning false so the caller
+     * never speaks a secret through a cloud-backed voice.
+     *
+     * @return whether a usable voice is set; false only in the fail-closed
+     *         offline case (best-effort mode always returns true).
      */
-    private fun applyPreferredAndroidTtsVoice(requireOffline: Boolean = false) {
-        val tts = androidTts ?: return
-        runCatching {
+    private fun applyPreferredAndroidTtsVoice(requireOffline: Boolean = false): Boolean {
+        val tts = androidTts ?: return !requireOffline
+        val result = runCatching {
             val preferFemale = IlmuApiClient.getSelectedVoice(context).isFemale
             val targetLocale = ttsLocaleFor(LanguageManager.language.value)
-            val voices = tts.voices ?: return
-            val localeMatch = voices.filter { it.locale.language == targetLocale.language }
-            var candidates = localeMatch.ifEmpty { voices }
+            val voices = tts.voices ?: return !requireOffline
+
             if (requireOffline) {
-                val offlineOnly = candidates.filter { !it.isNetworkConnectionRequired }
-                // Never fall back to network voices when offline is required;
-                // if none qualifies, the plain locale voice set by
-                // applyTtsLanguage() stays in effect.
-                if (offlineOnly.isEmpty()) return
-                candidates = offlineOnly
+                val offlineVoices = voices.filter { !it.isNetworkConnectionRequired }
+                if (offlineVoices.isEmpty()) return false
+                // Prefer the UI locale; otherwise any offline English voice
+                // (spellOut reads letters/symbols as English words).
+                val offlineCandidates =
+                    offlineVoices.filter { it.locale.language == targetLocale.language }
+                        .ifEmpty { offlineVoices.filter { it.locale.language == Locale.ENGLISH.language } }
+                        .ifEmpty { offlineVoices }
+                val femaleHints = listOf("female", "woman", "f1", "f2", "zhi_female", "zh_female")
+                val maleHints = listOf("male", "man", "m1", "m2", "zhi_male", "zh_male")
+                val wanted = if (preferFemale) femaleHints else maleHints
+                val pick = offlineCandidates.firstOrNull { v ->
+                    val name = v.name.lowercase()
+                    wanted.any { name.contains(it) }
+                } ?: offlineCandidates.first()
+                return tts.setVoice(pick) == TextToSpeech.SUCCESS
             }
+
+            val localeMatch = voices.filter { it.locale.language == targetLocale.language }
+            val candidates = localeMatch.ifEmpty { voices }
             val femaleHints = listOf("female", "woman", "f1", "f2", "zhi_female", "zh_female")
             val maleHints = listOf("male", "man", "m1", "m2", "zhi_male", "zh_male")
             val wanted = if (preferFemale) femaleHints else maleHints
@@ -183,12 +201,13 @@ class VoiceHelper private constructor(private val context: Context) {
                 wanted.any { name.contains(it) }
             }
             if (pick != null) {
-                val result = tts.setVoice(pick)
-                if (result == TextToSpeech.SUCCESS) return
+                if (tts.setVoice(pick) == TextToSpeech.SUCCESS) return true
             }
             // Clean fallback: restore the plain locale voice.
             applyTtsLanguage()
+            true
         }
+        return result.getOrDefault(!requireOffline)
     }
 
     fun isCurrentlyRecording(): Boolean = isRecording.get()
@@ -408,7 +427,23 @@ class VoiceHelper private constructor(private val context: Context) {
             return
         }
         applyTtsLanguage()
-        applyPreferredAndroidTtsVoice(requireOffline)
+        if (requireOffline) {
+            if (!applyPreferredAndroidTtsVoice(requireOffline = true)) {
+                // Fail closed: never route a spoken secret through a voice that
+                // may require a network connection.
+                listener?.onSpeechFailed()
+                mainHandler.post {
+                    android.widget.Toast.makeText(
+                        context,
+                        "Offline voice pack required to read passwords aloud / 需要离线语音包才能朗读密码",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+                return
+            }
+        } else {
+            applyPreferredAndroidTtsVoice(requireOffline = false)
+        }
         val tts = androidTts ?: return
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {

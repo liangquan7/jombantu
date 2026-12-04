@@ -58,6 +58,13 @@ class RedactorAndScamTest {
     }
 
     @Test
+    fun plainScrubMasksEmails() {
+        val out = Redactor.scrub("Email saya ahma@mail.com untuk resit")
+        assertTrue("Expected [EMAIL] marker: $out", out.contains("[EMAIL]"))
+        assertFalse("Raw email leaked: $out", out.contains("ahma@mail.com"))
+    }
+
+    @Test
     fun needsTranslationSkipsNoiseAndSameLanguage() {
         assertFalse(IlmuApiClient.needsTranslation("14:30", AppLanguage.ZH))
         assertFalse(IlmuApiClient.needsTranslation("85%", AppLanguage.ZH))
@@ -68,6 +75,11 @@ class RedactorAndScamTest {
         assertTrue(IlmuApiClient.needsTranslation("Bayar Sekarang", AppLanguage.ZH))
         assertTrue(IlmuApiClient.needsTranslation("Bayar Sekarang", AppLanguage.EN))
         assertTrue(IlmuApiClient.needsTranslation("What's on your mind?", AppLanguage.ZH))
+
+        // BM same-language filter: plain Malay UI text needs no badge to BM,
+        // but English UI text still does.
+        assertFalse(IlmuApiClient.needsTranslation("Sila tekan butang seterusnya", AppLanguage.BM))
+        assertTrue(IlmuApiClient.needsTranslation("Please tap the next button", AppLanguage.BM))
     }
 
     @Test

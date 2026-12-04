@@ -286,7 +286,7 @@ export const PORTAL_HTML = `<!DOCTYPE html>
 
   <footer>
     <b>JomBantu (贴心助手)</b> — Jom Bina Hackathon 2026 entry · Powered by YTL AI Labs' sovereign ILMU multimodal stack (ilmu-glm-5.3, ilmu-glm-5.3-flash, ilmu-mini-v3.3, ilmu-vision-v1.3, ilmu-asr-v4.2, ilmu-tts-v2.1) ·
-    Built with Cloudflare Workers. Source &amp; APK: <a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener">GitHub</a>. Zero personal data is collected by this demo.
+    Built with Cloudflare Workers. Source &amp; APK: <a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener">GitHub</a>. No user accounts, no analytics, no stored database — demo chat &amp; voice are routed transiently via Cloudflare to YTL ILMU Cloud; the Android Password Vault stays 100% offline on-device.
   </footer>
 </div>
 

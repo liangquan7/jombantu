@@ -1,9 +1,10 @@
 package com.jombantu.app.accessibility
 
 /**
- * Pre-LLM privacy redaction for screen text. Everything that leaves the device
- * for guidance/translation passes through [scrub] first so NRIC numbers, TAC/OTP
- * codes and long account/card numbers are masked before they reach the API.
+ * Pre-LLM privacy redaction for screen text AND chat messages. Everything that
+ * leaves the device for guidance/translation/chat passes through [scrub] first
+ * so NRIC numbers, TAC/OTP codes, email addresses and long account/card numbers
+ * are masked before they reach the API.
  */
 object Redactor {
 
@@ -47,7 +48,10 @@ object Redactor {
 
     fun scrub(raw: String): String {
         if (raw.isBlank()) return raw
-        var out = NRIC.replace(raw, "[IC]")
+        // Email first so later digit-based regexes cannot mangle the address
+        // into something that escapes masking.
+        var out = EMAIL.replace(raw, "[EMAIL]")
+        out = NRIC.replace(out, "[IC]")
         out = CODE_AFTER_KEYWORD.replace(out) { m ->
             val digits = m.groupValues[2]
             m.value.dropLast(digits.length) + "••••"
@@ -64,18 +68,18 @@ object Redactor {
     }
 
     /**
-     * Financial-assist redaction for opted-in banking screens: everything [scrub]
-     * masks, plus balances (RM), phone numbers and email addresses. UI button
-     * labels ("GOfinance", "账单", "Scan", "Transfer") stay readable so guidance
-     * can still locate them. Phone/email/currency run before the generic pass so
-     * they get their specific tags instead of the generic [NUM] mask.
+     * Financial-assist redaction for opted-in banking screens: balances (RM)
+     * and phone numbers first, then everything [scrub] masks (emails, NRIC,
+     * TAC/OTP codes, long account numbers). UI button labels ("GOfinance",
+     * "账单", "Scan", "Transfer") stay readable so guidance can still locate
+     * them. Phone/currency run before the generic pass so they get their
+     * specific tags instead of the generic [NUM] mask.
      */
     fun scrubFinancial(raw: String): String {
         if (raw.isBlank()) return raw
         var out = CURRENCY_PREFIX.replace(raw, "[RM]")
         out = CURRENCY_SUFFIX.replace(out, "[RM]")
         out = PHONE.replace(out, "[PHONE]")
-        out = EMAIL.replace(out, "[EMAIL]")
         return scrub(out)
     }
 }

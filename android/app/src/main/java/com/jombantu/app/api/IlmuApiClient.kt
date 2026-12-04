@@ -8,6 +8,7 @@ import com.jombantu.app.model.GuidanceStatus
 import com.jombantu.app.model.GuidanceStepResult
 import com.jombantu.app.model.TranslationBatchResult
 import com.jombantu.app.model.TranslatedItem
+import com.jombantu.app.accessibility.Redactor
 import com.jombantu.app.model.UiNodeItem
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
@@ -43,6 +44,9 @@ enum class AssistantVoice(val apiId: String, val isFemale: Boolean) {
     BRIGHT_MALE("onyx", false)
 }
 
+/** Thrown when the user has revoked cloud AI privacy consent — no cloud call may proceed. */
+class PrivacyConsentRequiredException : IOException("Cloud AI privacy consent is required.")
+
 class IlmuApiClient private constructor(context: Context) {
 
     companion object {
@@ -51,6 +55,12 @@ class IlmuApiClient private constructor(context: Context) {
         private const val KEY_BASE_URL = "api_base_url"
         private const val KEY_API_KEY = "api_api_key"
         private const val KEY_TTS_VOICE = "tts_voice_id"
+        private const val KEY_PRIVACY_CONSENT = "privacy_consent_accepted"
+
+        fun isPrivacyConsentAccepted(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_PRIVACY_CONSENT, false)
 
         private const val MODEL_CHAT = "ilmu-glm-5.3"
         private const val MODEL_FLASH = "ilmu-glm-5.3-flash"
@@ -119,6 +129,22 @@ class IlmuApiClient private constructor(context: Context) {
                 // Mostly-Chinese text with no meaningful Latin words is already
                 // in the target language — no badge needed.
                 if (cjkCount * 2 >= letters.length && !latinWord) return false
+            }
+            if (target == AppLanguage.BM && cjkCount == 0 && tamilCount == 0) {
+                // Pure-Latin text that is already Bahasa Melayu (has a common
+                // Malay word and NO common English-only word) needs no badge.
+                val malayWord = Regex(
+                    "\\b(sila|anda|untuk|dengan|yang|jangan|tekan|klik|masuk|daftar|" +
+                        "hantar|simpan|tutup|buka|seterusnya|semak|bayar|jumlah|sekarang|" +
+                        "akaun|butang|halaman|bil|tarikh|akhir|baki|kata|laluan)\\b",
+                    RegexOption.IGNORE_CASE
+                )
+                val englishOnlyWord = Regex(
+                    "\\b(the|your|please|tap|click|settings|submit|password|next|cancel|" +
+                        "download|share|message|account|balance|button|screen|what|mind|post)\\b",
+                    RegexOption.IGNORE_CASE
+                )
+                if (malayWord.containsMatchIn(trimmed) && !englishOnlyWord.containsMatchIn(trimmed)) return false
             }
             if (target == AppLanguage.EN && cjkCount == 0 && tamilCount == 0) {
                 // Pure ASCII/English text without Malay keywords needs no
@@ -279,11 +305,25 @@ class IlmuApiClient private constructor(context: Context) {
         return key.ifBlank { "PROXY_MANAGED" }
     }
 
+    /** Revoked consent hard-blocks every cloud call. */
+    private fun requirePrivacyConsent() {
+        if (!isPrivacyConsentAccepted(appContext)) {
+            throw PrivacyConsentRequiredException()
+        }
+    }
+
+    fun cancelAllRequests() {
+        httpClient.dispatcher.cancelAll()
+        guidanceHttpClient.dispatcher.cancelAll()
+        ttsHttpClient.dispatcher.cancelAll()
+    }
+
     private suspend fun postJson(
         path: String,
         jsonBody: String,
         client: OkHttpClient = httpClient
     ): String {
+        requirePrivacyConsent()
         val token = bearerToken()
         val request = Request.Builder()
             .url("$apiBaseUrl$path")
@@ -309,6 +349,7 @@ class IlmuApiClient private constructor(context: Context) {
     }
 
     private fun postJsonBytes(path: String, jsonBody: String, client: OkHttpClient = httpClient): ByteArray {
+        requirePrivacyConsent()
         val token = bearerToken()
         val request = Request.Builder()
             .url("$apiBaseUrl$path")
@@ -417,9 +458,11 @@ class IlmuApiClient private constructor(context: Context) {
         val messages = buildList {
             add("system" to systemPrompt)
             history.takeLast(10).forEach { (role, content) ->
-                if (content.isNotBlank() && role in setOf("user", "assistant")) add(role to content)
+                if (content.isNotBlank() && role in setOf("user", "assistant")) {
+                    add(role to Redactor.scrub(content))
+                }
             }
-            add("user" to userMessage)
+            add("user" to Redactor.scrub(userMessage))
         }
 
         val body = chatRequestBody(MODEL_CHAT, messages)
@@ -629,15 +672,20 @@ class IlmuApiClient private constructor(context: Context) {
         bearerToken()
         val targetName = language.aiLanguageName
 
+        // Offline-first scam guard: computed over ALL nodes BEFORE the
+        // same-language/noise filter, so a scam SMS already in the target
+        // language still triggers the warning, and a total offline failure
+        // still surfaces it.
+        val localScam = detectLocalScamPatterns(nodes.map { it.visibleText }, language)
+
         // Filter noise BEFORE the API call: pure numbers/clocks/prices and text
         // already in the target language never burn tokens.
         val toTranslate = nodes.filter { needsTranslation(it.visibleText, language) }
+        if (toTranslate.isEmpty()) {
+            return@withContext TranslationBatchResult(items = emptyList(), scamWarning = localScam)
+        }
         val items = mutableListOf<TranslatedItem>()
         var combinedScamWarning: String? = null
-
-        // Offline-first scam guard: computed before any network call so a total
-        // offline failure still surfaces the local scam warning to the user.
-        val localScam = detectLocalScamPatterns(toTranslate.map { it.visibleText })
 
         // Cheap per-node cache hit path first.
         val misses = mutableListOf<UiNodeItem>()
@@ -807,6 +855,9 @@ class IlmuApiClient private constructor(context: Context) {
             Always address the user politely as '您' (Chinese), 'anda' (Malay), or 'you' (English).
             NEVER call the user '阿公', '阿嬷', '爷爷', '奶奶', 'Uncle', 'Auntie', 'Pakcik', or 'Makcik',
             and do NOT assume the user's age or family role.
+            If the screenshot contains any scam indicator (TAC/OTP code request, .apk download link,
+            fake cash prize, or a PDRM/LHDN/bank urgent freeze threat), append a FINAL line starting
+            with 'SCAM_WARNING: ' followed by exactly one warning sentence in ${language.aiLanguageName}.
         """.trimIndent()
         val userContent = JSONObject().put("type", "text").put("text", "Please explain this screen simply.")
         val imageContent = JSONObject()
@@ -822,7 +873,18 @@ class IlmuApiClient private constructor(context: Context) {
             .put("temperature", 0.3)
             .toString()
         val raw = postJson("/chat/completions", body)
-        extractAssistantContent(raw).trim() to null
+        val fullExplanation = extractAssistantContent(raw).trim()
+        val parsedScam = fullExplanation.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("SCAM_WARNING:") }
+            ?.removePrefix("SCAM_WARNING:")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        val cleanExplanation = fullExplanation.lineSequence()
+            .filterNot { it.trim().startsWith("SCAM_WARNING:") }
+            .joinToString("\n")
+            .trim()
+        cleanExplanation to (parsedScam ?: detectLocalScamPatterns(listOf(cleanExplanation), language))
     }
 
     /**
@@ -837,6 +899,7 @@ class IlmuApiClient private constructor(context: Context) {
         Companion.detectLocalScamPatterns(texts, LanguageManager.language.value)
 
     suspend fun transcribeAudio(audioFile: File): String = withContext(Dispatchers.IO) {
+        requirePrivacyConsent()
         val token = bearerToken()
         val mediaType = "audio/mp4".toMediaType()
         val filePart = MultipartBody.Part.createFormData(

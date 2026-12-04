@@ -91,6 +91,12 @@ fun PermissionsScreen(strings: AppStrings) {
     }
     var showBankingAssistDialog by remember { mutableStateOf(false) }
     var showPrivacyConsentDialog by remember { mutableStateOf(false) }
+    var consentAccepted by remember {
+        mutableStateOf(
+            context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
+                .getBoolean("privacy_consent_accepted", true)
+        )
+    }
 
     val privacyConsentReviewLabel = when (LanguageManager.language.value) {
         com.jombantu.app.ui.i18n.AppLanguage.ZH -> "查看 / 撤回隐私同意"
@@ -265,59 +271,104 @@ fun PermissionsScreen(strings: AppStrings) {
         }
 
         if (showPrivacyConsentDialog) {
-            val (dialogTitle, dialogBody, revokeLabel, closeLabel, revokedToastText) = when (LanguageManager.language.value) {
-                com.jombantu.app.ui.i18n.AppLanguage.ZH -> listOf(
-                    "隐私同意概要",
-                    "• 屏幕文字脱敏后才送 AI 翻译（银行/电子钱包默认暂停）\n" +
+            val s = when (LanguageManager.language.value) {
+                com.jombantu.app.ui.i18n.AppLanguage.ZH -> PrivacyConsentDialogStrings(
+                    title = "隐私同意概要",
+                    body = "• 屏幕文字脱敏后才送 AI 翻译（银行/电子钱包默认暂停）\n" +
+                        "• 首页聊天（打字或语音）会发送到 YTL ILMU 云端；聊天文字同样先脱敏（身份证号、TAC 验证码、电子邮件与账号数字会被遮盖），但请勿在聊天中输入密码或 TAC 验证码！\n" +
                         "• 语音经 ASR 转文字后才处理\n" +
                         "• 仅在非金融应用且视觉模型需要时才截图\n" +
                         "• 密码保险箱 100% 本机硬件加密，绝不联网",
-                    "撤回同意",
-                    "关闭",
-                    "已撤回隐私同意，金融指导已关闭"
+                    revokeLabel = "撤回同意",
+                    reenableLabel = "重新同意启用云端助手",
+                    closeLabel = "关闭",
+                    revokedToast = "已撤回隐私同意，云端 AI 功能已暂停"
                 )
-                com.jombantu.app.ui.i18n.AppLanguage.BM -> listOf(
-                    "Ringkasan Persetujuan Privasi",
-                    "• Teks skrin ditapis sebelum dihantar untuk terjemahan AI (bank/e-dompet dijeda secara lalai)\n" +
+                com.jombantu.app.ui.i18n.AppLanguage.BM -> PrivacyConsentDialogStrings(
+                    title = "Ringkasan Persetujuan Privasi",
+                    body = "• Teks skrin ditapis sebelum dihantar untuk terjemahan AI (bank/e-dompet dijeda secara lalai)\n" +
+                        "• Sembang Utama (menaip atau suara) dihantar ke awan YTL ILMU; mesej juga disunting dahulu (IC, kod TAC, e-mel dan nombor akaun disamarkan) — jangan taip kata laluan atau kod TAC dalam sembang!\n" +
                         "• Suara diproses melalui ASR kepada teks dahulu\n" +
                         "• Tangkapan skrin hanya dalam aplikasi bukan kewangan, bila model penglihatan diperlukan\n" +
                         "• Peti Kunci kata laluan 100% disulit dalam telefon, tiada internet",
-                    "Tarik Balik Persetujuan",
-                    "Tutup",
-                    "Persetujuan ditarik balik, bantuan kewangan dilumpuhkan"
+                    revokeLabel = "Tarik Balik Persetujuan",
+                    reenableLabel = "Setuju Semula Aktifkan Pembantu Awan",
+                    closeLabel = "Tutup",
+                    revokedToast = "Persetujuan ditarik balik, ciri AI awan telah dijeda"
                 )
-                else -> listOf(
-                    "Privacy Consent Summary",
-                    "• Screen text is redacted before AI translation (banking/e-wallet paused by default)\n" +
+                else -> PrivacyConsentDialogStrings(
+                    title = "Privacy Consent Summary",
+                    body = "• Screen text is redacted before AI translation (banking/e-wallet paused by default)\n" +
+                        "• Home chat (typing or voice) is sent to YTL ILMU Cloud; chat messages are likewise redacted first (IC numbers, TAC codes, emails and account numbers are masked) — never type passwords or TAC codes into chat!\n" +
                         "• Voice is processed via ASR to text first\n" +
                         "• Screenshots only in non-financial apps when the vision fallback is needed\n" +
                         "• Password Vault is 100% hardware-encrypted on this phone, never online",
-                    "Revoke Consent",
-                    "Close",
-                    "Privacy consent revoked, banking assist disabled"
+                    revokeLabel = "Revoke Consent",
+                    reenableLabel = "Re-enable Cloud AI Consent",
+                    closeLabel = "Close",
+                    revokedToast = "Privacy consent revoked, cloud AI features paused"
                 )
             }
             AlertDialog(
                 onDismissRequest = { showPrivacyConsentDialog = false },
-                title = { Text(dialogTitle, fontWeight = FontWeight.Bold) },
-                text = { Text(dialogBody, style = MaterialTheme.typography.bodyMedium) },
+                title = { Text(s.title, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column {
+                        Text(s.body, style = MaterialTheme.typography.bodyMedium)
+                        if (!consentAccepted) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "⚠️ " + when (LanguageManager.language.value) {
+                                    com.jombantu.app.ui.i18n.AppLanguage.ZH -> "云端 AI 功能目前已被暂停。"
+                                    com.jombantu.app.ui.i18n.AppLanguage.BM -> "Ciri AI awan sedang dijeda."
+                                    else -> "Cloud AI features are currently paused."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                },
                 confirmButton = {
-                    TextButton(onClick = {
-                        context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
-                            .edit().putBoolean("privacy_consent_accepted", false).apply()
-                        ElderAccessibilityService.setBankingAssistAllowed(context, false)
-                        bankingAssistEnabled = false
-                        showPrivacyConsentDialog = false
-                        android.widget.Toast.makeText(
-                            context, revokedToastText, android.widget.Toast.LENGTH_LONG
-                        ).show()
-                    }) {
-                        Text(revokeLabel, color = MaterialTheme.colorScheme.error)
+                    if (consentAccepted) {
+                        TextButton(onClick = {
+                            context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
+                                .edit().putBoolean("privacy_consent_accepted", false).apply()
+                            ElderAccessibilityService.setBankingAssistAllowed(context, false)
+                            bankingAssistEnabled = false
+                            com.jombantu.app.overlay.FloatingOverlayService.stop(context)
+                            IlmuApiClient.get(context).cancelAllRequests()
+                            consentAccepted = false
+                            android.widget.Toast.makeText(
+                                context, s.revokedToast, android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }) {
+                            Text(s.revokeLabel, color = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
+                                .edit().putBoolean("privacy_consent_accepted", true).apply()
+                            consentAccepted = true
+                            showPrivacyConsentDialog = false
+                            android.widget.Toast.makeText(
+                                context,
+                                when (LanguageManager.language.value) {
+                                    com.jombantu.app.ui.i18n.AppLanguage.ZH -> "已重新同意，云端 AI 功能已恢复"
+                                    com.jombantu.app.ui.i18n.AppLanguage.BM -> "Persetujuan semula diberikan, ciri AI awan diaktifkan semula"
+                                    else -> "Consent re-enabled, cloud AI features restored"
+                                },
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }) {
+                            Text(s.reenableLabel)
+                        }
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = { showPrivacyConsentDialog = false }) {
-                        Text(closeLabel)
+                        Text(s.closeLabel)
                     }
                 }
             )
@@ -326,6 +377,15 @@ fun PermissionsScreen(strings: AppStrings) {
         Spacer(Modifier.height(16.dp))
     }
 }
+
+private data class PrivacyConsentDialogStrings(
+    val title: String,
+    val body: String,
+    val revokeLabel: String,
+    val reenableLabel: String,
+    val closeLabel: String,
+    val revokedToast: String
+)
 
 /**
  * Checks Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES for our component. Used
