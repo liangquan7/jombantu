@@ -53,6 +53,10 @@ class ElderAccessibilityService : AccessibilityService() {
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected
 
+        private val _scrollEvents = MutableStateFlow(0L)
+        /** Emits System.currentTimeMillis() on every TYPE_VIEW_SCROLLED. */
+        val scrollEvents: StateFlow<Long> = _scrollEvents
+
         private const val MAX_NODES = 80
         private const val MIN_NODE_SIZE = 12
 
@@ -119,6 +123,21 @@ class ElderAccessibilityService : AccessibilityService() {
     var lastEventPackageName: String? = null
         private set
 
+    /**
+     * Timestamp of the last REAL user interaction (window switch, click, or
+     * scroll). Noisy TYPE_WINDOW_CONTENT_CHANGED events from animations and
+     * video playback never update this, so guidance can distinguish genuine
+     * interaction from background churn.
+     */
+    @Volatile
+    var lastInteractionEventAt: Long = 0L
+        private set
+
+    /** Screen bounds of the most recently clicked node, if known. */
+    @Volatile
+    var lastClickedBounds: Rect? = null
+        private set
+
     @Volatile
     var currentShieldState: PrivacyShieldState = PrivacyShieldState.ACTIVE
         private set
@@ -158,6 +177,22 @@ class ElderAccessibilityService : AccessibilityService() {
         lastEventPackageName = pkg
 
         val eventType = event.eventType
+        when (eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                lastInteractionEventAt = System.currentTimeMillis()
+            }
+            else -> { /* TYPE_WINDOW_CONTENT_CHANGED etc. stay non-interactions */ }
+        }
+        if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            lastClickedBounds = event.source?.let { node ->
+                Rect().also { node.getBoundsInScreen(it) }
+            }
+        }
+        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            _scrollEvents.value = System.currentTimeMillis()
+        }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             refreshShieldState(pkg)
         } else if (eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {

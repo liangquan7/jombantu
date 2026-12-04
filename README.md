@@ -1,10 +1,10 @@
 # JomBantu (贴心助手) — Screen-Aware Multilingual AI Phone Companion for Malaysian Seniors
 
 > **Built with ILMUcode for the YTL AI Labs `ILMUcode: Jom Bina` Hackathon**  
-> Powered end-to-end by Malaysia's sovereign **ILMU Multimodal Stack** (`ilmu-glm-5.3`, `ilmu-glm-5.3-flash`, `ilmu-vision-v1.3`, `ilmu-asr-v4.2`, `ilmu-tts-v2.1`).
+> Powered end-to-end by Malaysia's sovereign **ILMU Multimodal Stack** (`ilmu-glm-5.3`, `ilmu-glm-5.3-flash`, `ilmu-mini-v3.3`, `ilmu-vision-v1.3`, `ilmu-asr-v4.2`, `ilmu-tts-v2.1`).
 
 - **Live Web Demo & APK Portal**: https://jombantu-ilmu.jombantu-cloud.workers.dev
-- **Download Android APK (v1.0, Key-Free Proxy Build)**: https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk
+- **Download Signed Android APK (v1.0, Key-Free Proxy Build)**: https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk
 - **GitHub Repository**: https://github.com/liangquan7/jombantu
 
 ---
@@ -30,24 +30,25 @@ Millions of middle-aged and elderly Malaysians use smartphones daily yet struggl
 - **Event-Driven Progression**: Automatically detects window/click transitions (debounced `1200ms` with session-token cancellation and clickable-target validation) and guides the user step-by-step until completion.
 
 ### B. One-Tap In-Place Screen Translation + Scam & TAC Guard
-- Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via `ilmu-glm-5.3-flash` with an on-device per-node LRU cache so repeated texts never burn duplicate tokens.
-- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (with vertical collision avoidance and rotation-safe layout) and speaks the translated content via `ilmu-tts-v2.1` (12s fast timeout with instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
-- **Scam & TAC Guard**: Automatically flags suspicious TAC/OTP requests, `.apk` sideload links, fake cash prizes, or "account suspended" threats with a bright red banner and spoken warning.
+- Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via **`ilmu-mini-v3.3`** (with automatic `ilmu-glm-5.3-flash` fallback) and an on-device per-node LRU cache so repeated texts never burn duplicate tokens.
+- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (auto-clearing on scroll, with vertical collision avoidance and rotation-safe layout) and speaks the translated content via `ilmu-tts-v2.1` (4s fast timeout + on-device short-phrase disk cache + instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
+- **Scam & TAC Guard**: Uses verb-gated multilingual pattern matching (ZH/BM/EN) to flag requests asking seniors to share TAC/OTP codes, `.apk` sideload links, Macau-scam authority threats (PDRM/LHDN/Bank Negara), fake cash prizes, or "account suspended" threats with a bright red banner and spoken warning — without false-alarming on legitimate bank TAC SMS notifications.
 
-### C. Malaysian Banking & Password Privacy Shield ("Eyes Closed" Mode)
-- Automatically detects Malaysian financial apps (**Maybank MAE, Touch 'n Go eWallet, CIMB Octo, Public Bank, Hong Leong Connect, RHB, AmBank, Bank Islam**, etc.) and any focused password input (`isPassword == true`).
-- Double-checks live active window state both before hiding overlays and immediately prior to API 30+ screenshot capture to prevent mid-transition privacy races; refuses all reads and announces by voice when Privacy Shield is active.
+### C. Malaysian Banking, PII Redaction & Password Privacy Shield ("Eyes Closed" Mode)
+- Automatically detects Malaysian financial apps (**Maybank MAE, Touch 'n Go eWallet, CIMB Octo, Public Bank, Hong Leong Connect, RHB, AmBank, Bank Islam, Boost, DuitNow**, etc.), browser Secure2u/PIN prompts, and any focused password input (`isPassword == true`).
+- **On-Device PII Redaction (`Redactor.kt`)**: Masks Malaysian NRIC (`[IC]`), TAC/OTP codes (`••••`), and 9–19 digit account/card numbers (`[NUM]`) before any screen text is sent to the cloud. Typed text inside editable input fields (`isEditable == true`) is **never** exported (only a boolean `filled` indicator is sent), and a trilingual **First-Launch Privacy Consent** dialog explains this clearly upfront.
+- Double-checks live active window state both before hiding overlays and immediately prior to API 30+ screenshot capture to prevent mid-transition privacy races; refuses all reads and announces once when Privacy Shield is active.
 
 ### D. 100% Offline Hardware-Encrypted Password Assistant (Zero Cloud)
 - **Dual-Mode Account Registration Support**:
-  1. **Official Android `AutofillService` (`ElderAutofillService`)**: Distinguishes sign-up/registration forms from standard logins and offers one-tap 16-char unambiguous random passwords (~95.6 bits entropy) or 3-word Malaysian passphrases (128-word list + 4 digits + 2 symbols, ~44.7 bits entropy, e.g., `Aman-Kopi-Bunga-8492!@`) stored locally on save.
+  1. **Official Android `AutofillService` (`ElderAutofillService`)**: Strictly filters `AUTOFILL_TYPE_TEXT` fields, distinguishes sign-up/registration forms from standard logins, and offers one-tap 16-char unambiguous random passwords guaranteed to cover all 4 character classes (**~95.6 bits entropy**) or 3-word Malaysian passphrases (128-word list + 4 digits + 2 symbols, **~38.6 bits entropy**, e.g., `Aman-Kopi-Bunga-8492!@`) deduplicated locally on save.
   2. **Floating Bubble Quick Vault Action**: One tap from the floating bubble generates, saves, or looks up credentials for the current foreground app.
-- **Zero-Cloud Security**: Encrypted exclusively in `filesDir/vault_encrypted.bin` using an **Android Keystore `AES-256-GCM` hardware-backed master key** with `android:allowBackup="false"`, atomic `fsync` writes, and zero network code in `vault/`.
-- **Biometric + Local PIN Unlock**: Protected by `BiometricPrompt` (fingerprint/face/device credential) with a salted `PBKDF2-HMAC-SHA256` 4-digit PIN fallback, Android 13+ sensitive clipboard masking with **hash-verified 60-second auto-clear**, and **Offline Encrypted Recovery Codes** (`JOMBANTU-BACKUP-V1:...`, minimum 8-char passphrase with one-tap generator) so seniors never lose passwords when changing phones.
+- **Zero-Cloud Security**: Encrypted exclusively in `filesDir/vault_encrypted.bin` using an **Android Keystore TEE hardware-backed `AES-256-GCM` master key** with `android:allowBackup="false"`, synchronized atomic `fsync` writes, `FLAG_SECURE` screen-capture protection on the Vault tab, and **strictly offline-only password read-aloud (`speakLocalOnly`)** so plaintext passwords never touch any network or cloud TTS endpoint.
+- **Biometric + Local PIN Unlock**: Protected by `BiometricPrompt` (cancel returns cleanly to locked state) with a salted `PBKDF2-HMAC-SHA256` 4-digit PIN fallback (5-attempt exponential lockout backoff), **60-second background auto-lock**, Android 13+ sensitive clipboard masking with **60-second auto-clear**, corrupted-vault backup & reset recovery, and **Offline Encrypted Recovery Codes** (`JOMBANTU-BACKUP-V1:...`, minimum 8-char passphrase with one-tap generator).
 
 ### E. Built-In Practice Sandbox + Browser Live Phone Simulator
-- **In-App Practice Sandbox** inside the Android APK lets seniors (and judges testing without enabling system-wide Accessibility permissions) safely practice Facebook posting, BM/EN notice translation, scam detection, and local password generation with real ILMU API calls.
-- **Web Interactive Simulator (`cloud/`)** provides an instant zero-install browser experience for laptop/Mac reviewers alongside the signed Android APK download.
+- **In-App Practice Sandbox** inside the Android APK lets seniors (and judges testing without enabling system-wide Accessibility permissions) safely practice Facebook posting, BM/EN notice translation, scam detection, and local password generation with real ILMU API calls — plus seamless offline fallback scenarios if network connectivity drops during a demo.
+- **Web Interactive Simulator (`cloud/`)** provides an instant zero-install browser experience (Chrome/Safari compatible) for laptop/Mac reviewers alongside the signed Android APK download.
 
 ---
 
@@ -64,7 +65,8 @@ flowchart TD
 
     subgraph ILMU["YTL AI Labs — Sovereign ILMU Stack"]
         ASR["ilmu-asr-v4.2\n(Multilingual Speech-to-Text)"]
-        Flash["ilmu-glm-5.3-flash\n(UI-Tree Step Planner & Batch Translator)"]
+        Flash["ilmu-glm-5.3-flash\n(UI-Tree Step Planner)"]
+        Mini["ilmu-mini-v3.3\n(Fast Batch Screen Translator)"]
         Vision["ilmu-vision-v1.3\n(Compressed JPEG Screen Fallback)"]
         Chat["ilmu-glm-5.3\n(Warm Elder Companion Chat)"]
         TTS["ilmu-tts-v2.1\n(Natural Voice Synthesis)"]
@@ -72,12 +74,14 @@ flowchart TD
 
     User -->|Voice / Tap| Bubble
     Bubble -->|Audio .m4a| Proxy --> ASR
-    Acc -->|Numbered UI Nodes| Proxy --> Flash
+    Acc -->|Redacted UI Nodes| Proxy --> Flash
+    Acc -->|Redacted UI Nodes| Proxy --> Mini
     Acc -->|On-Demand <=720px JPEG| Proxy --> Vision
     Bubble -->|Companion Chat| Proxy --> Chat
     Flash & Vision -->|Target Node / Box + Spoken Hint| Overlay
-    Flash & Chat -->|Instruction Text| Proxy --> TTS -->|MP3 + Android TTS Fallback| User
-    User <-->|Biometric / PIN + Autofill| Vault
+    Mini -->|In-Place Badges| Overlay
+    Flash & Chat -->|Instruction Text| Proxy --> TTS -->|MP3 + Disk Cache + Offline Fallback| User
+    User <-->|Biometric / PIN + Autofill + Offline TTS| Vault
 ```
 
 ---
@@ -93,7 +97,7 @@ python cloud/local_dev_server.py
 ```
 
 ### Option 2: Install on an Android Phone (Android 8.0+ / API 26+)
-1. **Download & Install APK**: Download the latest APK from **GitHub Releases** (or build `android/app/build/outputs/apk/debug/app-debug.apk`) and allow installation on your Android device.
+1. **Download & Install Signed Release APK**: Download `JomBantu-v1.0.apk` from **GitHub Releases** and install on your Android device *(Note for Malaysia devices with Google Play Protect Enhanced Fraud Protection: installing accessibility APKs via USB `adb install JomBantu-v1.0.apk` bypasses file-manager sideload blocks cleanly)*.
 2. **Open JomBantu → `Setup (设置)` Tab** and follow the guided cards:
    - **Step 1**: Grant **Microphone** permission.
    - **Step 2**: Grant **Display Over Other Apps** (Overlay) permission.
@@ -102,22 +106,24 @@ python cloud/local_dev_server.py
    - **Step 5 *(Optional)***: Select **JomBantu** as your **Autofill Service** for automatic account-creation password prompts.
 3. *(Zero-Permission Tip)*: You can also test live ILMU translation, step-by-step guidance, scam warnings, and the password vault immediately inside the **`Practice (练习场)`** and **`Vault (密码箱)`** tabs without enabling Accessibility!
 
-### Option 3: Build Android APK from Source
+### Option 3: Build & Test Android APK from Source
 1. Create `android/local.properties` (gitignored):
    ```properties
    sdk.dir=D\:\\AndroidSDK
-   API_BASE_URL=https://api.ilmu.ai/v1
-   ILMU_API_KEY=your_ilmu_key_here
+   API_BASE_URL=https://jombantu-ilmu.jombantu-cloud.workers.dev/v1
    ```
-   *(When pointing `API_BASE_URL` to your deployed Cloudflare Worker `https://<your-worker>.workers.dev/v1`, `ILMU_API_KEY` can be left blank in the APK!)*
-2. Build Debug APK:
+   *(Release builds structurally inject an empty `ILMU_API_KEY` and route through the zero-key Cloudflare Worker proxy; optional `ILMU_API_KEY` in `local.properties` applies only to `debug` builds. For signed releases, provide `android/keystore.properties` — gitignored.)*
+2. Run Unit Tests & Build APKs:
    ```bash
    cd android
-   ./gradlew assembleDebug
+   ./gradlew testDebugUnitTest   # JVM unit tests (PasswordGenerator, Redactor, Scam Guard)
+   ./gradlew assembleRelease     # R8-minified signed Release APK
+   ./gradlew assembleDebug       # Debug APK
    ```
 
 ### Option 4: Deploy Secure Cloudflare Worker Proxy + Live Portal
 ```bash
+node cloud/test_static.js        # 46 static security & regression checks
 cd cloud
 npx wrangler secret put ILMU_API_KEY
 npx wrangler deploy
@@ -128,25 +134,27 @@ npx wrangler deploy
 ## 5. Repository Structure
 
 - `android/` — Native Android app (Kotlin 2.2, AGP 9.4, Jetpack Compose, Material 3)
-  - `api/IlmuApiClient.kt` — Multimodal ILMU client (`chat`, `flash`, `vision`, `asr`, `tts`) + LRU cache + Scam Guard
-  - `accessibility/ElderAccessibilityService.kt` — UI tree indexing, clickable parent inheritance, Malaysian banking Privacy Shield, API 30+ compressed screenshot capture
-  - `overlay/` — `FloatingOverlayService.kt` & `PassthroughHighlightView.kt` (touch-passthrough red box & translation canvas)
-  - `guidance/GuidanceController.kt` — Event-driven multi-step guidance state machine
-  - `translation/ScreenTranslator.kt` — One-tap screen translator with screen-signature deduplication
-  - `vault/` — `KeystoreVaultRepository.kt` (AES-256-GCM), `ElderAutofillService.kt`, `BiometricAuthHelper.kt`, `PasswordGenerator.kt`, `ClipboardSafetyHelper.kt`
-  - `ui/` — Trilingual (`ZH` / `BM` / `EN`) senior-friendly screens & `SandboxScreen.kt`
-- `cloud/` — Zero-dependency Cloudflare Worker (`src/worker.js`, `src/ui.js`) + `local_dev_server.py`
+  - `JomBantuApplication.kt` — App-level `LanguageManager` initialization before any Service/Activity starts
+  - `api/IlmuApiClient.kt` — Multimodal ILMU client (`chat`, `flash`, `mini`, `vision`, `asr`, `tts`) + cancellable OkHttp + LRU cache + verb-gated Scam Guard
+  - `accessibility/` — `ElderAccessibilityService.kt` (UI tree indexing, Malaysian banking Privacy Shield, API 30+ screenshot gate) & `Redactor.kt` (on-device NRIC/TAC/account PII redaction)
+  - `overlay/` — `FloatingOverlayService.kt` & `PassthroughHighlightView.kt` (3-window touch-passthrough highlight canvas, 4-state bubble, dynamic top/bottom guidance card)
+  - `guidance/GuidanceController.kt` — Mutex-serialized event-driven multi-step guidance state machine
+  - `translation/ScreenTranslator.kt` — One-tap screen translator with scroll-clear & screen-signature deduplication
+  - `vault/` — `KeystoreVaultRepository.kt` (TEE AES-256-GCM), `ElderAutofillService.kt`, `BiometricAuthHelper.kt` (PIN backoff), `PasswordGenerator.kt`, `ClipboardSafetyHelper.kt`
+  - `ui/` — Trilingual (`ZH` / `BM` / `EN`) WCAG-contrasted screens & offline-capable `SandboxScreen.kt`
+  - `src/test/` — JVM JUnit 4 tests (`PasswordGeneratorTest.kt`, `RedactorAndScamTest.kt`)
+- `cloud/` — Hardened Cloudflare Worker (`src/worker.js` with route-model allowlist, strict JSON field filtering, real upstream `/api/health`, daily circuit breaker), interactive browser simulator (`src/ui.js`), `local_dev_server.py`, and `test_static.js` (46 checks)
 - `CLAUDE.md` — Architecture & engineering specification
 
 ---
 
 ## 6. Privacy, PDPA & Hackathon Compliance
 
-- **Zero Personal Data Collection**: JomBantu does not operate any user database or analytics tracker. Passwords never leave the device (`AndroidKeyStore` AES-256-GCM).
-- **Informed Real User Consent**: All Real User testing is conducted with explicit prior explanation and consent, using dummy credentials whenever demonstrating password generation.
+- **Zero Personal Data Collection**: JomBantu does not operate any user database or analytics tracker. Passwords never leave the device (`AndroidKeyStore` AES-256-GCM + offline-only `speakLocalOnly`). Editable input fields are never uploaded, and NRIC/TAC/account numbers are redacted on-device before any cloud call.
+- **Informed Real User Consent**: First-launch trilingual privacy consent dialog in-app, plus explicit prior explanation and consent with dummy credentials during real-user demos.
 - **Built with ILMUcode**: Core Android and Cloud application modules were authored with **ILMUcode** (`ilmu-glm-5.3` / `ilmu-mini-v3.3` via Claude Code CLI).
 
 ### Credits & Third-Party Components
-- **AI Platform & Coding Agent**: [YTL AI Labs — ILMU & ILMUcode](https://ilmu.ai) (`ilmu-glm-5.3`, `ilmu-glm-5.3-flash`, `ilmu-vision-v1.3`, `ilmu-asr-v4.2`, `ilmu-tts-v2.1`)
-- **Android Jetpack & Open-Source Libraries**: AndroidX Core, Lifecycle, Activity Compose, Jetpack Compose Material 3, AndroidX AppCompat, AndroidX Biometric (`Apache-2.0`), Square OkHttp 4.12 (`Apache-2.0`), Kotlin Coroutines (`Apache-2.0`)
+- **AI Platform & Coding Agent**: [YTL AI Labs — ILMU & ILMUcode](https://ilmu.ai) (`ilmu-glm-5.3`, `ilmu-glm-5.3-flash`, `ilmu-mini-v3.3`, `ilmu-vision-v1.3`, `ilmu-asr-v4.2`, `ilmu-tts-v2.1`)
+- **Android Jetpack & Open-Source Libraries**: AndroidX Core, Lifecycle, Activity Compose, Jetpack Compose Material 3, AndroidX AppCompat, AndroidX Biometric (`Apache-2.0`), Square OkHttp 4.12 (`Apache-2.0`), Kotlin Coroutines (`Apache-2.0`), JUnit 4 (`EPL-1.0`)
 - **Edge Runtime**: Cloudflare Workers / Wrangler (`Apache-2.0` / `MIT`), Claude Code CLI & Antigravity IDE (architecture planning, code review & build verification)

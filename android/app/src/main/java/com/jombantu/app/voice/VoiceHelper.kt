@@ -1,14 +1,20 @@
 package com.jombantu.app.voice
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.ui.i18n.AppLanguage
@@ -24,6 +30,8 @@ class VoiceHelper private constructor(private val context: Context) {
     companion object {
         private const val SAMPLE_RATE = 44100
         private const val BIT_RATE = 96_000
+        private const val TTS_CACHE_MAX_PHRASE_LEN = 60
+        private const val TTS_CACHE_MAX_FILES = 25
 
         @Volatile
         private var instance: VoiceHelper? = null
@@ -55,6 +63,7 @@ class VoiceHelper private constructor(private val context: Context) {
 
     private var listener: SpeechListener? = null
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         initAndroidTts()
@@ -187,8 +196,18 @@ class VoiceHelper private constructor(private val context: Context) {
         stopSpeaking()
         val myGeneration = speakGeneration.incrementAndGet()
         try {
-            val audio = withContext(Dispatchers.IO) {
-                apiClient.synthesizeSpeech(text)
+            val cached = withContext(Dispatchers.IO) { cachedTtsFile(language, text) }
+            val audio: ByteArray
+            if (cached != null && cached.length() > 0) {
+                audio = withContext(Dispatchers.IO) { cached.readBytes() }
+            } else {
+                audio = withContext(Dispatchers.IO) {
+                    apiClient.synthesizeSpeech(text)
+                }
+                if (myGeneration != speakGeneration.get()) return
+                if (text.length <= TTS_CACHE_MAX_PHRASE_LEN) {
+                    storeTtsCache(language, text, audio)
+                }
             }
             if (myGeneration != speakGeneration.get()) return
             playIlmuAudio(audio, text, language)
@@ -208,38 +227,83 @@ class VoiceHelper private constructor(private val context: Context) {
         speakWithAndroidTts(text, language)
     }
 
-    private fun playIlmuAudio(audio: ByteArray, fallbackText: String, language: AppLanguage) {
-        val dir = File(context.cacheDir, "tts").apply { mkdirs() }
-        val file = File(dir, "speech_${System.currentTimeMillis()}.mp3")
+    private suspend fun playIlmuAudio(audio: ByteArray, fallbackText: String, language: AppLanguage) {
+        val file = File.createTempFile("speech_", ".mp3", context.cacheDir)
         try {
-            file.writeBytes(audio)
-            val newPlayer = MediaPlayer()
-            player = newPlayer
-            newPlayer.setDataSource(file.absolutePath)
-            newPlayer.setOnPreparedListener {
-                listener?.onSpeechStarted()
-                it.start()
+            withContext(Dispatchers.IO) { file.writeBytes(audio) }
+            withContext(Dispatchers.Main) {
+                val newPlayer = MediaPlayer()
+                player = newPlayer
+                newPlayer.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                newPlayer.setDataSource(file.absolutePath)
+                newPlayer.setOnPreparedListener {
+                    listener?.onSpeechStarted()
+                    it.start()
+                }
+                newPlayer.setOnCompletionListener {
+                    it.release()
+                    if (player === newPlayer) player = null
+                    file.delete()
+                    listener?.onSpeechFinished()
+                }
+                newPlayer.setOnErrorListener { mp, _, _ ->
+                    mp.release()
+                    if (player === newPlayer) player = null
+                    file.delete()
+                    speakWithAndroidTts(fallbackText, language)
+                    listener?.onSpeechFailed()
+                    true
+                }
+                newPlayer.prepareAsync()
             }
-            newPlayer.setOnCompletionListener {
-                it.release()
-                if (player === newPlayer) player = null
-                file.delete()
-                listener?.onSpeechFinished()
-            }
-            newPlayer.setOnErrorListener { mp, _, _ ->
-                mp.release()
-                if (player === newPlayer) player = null
-                file.delete()
-                speakWithAndroidTts(fallbackText, language)
-                listener?.onSpeechFailed()
-                true
-            }
-            newPlayer.prepare()
         } catch (e: Exception) {
             runCatching { player?.release() }
             player = null
             file.delete()
             speakWithAndroidTts(fallbackText, language)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Disk TTS cache for short phrases
+    // ------------------------------------------------------------------
+
+    private fun ttsCacheDir(): File = File(context.cacheDir, "tts_cache").apply { mkdirs() }
+
+    /** SHA-256 of "<language>:<text>" — stable cache key per phrase+language. */
+    private fun ttsCacheKey(language: AppLanguage, text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("${language.name}:$text".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun cachedTtsFile(language: AppLanguage, text: String): File? {
+        if (text.length > TTS_CACHE_MAX_PHRASE_LEN) return null
+        val file = File(ttsCacheDir(), ttsCacheKey(language, text) + ".mp3")
+        return if (file.exists()) file else null
+    }
+
+    /** Stores an audio blob, evicting oldest files beyond [TTS_CACHE_MAX_FILES]. */
+    private fun storeTtsCache(language: AppLanguage, text: String, audio: ByteArray) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val file = File(ttsCacheDir(), ttsCacheKey(language, text) + ".mp3")
+                file.writeBytes(audio)
+                file.setLastModified(System.currentTimeMillis())
+                val files = ttsCacheDir().listFiles { f -> f.isFile } ?: return@launch
+                if (files.size > TTS_CACHE_MAX_FILES) {
+                    files.sortedBy { it.lastModified() }
+                        .take(files.size - TTS_CACHE_MAX_FILES)
+                        .forEach { it.delete() }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("JomBantuVoice", "TTS cache write failed", e)
+            }
         }
     }
 
@@ -283,6 +347,7 @@ class VoiceHelper private constructor(private val context: Context) {
     fun shutdown() {
         cancelRecording()
         stopSpeaking()
+        scope.cancel()
         androidTts?.shutdown()
         androidTts = null
         ttsReady.set(false)

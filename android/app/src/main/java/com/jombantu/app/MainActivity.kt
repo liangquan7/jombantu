@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -170,8 +171,10 @@ fun JomBantuApp(
 
     Scaffold(
         topBar = {
+            // Fixed deep emerald with white content in BOTH light and dark so
+            // the white status bar icons always pop cleanly.
             Surface(
-                color = MaterialTheme.colorScheme.primary,
+                color = Color(0xFF0D6E66),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -183,7 +186,7 @@ fun JomBantuApp(
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = "JomBantu",
-                            color = MaterialTheme.colorScheme.onPrimary,
+                            color = Color.White,
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -192,7 +195,7 @@ fun JomBantuApp(
                         )
                         Text(
                             text = strings.appTitle,
-                            color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
+                            color = Color.White.copy(alpha = 0.85f),
                             fontSize = 13.sp,
                             maxLines = 1,
                             softWrap = false,
@@ -210,7 +213,7 @@ fun JomBantuApp(
                         Icon(
                             Icons.Filled.Tune,
                             contentDescription = strings.settings,
-                            tint = MaterialTheme.colorScheme.onPrimary
+                            tint = Color.White
                         )
                     }
                 }
@@ -283,14 +286,14 @@ private fun LanguagePillSelector(
                 onClick = { onSelected(lang) },
                 shape = RoundedCornerShape(10.dp),
                 color = if (selected) MaterialTheme.colorScheme.secondary
-                else MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.14f),
+                else Color.White.copy(alpha = 0.14f),
                 border = if (selected) null
-                else BorderStroke(1.dp, MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.4f))
+                else BorderStroke(1.dp, Color.White.copy(alpha = 0.4f))
             ) {
                 Text(
                     text = lang.displayName,
                     color = if (selected) MaterialTheme.colorScheme.onSecondary
-                    else MaterialTheme.colorScheme.onPrimary,
+                    else Color.White,
                     fontSize = 13.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)

@@ -94,13 +94,70 @@ class IlmuApiClient private constructor(context: Context) {
                 // translation to English — do not waste tokens on English UI.
                 val malayKeyword = Regex(
                     "\\b(sila|anda|untuk|dengan|yang|jangan|klik|tekan|masuk|log|daftar|" +
-                        "hantar|simpan|cari|tutup|buka|seterusnya|semak|baiki|" +
-                        "perlu|ingin|boleh|kami|mereka|telah|akan|dari|kepada)\\b",
+                        "hantar|simpan|cari|tutup|buka|seterusnya|semak|baiki|bayar|jumlah|" +
+                        "sekarang|akaun|perlu|ingin|boleh|kami|mereka|telah|akan|dari|kepada)\\b",
                     RegexOption.IGNORE_CASE
                 )
-                if (!malayKeyword.containsMatchIn(letters)) return false
+                if (!malayKeyword.containsMatchIn(trimmed)) return false
             }
             return true
+        }
+
+        /**
+         * Pure-Kotlin local scam-pattern check usable both from instance methods
+         * and from JVM unit tests without requiring an Android Context.
+         *
+         * The TAC/OTP rule requires a request/sharing verb nearby, so a legitimate
+         * bank TAC SMS notification ("Your TAC is 123456. Do not share.") does NOT
+         * trigger a scam warning, while "please send me the TAC" does.
+         */
+        fun detectLocalScamPatterns(
+            texts: List<String>,
+            language: AppLanguage = LanguageManager.language.value
+        ): String? {
+            val joined = texts.joinToString(" \n ")
+
+            // Someone asking the user to SHARE a TAC/OTP/验证码/kod pengesahan.
+            // Negative lookbehind prevents "Do not share your TAC" from false-alarming.
+            val askCode = Regex(
+                "(?i)(?<!not\\s)(?<!never\\s)(?<!don't\\s)(?<!jangan\\s)\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b[^.\\n]{0,40}(?:\\b(?:tac|otp|kod(?:\\s+pengesahan)?)\\b|验证码|驗證碼)" +
+                    "|(?:\\b(?:tac|otp|kod(?:\\s+pengesahan)?)\\b|验证码|驗證碼)[^.\\n]{0,40}(?<!not\\s)(?<!never\\s)(?<!don't\\s)(?<!jangan\\s)\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b" +
+                    "|(?:发给我|告诉我|转发给我|提供给我|给我).{0,8}(?:验证码|驗證碼)|(?:验证码|驗證碼).{0,8}(?:发给我|告诉我|转发给我|提供)"
+            )
+
+            val apkLink = Regex("\\.apk\\b", RegexOption.IGNORE_CASE)
+
+            // Macau-scam impersonation: authority + urgent transfer/arrest/warrant/freeze.
+            val authority = Regex(
+                "\\b(pdrm|lhdn|bank\\s*negara|mahkamah|polis\\s*diraja|inland\\s*revenue)\\b|公安局|法院",
+                RegexOption.IGNORE_CASE
+            )
+            val threat = Regex(
+                "\\b(arrest|warrant|freeze|frozen|transfer\\s+(?:now|immediately)|tahanan|waran|sekat|dibekukan|segera)\\b|冻结|通缉|立即转账",
+                RegexOption.IGNORE_CASE
+            )
+
+            // Fake prize / account suspended bait.
+            val bait = Regex(
+                "(congratulations\\s+you\\s+have\\s+won|you\\s+have\\s+won|tahniah!?\\s+anda\\s+menang|menang\\s+hadiah|hadiah\\s+utama|" +
+                    "your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended|" +
+                    "akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+dibekukan|" +
+                    "恭喜中奖|账户被冻结|账号被冻结)",
+                RegexOption.IGNORE_CASE
+            )
+
+            val isScam = askCode.containsMatchIn(joined) ||
+                apkLink.containsMatchIn(joined) ||
+                (authority.containsMatchIn(joined) && threat.containsMatchIn(joined)) ||
+                bait.containsMatchIn(joined)
+
+            return if (isScam) {
+                when (language) {
+                    AppLanguage.ZH -> "检测到可疑内容：可能要求您提供验证码、转账或下载不明文件。请勿透露任何验证码，谨防诈骗！"
+                    AppLanguage.BM -> "Kandungan mencurigakan dikesan: mungkin meminta kod TAC/OTP, pemindahan wang atau muat turun fail .apk. JANGAN berikan mana-mana kod!"
+                    AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code, an urgent transfer or an .apk download. NEVER share any code!"
+                }
+            } else null
         }
     }
 
@@ -668,50 +725,8 @@ class IlmuApiClient private constructor(context: Context) {
      * bank TAC SMS notification ("Your TAC is 123456") does NOT trigger a scam
      * warning, while "please send me the TAC" does.
      */
-    fun detectLocalScamPatterns(texts: List<String>): String? {
-        val joined = texts.joinToString(" \n ")
-
-        // Someone asking the user to SHARE a TAC/OTP/验证码/kod pengesahan.
-        val askCode = Regex(
-            "(?i)\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b[^.\\n]{0,40}\\b(?:tac|otp|验证码|驗證碼|kod(?:\\s+pengesahan)?)\\b" +
-                "|\\b(?:tac|otp|验证码|驗證碼|kod(?:\\s+pengesahan)?)\\b[^.\\n]{0,40}\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b" +
-                "|给我验证码|告诉我验证码|转发验证码|提供验证码"
-        )
-
-        val apkLink = Regex("\\.apk\\b", RegexOption.IGNORE_CASE)
-
-        // Macau-scam impersonation: authority + urgent transfer/arrest/warrant/freeze.
-        val authority = Regex(
-            "\\b(pdrm|lhdn|bank\\s*negara|mahkamah|polis\\s*diraja|inland\\s*revenue)\\b|公安局|法院",
-            RegexOption.IGNORE_CASE
-        )
-        val threat = Regex(
-            "\\b(arrest|warrant|freeze|frozen|transfer\\s+(?:now|immediately)|tahanan|waran|sekat|dibekukan|segera)\\b|冻结|通缉|立即转账",
-            RegexOption.IGNORE_CASE
-        )
-
-        // Fake prize / account suspended bait.
-        val bait = Regex(
-            "(congratulations\\s+you\\s+have\\s+won|you\\s+have\\s+won|tahniah!?\\s+anda\\s+menang|menang\\s+hadiah|hadiah\\s+utama|" +
-                "your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended|" +
-                "akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+dibekukan|" +
-                "恭喜中奖|账户被冻结|账号被冻结)",
-            RegexOption.IGNORE_CASE
-        )
-
-        val isScam = askCode.containsMatchIn(joined) ||
-            apkLink.containsMatchIn(joined) ||
-            (authority.containsMatchIn(joined) && threat.containsMatchIn(joined)) ||
-            bait.containsMatchIn(joined)
-
-        return if (isScam) {
-            when (LanguageManager.language.value) {
-                AppLanguage.ZH -> "检测到可疑内容：可能要求您提供验证码、转账或下载不明文件。请勿透露任何验证码，谨防诈骗！"
-                AppLanguage.BM -> "Kandungan mencurigakan dikesan: mungkin meminta kod TAC/OTP, pemindahan wang atau muat turun fail .apk. JANGAN berikan mana-mana kod!"
-                AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code, an urgent transfer or an .apk download. NEVER share any code!"
-            }
-        } else null
-    }
+    fun detectLocalScamPatterns(texts: List<String>): String? =
+        Companion.detectLocalScamPatterns(texts, LanguageManager.language.value)
 
     suspend fun transcribeAudio(audioFile: File): String = withContext(Dispatchers.IO) {
         val token = bearerToken()

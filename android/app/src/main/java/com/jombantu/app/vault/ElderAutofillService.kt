@@ -69,6 +69,9 @@ class ElderAutofillService : AutofillService() {
         node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.hint?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
 
+        // Only real text fields can hold credentials — buttons and links
+        // (e.g. "forgot_password") must never be misclassified as inputs,
+        // though we still recurse into their children.
         val inputType = node.inputType
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val klass = inputType and InputType.TYPE_MASK_CLASS
@@ -79,17 +82,19 @@ class ElderAutofillService : AutofillService() {
         } ?: false
 
         val hints = node.autofillHints
-        if (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
+        if (node.autofillType == View.AUTOFILL_TYPE_TEXT &&
+            (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
             hints?.contains(HINT_NEW_PASSWORD) == true ||
             (klass == InputType.TYPE_CLASS_TEXT &&
                 (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) ||
             isPasswordHtml ||
-            looksLikePasswordById(node.idEntry)
+            looksLikePasswordById(node.idEntry))
         ) {
             password.add(node)
-        } else if (hints?.any {
+        } else if (node.autofillType == View.AUTOFILL_TYPE_TEXT &&
+            (hints?.any {
                 it == View.AUTOFILL_HINT_USERNAME ||
                     it == HINT_NEW_USERNAME ||
                     it == View.AUTOFILL_HINT_EMAIL_ADDRESS ||
@@ -98,7 +103,7 @@ class ElderAutofillService : AutofillService() {
                 variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
                     variation == InputType.TYPE_TEXT_VARIATION_URI
                 )) ||
-            looksLikeUsernameById(node.idEntry)
+            looksLikeUsernameById(node.idEntry))
         ) {
             username.add(node)
         }
@@ -190,12 +195,10 @@ class ElderAutofillService : AutofillService() {
             }
         }
 
-        // One-tap strong password generation & local encrypted save — only on
-        // registration/sign-up forms, or on a first-time login for an app with
-        // no saved credentials yet. RANDOM mode because the system types it.
-        val offerGenerate = isLikelyRegistrationForm(fields, fields.allTexts) ||
-            (fields.hasPassword && !vault.hasEntriesForPackage(targetPackage))
-        if (offerGenerate) {
+        // One-tap strong password generation & local encrypted save — ONLY on
+        // registration/sign-up forms; never spam login screens while locked.
+        // RANDOM mode because the system types it.
+        if (isLikelyRegistrationForm(fields, fields.allTexts)) {
             val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
             builder.addDataset(
                 buildDataset(

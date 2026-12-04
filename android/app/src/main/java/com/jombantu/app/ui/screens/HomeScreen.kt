@@ -111,9 +111,18 @@ fun HomeScreen(strings: AppStrings) {
                 == PackageManager.PERMISSION_GRANTED
         )
     }
+    var pendingStartOverlay by remember { mutableStateOf(false) }
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> hasMicPermission = granted }
+    ) { granted ->
+        hasMicPermission = granted
+        if (pendingStartOverlay) {
+            pendingStartOverlay = false
+            // Start even if denied: granted mic enables the Android 14+ active-mic
+            // FGS type, but non-voice features must still work without it.
+            FloatingOverlayService.start(context)
+        }
+    }
 
     var isListening by remember { mutableStateOf(false) }
     var isThinking by remember { mutableStateOf(false) }
@@ -171,6 +180,12 @@ fun HomeScreen(strings: AppStrings) {
                     Uri.parse("package:${context.packageName}")
                 )
             )
+        } else if (ContextCompat.checkSelfPermission(
+                context, Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingStartOverlay = true
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             FloatingOverlayService.start(context)
         }

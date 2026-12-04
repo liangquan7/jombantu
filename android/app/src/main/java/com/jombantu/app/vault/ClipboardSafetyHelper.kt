@@ -50,12 +50,14 @@ object ClipboardSafetyHelper {
         pendingClear?.let { handler.removeCallbacks(it) }
         val clear = Runnable {
             val expected = lastCopiedHash ?: return@Runnable
-            val currentText = clipboard.primaryClip
+            // On Android 10+ a background app often reads primaryClip as null;
+            // that null may still be our password, so err on clearing.
+            val current = clipboard.primaryClip
                 ?.takeIf { it.description.hasMimeType("text/plain") }
-                ?.getItemAt(0)?.text?.toString() ?: return@Runnable
-            // Only clear if the clipboard still holds OUR password (hash match),
-            // never something the user copied in the meantime.
-            if (MessageDigest.isEqual(expected, sha256(currentText))) {
+                ?.getItemAt(0)?.text?.toString()
+            val stillOurs = current != null &&
+                MessageDigest.isEqual(expected, sha256(current))
+            if (current == null || stillOurs) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     clipboard.clearPrimaryClip()
                 } else {

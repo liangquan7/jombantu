@@ -61,7 +61,7 @@ object PasswordGenerator {
         Mode.RANDOM -> generateRandom()
     }
 
-    /** e.g. "Aman-Kopi-Bunga-8492!@" (~44.7 bits). */
+    /** e.g. "Aman-Kopi-Bunga-8492!@" (~38.6 bits). */
     private fun generateMemorable(): String {
         val picked = pickDistinctWords(3)
         val digits = buildString {

@@ -17,7 +17,7 @@ private val LightColors = lightColorScheme(
     onPrimary = Color.White,
     primaryContainer = Color(0xFFDCEFEB),
     onPrimaryContainer = Color(0xFF073B36),
-    secondary = Color(0xFFD97706),
+    secondary = Color(0xFFB45309),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFFFF3DC),
     onSecondaryContainer = Color(0xFF5A3100),
@@ -40,8 +40,8 @@ private val LightColors = lightColorScheme(
 
 // Soft-charcoal + deep emerald: high contrast without harsh neon tones.
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFF0F766E),
-    onPrimary = Color.White,
+    primary = Color(0xFF4FD1C5),
+    onPrimary = Color(0xFF00201D),
     primaryContainer = Color(0xFF153B38),
     onPrimaryContainer = Color(0xFFD1FAF5),
     secondary = Color(0xFFE59A24),

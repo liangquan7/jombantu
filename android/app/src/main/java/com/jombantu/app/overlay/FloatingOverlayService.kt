@@ -46,6 +46,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 
 /** Visual states driving the floating bubble's color and label. */
 enum class BubbleVisualState { IDLE, LISTENING, THINKING, GUIDING }
@@ -123,6 +124,7 @@ class FloatingOverlayService : Service() {
     private var topCardCloseBtn: TextView? = null
     private var topCardHasContent = false
     private var topCardText: String = ""
+    private var topCardAtBottom = false
 
     @Volatile
     private var bubbleState = BubbleVisualState.IDLE
@@ -140,9 +142,11 @@ class FloatingOverlayService : Service() {
     private val overlayBridge = object : GuidanceController.OverlayBridge,
         ScreenTranslator.OverlayBridge {
         override fun showHighlight(rect: Rect, label: String) {
+            repositionTopCard(rect)
             highlightView?.showHighlight(rect, label)
         }
         override fun clearHighlight() {
+            repositionTopCard(null)
             highlightView?.clearHighlight()
         }
         override fun showBanner(kind: BannerKind, text: String, isLoading: Boolean) {
@@ -194,6 +198,19 @@ class FloatingOverlayService : Service() {
         addHighlightWindow()
         addBubbleWindow()
         addTopCardWindow()
+
+        // Language switches from the main app refresh every live overlay label.
+        serviceScope.launch {
+            LanguageManager.language.drop(1).collect {
+                notifyLanguageChanged()
+            }
+        }
+        // Any scroll by the user makes on-screen translation badges stale.
+        serviceScope.launch {
+            ElderAccessibilityService.scrollEvents.drop(1).collect {
+                clearTranslationOverlay()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -201,7 +218,9 @@ class FloatingOverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        return START_STICKY
+        // START_NOT_STICKY: a background FGS restart with no user intent would
+        // re-show overlays on Android 12+ without a explicit user request.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -223,6 +242,7 @@ class FloatingOverlayService : Service() {
         super.onConfigurationChanged(newConfig)
         // Re-layout the bubble to stay on-screen after rotation.
         bubbleView?.let { snapBubbleToNearestEdge(it) }
+        topCardAtBottom = false
     }
 
     private fun startInForeground() {
@@ -678,6 +698,44 @@ class FloatingOverlayService : Service() {
         else (24 * resources.displayMetrics.density).toInt()
     }
 
+    private fun navigationBarHeightPx(): Int {
+        val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId)
+        else 0
+    }
+
+    private fun realScreenHeightPx(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        windowManager.maximumWindowMetrics.bounds.height()
+    } else {
+        @Suppress("DEPRECATION")
+        android.util.DisplayMetrics().let { metrics ->
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.heightPixels
+        }
+    }
+
+    /**
+     * Moves the top card to the screen bottom when the guidance target sits in
+     * the top ~220dp (Facebook's "What's on your mind?" etc.), so the card
+     * never covers the highlighted control. Restores the top position once
+     * the target is null or lower on screen.
+     */
+    private fun repositionTopCard(target: Rect?) {
+        val density = resources.displayMetrics.density
+        val threshold = statusBarHeightPx() + (220 * density).toInt()
+        val moveToBottom = target != null && target.top < threshold
+        if (moveToBottom == topCardAtBottom) return
+        topCardAtBottom = moveToBottom
+        topCardView?.let { view ->
+            val params = view.layoutParams as? WindowManager.LayoutParams ?: return
+            params.gravity = if (moveToBottom) Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            else Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            params.y = if (moveToBottom) (72 * density).toInt()
+            else statusBarHeightPx() + (12 * density).toInt()
+            runCatching { windowManager.updateViewLayout(view, params) }
+        }
+    }
+
     /** ScrollView that never grows past [maxHeightPx]; content scrolls instead. */
     private class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) :
         ScrollView(context) {
@@ -942,7 +1000,17 @@ class FloatingOverlayService : Service() {
         return if (x + panelWidth > screenW - 8) max(8, screenW - panelWidth - 8) else x
     }
 
-    private fun clampVertical(y: Int): Int = max(y, (60 * resources.displayMetrics.density).toInt())
+    private fun clampVertical(y: Int): Int {
+        val density = resources.displayMetrics.density
+        val minY = (60 * density).toInt()
+        // Keep room for the expanded menu (bubble + 2x2 grid + utility row)
+        // plus the nav bar, so tapping the bubble at the bottom edge never
+        // clips the panel off-screen.
+        val panelHeightPx = (330 * density).toInt()
+        val navMargin = navigationBarHeightPx()
+        val maxY = max(minY, realScreenHeightPx() - panelHeightPx - navMargin)
+        return y.coerceIn(minY, maxY)
+    }
 
     private fun collapsePanel() {
         expandedPanel?.let { panel ->

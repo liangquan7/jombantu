@@ -2,6 +2,8 @@ package com.jombantu.app.guidance
 
 import android.content.Context
 import android.graphics.Rect
+import android.os.Build
+import android.view.WindowManager
 import com.jombantu.app.accessibility.ElderAccessibilityService
 import com.jombantu.app.accessibility.PrivacyShieldState
 import com.jombantu.app.api.IlmuApiClient
@@ -61,6 +63,9 @@ class GuidanceController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val stateMutex = Mutex()
 
+    /** Serializes step planning so rapid "Next" taps and event pumps never race. */
+    private val pumpMutex = Mutex()
+
     @Volatile private var activeGoal: String? = null
     @Volatile private var completedSteps = mutableListOf<String>()
     @Volatile private var stepCount = 0
@@ -68,6 +73,11 @@ class GuidanceController(
     @Volatile private var visionFailed = false
     @Volatile private var earlyFinishVoiceRequested = false
     @Volatile private var privacyPauseAnnounced = false
+
+    /** Last interaction time whose effects (highlight clearing) we handled. */
+    @Volatile private var lastHandledInteractionAt = 0L
+    @Volatile private var lastHighlightRect: Rect? = null
+    @Volatile private var lastHighlightLabel: String? = null
     private var loopJob: Job? = null
     private var voiceCaptureJob: Job? = null
     private var activePlanJob: Job? = null
@@ -96,6 +106,8 @@ class GuidanceController(
                 completedSteps = mutableListOf()
                 stepCount = 0
                 lastScreenSignature = null
+                lastHighlightRect = null
+                lastHighlightLabel = null
                 visionFailed = false
                 privacyPauseAnnounced = false
                 activePlanJob?.cancel()
@@ -211,6 +223,8 @@ class GuidanceController(
                 completedSteps = mutableListOf()
                 stepCount = 0
                 lastScreenSignature = null
+                lastHighlightRect = null
+                lastHighlightLabel = null
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -291,6 +305,8 @@ class GuidanceController(
         voiceCaptureJob = null
         earlyFinishVoiceRequested = false
         activeGoal = null
+        lastHighlightRect = null
+        lastHighlightLabel = null
         loopJob?.cancel()
         loopJob = null
         activePlanJob?.cancel()
@@ -315,6 +331,8 @@ class GuidanceController(
                 completedSteps = mutableListOf()
                 stepCount = 0
                 lastScreenSignature = null
+                lastHighlightRect = null
+                lastHighlightLabel = null
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -361,11 +379,16 @@ class GuidanceController(
                 }
                 val eventAt = service.lastWindowEventAt
                 if (eventAt > lastSeenEventAt) {
-                    // Drop stale highlight only when not already resting in Privacy Shield.
-                    if (service.currentShieldState != PrivacyShieldState.PAUSED) {
-                        overlay.clearHighlight()
-                    }
                     lastSeenEventAt = eventAt
+                    // Clear the stale red box ONLY after a real interaction
+                    // (tap/scroll/window switch) — not on noisy animation /
+                    // video TYPE_WINDOW_CONTENT_CHANGED churn.
+                    if (service.lastInteractionEventAt > lastHandledInteractionAt) {
+                        lastHandledInteractionAt = service.lastInteractionEventAt
+                        if (service.currentShieldState != PrivacyShieldState.PAUSED) {
+                            overlay.clearHighlight()
+                        }
+                    }
                     // Wait for the screen to settle (debounce) before re-planning.
                     val settledAt = waitAndCheckDebounce(eventAt, service)
                     if (settledAt && activeGoal != null) {
@@ -389,7 +412,10 @@ class GuidanceController(
             val now = service.lastWindowEventAt
             if (now > latest) {
                 latest = now
-                overlay.clearHighlight()
+                if (service.lastInteractionEventAt > lastHandledInteractionAt) {
+                    lastHandledInteractionAt = service.lastInteractionEventAt
+                    overlay.clearHighlight()
+                }
             }
             if (System.currentTimeMillis() - latest >= DEBOUNCE_MS) {
                 return true
@@ -403,6 +429,12 @@ class GuidanceController(
     // ------------------------------------------------------------------
 
     private suspend fun pumpOnce(force: Boolean) {
+        pumpMutex.withLock {
+            pumpOnceLocked(force)
+        }
+    }
+
+    private suspend fun pumpOnceLocked(force: Boolean) {
         val myToken = sessionToken.get()
         activePlanJob = currentCoroutineContext()[Job]
         val goal = activeGoal ?: return
@@ -456,6 +488,11 @@ class GuidanceController(
         }
 
         if (!force && snapshot.screenSignature == lastScreenSignature) {
+            // Identical screen: keep showing the cached highlight box so a
+            // cleared (or partially covered) box never leaves a blank screen.
+            lastHighlightRect?.let { rect ->
+                overlay.showHighlight(rect, lastHighlightLabel ?: "")
+            }
             return
         }
         lastScreenSignature = snapshot.screenSignature
@@ -557,8 +594,11 @@ class GuidanceController(
         }
 
         // CONTINUE: resolve the target rect (node id or vision box) and highlight.
-        val screenW = appContext.resources.displayMetrics.widthPixels
-        val screenH = appContext.resources.displayMetrics.heightPixels
+        // Real full-screen metrics (incl. 3-button nav bar) so vision boxes are
+        // never vertically offset by displayMetrics' app-window size.
+        val realBounds = realScreenBounds()
+        val screenW = realBounds.width()
+        val screenH = realBounds.height()
         var targetRect: Rect? = when {
             usedVision -> result.normalizedBox?.let { box ->
                 normalizedToRect(box, screenW, screenH)
@@ -608,10 +648,14 @@ class GuidanceController(
         if (targetRect != null && !targetRect.isEmpty) {
             overlay.updateBubbleState(BubbleVisualState.GUIDING)
             overlay.showHighlight(targetRect, result.shortLabel)
+            lastHighlightRect = Rect(targetRect)
+            lastHighlightLabel = result.shortLabel
         } else {
             // No resolvable target — still speak the instruction so the senior
             // is never left without guidance.
             overlay.clearHighlight()
+            lastHighlightRect = null
+            lastHighlightLabel = null
         }
 
         if (result.spokenInstruction.isNotBlank()) {
@@ -636,6 +680,24 @@ class GuidanceController(
         return Rect(left, top, right, bottom)
     }
 
+    /**
+     * Real full-screen bounds including the navigation bar area, so vision
+     * boxes map to true pixel coordinates. resources.displayMetrics excludes
+     * the 3-button nav bar and would vertically offset every box.
+     */
+    private fun realScreenBounds(): Rect {
+        val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.maximumWindowMetrics.bounds
+        } else {
+            @Suppress("DEPRECATION")
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        }
+    }
+
     private suspend fun finishGuidance(reachedLimit: Boolean, message: String? = null) {
         val strings = currentStrings()
         val hadSteps = stepCount > 0
@@ -646,6 +708,8 @@ class GuidanceController(
         }
         overlay.updateBubbleState(BubbleVisualState.IDLE)
         overlay.clearHighlight()
+        lastHighlightRect = null
+        lastHighlightLabel = null
         val cleanMsg = message?.trim().orEmpty()
         val bannerText = when {
             cleanMsg.isNotBlank() -> cleanMsg

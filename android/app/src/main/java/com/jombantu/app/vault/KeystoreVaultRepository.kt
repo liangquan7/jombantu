@@ -211,16 +211,22 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         } else {
             emptyList()
         }
+        // Deduplicate by packageName + username (case-insensitive): update the
+        // existing entry's password instead of appending a duplicate.
+        val existing = currentList.firstOrNull {
+            it.packageName.equals(packageName, ignoreCase = true) &&
+                it.username.equals(username, ignoreCase = true)
+        }
         val entry = VaultEntry(
-            id = newId(),
-            appLabel = appLabel,
+            id = existing?.id ?: newId(),
+            appLabel = existing?.appLabel ?: appLabel,
             packageName = packageName,
             username = username,
             password = password,
-            notes = notes,
-            createdAt = System.currentTimeMillis()
+            notes = existing?.notes ?: notes,
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
-        val updated = currentList + entry
+        val updated = currentList.filterNot { it.id == entry.id } + entry
         val plain = serializeEntries(updated).toByteArray(Charsets.UTF_8)
         val blob = encryptWithKey(getOrCreateMasterKey(), plain)
         writeAtomically(blob)

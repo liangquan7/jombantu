@@ -78,9 +78,39 @@ fun SandboxScreen(strings: AppStrings) {
     var completedSteps by remember { mutableStateOf(listOf<String>()) }
     var translationResult by remember { mutableStateOf<TranslationBatchResult?>(null) }
     var sandboxDemoPassword by remember { mutableStateOf<String?>(null) }
+    var privacyShieldActive by remember { mutableStateOf(false) }
+    var offlineFallbackActive by remember { mutableStateOf(false) }
+    var fallbackTranslations by remember { mutableStateOf<Map<Int, String>?>(null) }
 
     val screens = selectedScenario.screens()
     val currentScreen = screens[screenIndex.coerceIn(0, screens.size - 1)]
+
+    // Deterministic offline fallbacks so a failed cloud call never leaves the
+    // sandbox dead during a demo.
+    fun showFallbackStep() {
+        offlineFallbackActive = true
+        guidanceActive = true
+        highlightNodeId = currentScreen.nodes.firstOrNull { it.clickable }?.id
+        spokenInstruction = when (selectedScenario) {
+            SandboxScenario.Facebook ->
+                "Offline mode: tap the highlighted button — ${currentScreen.stepName}"
+            SandboxScenario.Notices ->
+                "Offline mode: read this notice, then tap Next to continue"
+            SandboxScenario.SignUp ->
+                "Offline mode: fill in this field — ${currentScreen.stepName}"
+        }
+    }
+
+    fun showFallbackTranslations() {
+        offlineFallbackActive = true
+        fallbackTranslations = currentScreen.nodes.mapNotNull { node ->
+            when {
+                node.isPassword -> node.id to "Password"
+                node.editable && node.visibleText.isBlank() -> node.id to "Please fill in this field"
+                else -> null
+            }
+        }.toMap()
+    }
 
     fun resetScenario(scenario: SandboxScenario) {
         selectedScenario = scenario
@@ -94,11 +124,31 @@ fun SandboxScreen(strings: AppStrings) {
         completedSteps = emptyList()
         translationResult = null
         sandboxDemoPassword = null
+        privacyShieldActive = false
+        offlineFallbackActive = false
+        fallbackTranslations = null
     }
 
     suspend fun requestNextGuidanceStep() {
         isBusy = true
         scamWarning = null
+        offlineFallbackActive = false
+
+        // Deterministic local Privacy Shield: tapping "Guide Next Step" on the
+        // password step never sends the screen to the cloud — switch straight
+        // to the offline password helper instead.
+        if (selectedScenario == SandboxScenario.SignUp &&
+            currentScreen.nodes.any { it.isPassword }
+        ) {
+            privacyShieldActive = true
+            guidanceActive = false
+            highlightNodeId = null
+            spokenInstruction = strings.privacyPaused
+            isBusy = false
+            return
+        }
+        privacyShieldActive = false
+
         try {
             val goal = when (selectedScenario) {
                 SandboxScenario.Facebook -> "Post an update on Facebook"
@@ -140,7 +190,7 @@ fun SandboxScreen(strings: AppStrings) {
                 voiceHelper.speak(result.spokenInstruction, LanguageManager.language.value)
             }
         } catch (e: Exception) {
-            spokenInstruction = strings.errorGeneric
+            showFallbackStep()
         } finally {
             isBusy = false
         }
@@ -154,6 +204,8 @@ fun SandboxScreen(strings: AppStrings) {
             if (screenIndex < screens.size - 1) {
                 screenIndex += 1
                 translationResult = null
+                offlineFallbackActive = false
+                fallbackTranslations = null
                 scope.launch { requestNextGuidanceStep() }
             } else {
                 isDone = true
@@ -222,6 +274,41 @@ fun SandboxScreen(strings: AppStrings) {
             Spacer(Modifier.height(10.dp))
         }
 
+        // Privacy Shield banner: active while the password step is focused.
+        if (privacyShieldActive) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(
+                        text = "🛡 Privacy Shield",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Password field detected — screen viewing paused. Use the offline password helper below.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        // Offline fallback indicator.
+        if (offlineFallbackActive) {
+            Text(
+                text = "Offline mode — showing built-in guidance (cloud AI unavailable)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+
         // Simulated phone screen with overlays
         Box(
             modifier = Modifier
@@ -250,7 +337,8 @@ fun SandboxScreen(strings: AppStrings) {
                     SandboxNode(
                         node = node,
                         translatedText = translationResult?.items
-                            ?.firstOrNull { it.nodeId == node.id }?.translatedText,
+                            ?.firstOrNull { it.nodeId == node.id }?.translatedText
+                            ?: fallbackTranslations?.get(node.id),
                         isHighlighted = guidanceActive && node.id == highlightNodeId,
                         onTap = { onSandboxNodeTapped(node) }
                     )
@@ -302,6 +390,9 @@ fun SandboxScreen(strings: AppStrings) {
                 onClick = {
                     if (isBusy) return@SeniorButton
                     isBusy = true
+                    privacyShieldActive = false
+                    offlineFallbackActive = false
+                    fallbackTranslations = null
                     scope.launch {
                         try {
                             translationResult = apiClient.translateNodes(
@@ -310,7 +401,7 @@ fun SandboxScreen(strings: AppStrings) {
                             )
                             translationResult?.scamWarning?.let { scamWarning = it }
                         } catch (e: Exception) {
-                            spokenInstruction = strings.errorGeneric
+                            showFallbackTranslations()
                         } finally {
                             isBusy = false
                         }
@@ -336,6 +427,21 @@ fun SandboxScreen(strings: AppStrings) {
         // only in this screen's local state.
         if (selectedScenario == SandboxScenario.SignUp) {
             Spacer(Modifier.height(8.dp))
+            if (privacyShieldActive) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer
+                ) {
+                    Text(
+                        text = "Tip: use the offline password helper below to generate and copy a strong password — it never leaves your phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             SeniorButton(
                 text = strings.sandboxTryVaultButton,
                 onClick = {
@@ -406,13 +512,18 @@ private fun SandboxNode(
     isHighlighted: Boolean,
     onTap: () -> Unit
 ) {
-    val transition = rememberInfiniteTransition(label = "pulse")
-    val pulse by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-        label = "alpha"
-    )
+    // Only spin up an infinite animation while highlighted; idle nodes use a
+    // static border so idle screens never run animation frames.
+    val pulse by if (isHighlighted) {
+        rememberInfiniteTransition(label = "pulse").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "alpha"
+        )
+    } else {
+        remember { mutableStateOf(1f) }
+    }
     val label = node.visibleText.ifBlank {
         when {
             node.isPassword -> "••••••••"
@@ -435,7 +546,9 @@ private fun SandboxNode(
                     Modifier
                         .offset { IntOffset(0, (3 * pulse).roundToInt()) }
                         .border(width = 4.dp, color = RedBox.copy(alpha = pulse.coerceIn(0.25f, 1f)), shape = shape)
-                } else Modifier
+                } else {
+                    Modifier.border(width = 2.dp, color = RedBox.copy(alpha = 0.45f), shape = shape)
+                }
             )
     ) {
         Row(
