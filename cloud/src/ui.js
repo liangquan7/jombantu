@@ -384,16 +384,25 @@ function apiChat(model,messages){
 }
 function stopAudio(){if(currentAudio){try{currentAudio.pause();}catch(e){} currentAudio=null;}
   if(window.speechSynthesis){try{speechSynthesis.cancel();}catch(e){}}}
+function fallbackSpeak(text){
+  try{var u=new SpeechSynthesisUtterance(text);
+    u.lang={zh:'zh-CN',bm:'ms-MY',en:'en-US'}[LANG]||'en-US';u.rate=.85;
+    speechSynthesis.speak(u);}catch(e){}
+}
 function speak(text){
   stopAudio();
   return fetch('/v1/audio/speech',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({model:'ilmu-tts-v2.1',input:text,voice:'alloy'})})
     .then(function(r){if(!r.ok)throw new Error('tts '+r.status);
-      return r.blob().then(function(b){currentAudio=new Audio(URL.createObjectURL(b));currentAudio.play();});})
+      return r.blob().then(function(b){
+        currentAudio=new Audio(URL.createObjectURL(b));
+        // Safari (macOS/iOS) rejects play() until a user gesture; fall back to
+        // speechSynthesis instead of failing silently.
+        var p=currentAudio.play();
+        if(p&&p.catch)p.catch(function(){fallbackSpeak(text);});
+      });})
     .catch(function(){ // Web Speech API fallback (zero-latency, offline)
-      try{var u=new SpeechSynthesisUtterance(text);
-        u.lang={zh:'zh-CN',bm:'ms-MY',en:'en-US'}[LANG]||'en-US';u.rate=.85;
-        speechSynthesis.speak(u);}catch(e){}});
+      fallbackSpeak(text);});
 }
 function parseJsonBlock(txt){
   var s=txt.indexOf('['),e=txt.lastIndexOf(']');
@@ -476,7 +485,12 @@ function clearTranslations(){
   document.querySelectorAll('.badge-tr').forEach(function(b){b.remove();});
   $('scamBanner').classList.remove('on');
 }
-var SCAM_RE=/tac\\b|otp\\b|\\.apk\\b|jangan beri|no pin|kata laluan|password|hadiah|winner|prize|akaun (dibekukan|disekat)|account suspended|bayar rm1/i;
+// Unified with the Android app's scam patterns (IlmuApiClient.kt
+// detectLocalScamPatterns): TAC/OTP must be tied to a request/sharing verb,
+// plus .apk links, Macau-scam PDRM/LHDN/Bank Negara urgent threats, fake
+// prizes and account-suspended / 账户被冻结 threats.
+var SCAM_RE=/(?:\\b(?:tac|otp|verification code|验证码)\\b[^.]{0,40}\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal|输入|告诉|提供)\\b|\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal|输入|告诉|提供)\\b[^.]{0,40}\\b(?:tac|otp|verification code|验证码)\\b|sebutkan\\s+kod|sila\\s+berikan\\s+kod|\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}\\b(?:urgent|segera|sekarang|24\\s*jam|terakhir|akhir|立即|马上)\\b|tahniah!?\\s+anda|congratulations\\s+you\\s+have\\s+won|anda\\s+telah\\s+menang|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended)/i;
+function looksLikeScam(text){return SCAM_RE.test(text||'');}
 function translateScreen(){
   clearTranslations();
   var lines=[].slice.call(document.querySelectorAll('#page-notice .ln'));
@@ -502,7 +516,7 @@ function translateScreen(){
 }
 function scamGuard(){
   var texts=[].map.call(document.querySelectorAll('#page-notice .ln'),function(el){return el.getAttribute('data-line')||'';}).join(' | ');
-  if(SCAM_RE.test(texts)){
+  if(looksLikeScam(texts)){
     var banner=$('scamBanner');
     banner.textContent='🚨 '+t('scamWarn');
     banner.classList.add('on');
@@ -553,10 +567,16 @@ function toggleMic(){
       mediaRec.onstop=function(){
         try{recStream.getTracks().forEach(function(tr){tr.stop();});}catch(e){}
         $('micBtn').classList.remove('rec');
-        var blob=new Blob(recChunks,{type:mediaRec.mimeType||'audio/webm'});
+        var mime=(mediaRec.mimeType||'audio/webm').toLowerCase();
+        // Safari records audio/mp4 — the filename extension must match the
+        // container or upstream ASR may reject/miss the audio.
+        var ext='audio.webm';
+        if(mime.indexOf('mp4')>=0||mime.indexOf('m4a')>=0)ext='audio.m4a';
+        else if(mime.indexOf('ogg')>=0)ext='audio.ogg';
+        var blob=new Blob(recChunks,{type:mime});
         var fd=new FormData();
         fd.append('model','ilmu-asr-v4.2');
-        fd.append('file',blob,'audio.webm');
+        fd.append('file',blob,ext);
         addMsg('sys','⏳ ilmu-asr-v4.2 is transcribing…');
         fetch('/v1/audio/transcriptions',{method:'POST',body:fd})
           .then(function(r){if(!r.ok)return r.text().then(function(tx){throw new Error('ASR '+r.status+': '+tx);});return r.json();})
@@ -630,14 +650,16 @@ function healthCheck(){
   var MODELS=['ilmu-glm-5.3','ilmu-glm-5.3-flash','ilmu-mini-v3.3','ilmu-vision-v1.3','ilmu-asr-v4.2','ilmu-tts-v2.1'];
   var box=$('modelBadges'); while(box.firstChild)box.removeChild(box.firstChild);
   MODELS.forEach(function(m){var s=document.createElement('span');s.className='badge';s.textContent=m;s.dataset.model=m;box.appendChild(s);});
-  fetch('/api/health').then(function(r){return r.ok?r.json():null;}).then(function(j){
-    if(j&&j.ok){
-      $('healthPill').textContent='✅ ILMU proxy live';
+  fetch('/api/health').then(function(r){return r.json().catch(function(){return null;});}).then(function(j){
+    if(j&&j.ok===true){
+      $('healthPill').textContent='✓ ILMU proxy LIVE';
       document.querySelectorAll('#modelBadges .badge').forEach(function(b){
-        if(j.models.indexOf(b.dataset.model)>=0||b.dataset.model==='ilmu-mini-v3.3')b.classList.add('live');
+        if(j.models&&j.models.indexOf(b.dataset.model)>=0)b.classList.add('live');
       });
-    }else{$('healthPill').textContent='⚠️ Proxy unreachable';}
-  }).catch(function(){$('healthPill').textContent='⚠️ Proxy unreachable';});
+    }else{
+      $('healthPill').textContent='⚠ Degraded / Demo Fallback';
+    }
+  }).catch(function(){$('healthPill').textContent='⚠ Degraded / Demo Fallback';});
 }
 
 /* ---------- wire up ---------- */

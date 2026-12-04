@@ -7,35 +7,51 @@ import { PORTAL_HTML } from "./ui.js";
 
 const ILMU_ORIGIN = "https://api.ilmu.ai";
 
-const ALLOWED_MODELS = new Set([
-  "ilmu-glm-5.3",
-  "ilmu-glm-5.3-flash",
-  "ilmu-mini-v3.3",
-  "ilmu-v3.1",
-  "ilmu-vision-v1.3",
-  "ilmu-asr-v4.2",
-  "ilmu-tts-v2.1",
-]);
+// Strict route-to-model pairing: a model is only accepted on the endpoint it
+// is meant for, so e.g. an ASR model can never be abused via chat routes.
+const ROUTE_MODELS = {
+  "/v1/chat/completions": new Set([
+    "ilmu-glm-5.3",
+    "ilmu-glm-5.3-flash",
+    "ilmu-mini-v3.3",
+    "ilmu-v3.1",
+    "ilmu-vision-v1.3",
+  ]),
+  "/v1/audio/transcriptions": new Set(["ilmu-asr-v4.2"]),
+  "/v1/audio/speech": new Set(["ilmu-tts-v2.1"]),
+};
 
-const PROXY_ROUTES = new Set([
-  "/v1/chat/completions",
-  "/v1/audio/transcriptions",
-  "/v1/audio/speech",
-]);
+const PROXY_ROUTES = new Set(Object.keys(ROUTE_MODELS));
 
 // Defense-in-depth against credit abuse (Worker isolates are ephemeral, so all
 // of this state is per-isolate — that's fine for a hackathon proxy):
-//  1. Per-IP sliding-window rate limit (below).
-//  2. Strict Origin check for browser CORS — only our own portal, the deployed
+//  1. Per-IP sliding-window rate limit (30/min, below).
+//  2. Daily in-isolate circuit breaker (4000 requests/UTC day) so a runaway
+//     loop across many IPs still cannot drain hackathon credits.
+//  3. Strict Origin check for browser CORS — only our own portal, the deployed
 //     workers.dev host, and localhost dev servers may call /v1/*; requests
 //     with no Origin (Android OkHttp, curl, uptime checks) pass normally,
 //     and disallowed browser origins get 403 on /v1/* POSTs.
-//  3. Hard payload size caps (JSON 1.5 MB / audio 5 MB) before reading or
+//  4. Hard payload size caps (JSON 450 KB / audio 5 MB) before reading or
 //     forwarding anything upstream.
-//  4. max_tokens clamp (2048) so one request can't burn huge completion tokens.
+//  5. Strict chat-completion field allowlist + max_tokens clamp (2048) so one
+//     request can't burn huge completion tokens or smuggle arbitrary fields.
 const RATE_LIMIT_MAX = 30;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const rateBuckets = new Map(); // ip -> array of timestamps
+
+const DAILY_MAX_REQUESTS = 4000;
+let dailyCount = 0;
+let dailyKey = ""; // UTC day, e.g. "2026-12-04"
+
+function dailyLimitReached(now = new Date()) {
+  const today = now.toISOString().slice(0, 10);
+  if (dailyKey !== today) {
+    dailyKey = today;
+    dailyCount = 0;
+  }
+  return dailyCount >= DAILY_MAX_REQUESTS;
+}
 
 function rateLimited(ip, now = Date.now()) {
   const bucket = rateBuckets.get(ip) || [];
@@ -105,34 +121,26 @@ function errorJson(status, message) {
   return json(status, { error: { message, type: "proxy_error", code: status } });
 }
 
-// Extract the "model" field from a multipart/form-data body without decoding
-// the whole thing (binary-safe: we only scan the text headers of each part).
-function extractModelFromMultipart(buffer, contentType) {
-  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType || "");
-  if (!boundaryMatch) return null;
-  const boundary = boundaryMatch[1] || boundaryMatch[2];
-  const text = new TextDecoder("latin1").decode(buffer);
-  const parts = text.split(`--${boundary}`);
-  for (const part of parts) {
-    if (/name\s*=\s*"model"/i.test(part)) {
-      const segments = part.split(/\r\n\r\n/);
-      const value = segments.length > 1 ? segments[1].split(/\r\n/)[0] : null;
-      if (value) return value.trim();
-    }
-  }
-  return null;
-}
-
-const MAX_JSON_BODY_BYTES = 1_500_000; // 1.5 MB
+const MAX_JSON_BODY_BYTES = 450_000; // 450 KB — plenty for a 720px JPEG + prompt
 const MAX_AUDIO_BODY_BYTES = 5_000_000; // 5 MB
 const MAX_TOKENS_CAP = 2048;
+const MAX_TTS_INPUT_CHARS = 600;
 
 async function handleProxy(request, env, path) {
+  if (dailyLimitReached()) {
+    return errorJson(
+      429,
+      "Daily request limit reached for this proxy. Please try again tomorrow (UTC)."
+    );
+  }
+  dailyCount++;
+
   const ip = clientIp(request);
   if (rateLimited(ip)) {
     return errorJson(429, "Rate limit reached (30 requests/minute). Please wait a moment and try again.");
   }
 
+  const allowedModels = ROUTE_MODELS[path];
   const contentType = request.headers.get("Content-Type") || "application/json";
   const isMultipartTranscription =
     path === "/v1/audio/transcriptions" && contentType.includes("multipart/form-data");
@@ -145,45 +153,77 @@ async function handleProxy(request, env, path) {
   }
 
   let upstreamBody;
+  let upstreamContentType = contentType;
   let model = null;
-  let parsedJson = null;
 
   if (isMultipartTranscription) {
-    upstreamBody = await request.arrayBuffer();
-    // ...and again on the actual body size (Content-Length can be missing/wrong).
-    if (upstreamBody.byteLength > maxBodyBytes) {
-      return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
+    // Parse the multipart body properly and rebuild a clean FormData, so no
+    // smuggled extra parts or raw bytes from the client ever reach upstream.
+    let formData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return errorJson(400, "Request body is not valid multipart/form-data.");
     }
-    model = extractModelFromMultipart(upstreamBody, contentType);
+    const modelField = formData.get("model");
+    model = typeof modelField === "string" ? modelField : null;
+    if (!model) return errorJson(400, "Missing required field: model.");
+    if (model !== "ilmu-asr-v4.2") {
+      return errorJson(
+        400,
+        'Model "ilmu-asr-v4.2" is the only model allowed on /v1/audio/transcriptions.'
+      );
+    }
+    const file = formData.get("file");
+    if (!file || typeof file === "string") {
+      return errorJson(400, "Missing required field: file.");
+    }
+    if (file.size > MAX_AUDIO_BODY_BYTES) {
+      return errorJson(413, `Audio file too large: limit is ${MAX_AUDIO_BODY_BYTES} bytes.`);
+    }
+    const cleanForm = new FormData();
+    cleanForm.append("model", "ilmu-asr-v4.2");
+    cleanForm.append("file", file, file.name || "audio.webm");
+    upstreamBody = cleanForm;
   } else {
     const raw = await request.text();
     if (new TextEncoder().encode(raw).length > maxBodyBytes) {
       return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
     }
+    let parsedJson;
     try {
       parsedJson = JSON.parse(raw);
-      model = parsedJson?.model ?? null;
     } catch {
       return errorJson(400, "Request body is not valid JSON.");
     }
-  }
-
-  if (!model) return errorJson(400, "Missing required field: model.");
-  if (!ALLOWED_MODELS.has(model)) {
-    return errorJson(
-      400,
-      `Model "${model}" is not allowed. Allowed models: ${[...ALLOWED_MODELS].join(", ")}.`
-    );
-  }
-
-  if (path === "/v1/chat/completions") {
-    // Cap completion size so a single request can't burn excessive tokens.
-    if (typeof parsedJson.max_tokens !== "number" || parsedJson.max_tokens > MAX_TOKENS_CAP) {
-      parsedJson.max_tokens = MAX_TOKENS_CAP;
+    model = typeof parsedJson?.model === "string" ? parsedJson.model : null;
+    if (!model) return errorJson(400, "Missing required field: model.");
+    if (!allowedModels.has(model)) {
+      return errorJson(
+        400,
+        `Model "${model}" is not allowed on ${path}. Allowed models: ${[...allowedModels].join(", ")}.`
+      );
     }
-    upstreamBody = JSON.stringify(parsedJson);
-  } else if (!isMultipartTranscription) {
-    upstreamBody = JSON.stringify(parsedJson);
+
+    if (path === "/v1/chat/completions") {
+      // Strict field allowlist: only what the ILMU chat API needs — strips
+      // arbitrary client fields like stream, tools, n, best_of.
+      upstreamBody = JSON.stringify({
+        model: parsedJson.model,
+        messages: parsedJson.messages,
+        temperature: parsedJson.temperature,
+        max_tokens: Math.min(Number(parsedJson.max_tokens) || 1024, MAX_TOKENS_CAP),
+      });
+    } else if (path === "/v1/audio/speech") {
+      // TTS input cap keeps one request from synthesizing a whole novel.
+      const input = String(parsedJson.input ?? "");
+      if (input.length > MAX_TTS_INPUT_CHARS) {
+        return errorJson(413, `input too long: limit is ${MAX_TTS_INPUT_CHARS} characters.`);
+      }
+      upstreamBody = JSON.stringify(parsedJson);
+    } else {
+      upstreamBody = JSON.stringify(parsedJson);
+    }
   }
 
   // If the client supplies its own sk-... key, respect it (BYOK); otherwise
@@ -194,12 +234,16 @@ async function handleProxy(request, env, path) {
       ? clientAuth
       : `Bearer ${env.ILMU_API_KEY}`;
 
+  // NOTE: for the FormData (transcription) body we omit Content-Type so the
+  // runtime generates a fresh multipart boundary; setting it manually would
+  // break the rebuilt form.
+  const upstreamHeaders = isMultipartTranscription
+    ? { Authorization: authHeader }
+    : { Authorization: authHeader, "Content-Type": upstreamContentType };
+
   const upstreamRequest = new Request(ILMU_ORIGIN + path, {
     method: "POST",
-    headers: {
-      Authorization: authHeader,
-      "Content-Type": contentType,
-    },
+    headers: upstreamHeaders,
     body: upstreamBody,
   });
 
@@ -222,6 +266,51 @@ async function handleProxy(request, env, path) {
   });
 }
 
+// Real health check: the secret must be configured AND upstream api.ilmu.ai
+// must answer. The upstream probe result is cached for 60s in isolate memory
+// (5s timeout) so judges hitting /api/health cannot DoS the upstream.
+const HEALTH_MODELS = [
+  "ilmu-glm-5.3",
+  "ilmu-glm-5.3-flash",
+  "ilmu-mini-v3.3",
+  "ilmu-vision-v1.3",
+  "ilmu-asr-v4.2",
+  "ilmu-tts-v2.1",
+];
+const HEALTH_CACHE_MS = 60_000;
+let healthCache = { at: 0, ok: false };
+
+async function upstreamHealthy(env) {
+  const now = Date.now();
+  if (now - healthCache.at < HEALTH_CACHE_MS) return healthCache.ok;
+  let ok = false;
+  try {
+    const probe = await fetch(ILMU_ORIGIN + "/v1/models", {
+      headers: { Authorization: `Bearer ${env.ILMU_API_KEY}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    ok = probe.ok;
+  } catch {
+    ok = false;
+  }
+  healthCache = { at: now, ok };
+  return ok;
+}
+
+async function handleHealth(env) {
+  const keyConfigured = Boolean(env.ILMU_API_KEY);
+  let upstreamOk = false;
+  if (keyConfigured) upstreamOk = await upstreamHealthy(env);
+  const ok = keyConfigured && upstreamOk;
+  return json(ok ? 200 : 503, {
+    ok,
+    configured: keyConfigured,
+    upstream: upstreamOk,
+    service: "JomBantu ILMU Sovereign Proxy",
+    models: HEALTH_MODELS,
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -238,17 +327,7 @@ export default {
     }
 
     if (request.method === "GET" && path === "/api/health") {
-      return json(200, {
-        ok: true,
-        service: "JomBantu ILMU Sovereign Proxy",
-        models: [
-          "ilmu-glm-5.3",
-          "ilmu-glm-5.3-flash",
-          "ilmu-vision-v1.3",
-          "ilmu-asr-v4.2",
-          "ilmu-tts-v2.1",
-        ],
-      });
+      return handleHealth(env);
     }
 
     if (request.method === "POST" && PROXY_ROUTES.has(path)) {

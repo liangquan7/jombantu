@@ -8,10 +8,6 @@ http://localhost:8787 in one second without deploying anything.
 API key resolution (never printed to stdout):
   1. ILMU_API_KEY environment variable
   2. ../android/local.properties -> ILMU_API_KEY=...
-  3. ~/.claude/settings.json -> env.ILMU_API_KEY, or ANTHROPIC_AUTH_TOKEN /
-     ANTHROPIC_API_KEY only when env.ANTHROPIC_BASE_URL points at
-     api.ilmu.ai AND the token does not look like a real Anthropic key
-     (sk-ant-...), so a real Claude key can never leak to api.ilmu.ai.
 The key is only ever forwarded to https://api.ilmu.ai as an Authorization
 header -- it is never embedded in served pages or logged.
 
@@ -35,27 +31,29 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("PORT", "8787"))
 ILMU_ORIGIN = "https://api.ilmu.ai"
 
-ALLOWED_MODELS = {
-    "ilmu-glm-5.3",
-    "ilmu-glm-5.3-flash",
-    "ilmu-mini-v3.3",
-    "ilmu-v3.1",
-    "ilmu-vision-v1.3",
-    "ilmu-asr-v4.2",
-    "ilmu-tts-v2.1",
+# Strict route-to-model pairing, mirroring the Cloudflare Worker's ROUTE_MODELS.
+ROUTE_MODELS = {
+    "/v1/chat/completions": {
+        "ilmu-glm-5.3",
+        "ilmu-glm-5.3-flash",
+        "ilmu-mini-v3.3",
+        "ilmu-v3.1",
+        "ilmu-vision-v1.3",
+    },
+    "/v1/audio/transcriptions": {"ilmu-asr-v4.2"},
+    "/v1/audio/speech": {"ilmu-tts-v2.1"},
 }
-PROXY_ROUTES = {
-    "/v1/chat/completions",
-    "/v1/audio/transcriptions",
-    "/v1/audio/speech",
-}
+PROXY_ROUTES = set(ROUTE_MODELS)
 
 RATE_LIMIT_MAX = 30
 RATE_LIMIT_WINDOW_S = 60.0
 
-MAX_JSON_BODY_BYTES = 1_500_000  # 1.5 MB
+MAX_JSON_BODY_BYTES = 450_000  # 450 KB — plenty for a 720px JPEG + prompt
 MAX_AUDIO_BODY_BYTES = 5_000_000  # 5 MB
 MAX_TOKENS_CAP = 2048
+MAX_TTS_INPUT_CHARS = 600
+
+CHAT_FIELD_ALLOWLIST = ("model", "messages", "temperature", "max_tokens")
 
 _rate_lock = threading.Lock()
 _rate_buckets = {}  # ip -> [timestamps]
@@ -65,7 +63,6 @@ def load_api_key():
     key = os.environ.get("ILMU_API_KEY")
     if key:
         return key.strip()
-    # Optional: pick up dev key from android/local.properties or Claude settings env block.
     local_props = pathlib.Path(__file__).resolve().parent.parent / "android" / "local.properties"
     if local_props.exists():
         try:
@@ -76,25 +73,6 @@ def load_api_key():
                         return val
         except OSError:
             pass
-    settings = pathlib.Path.home() / ".claude" / "settings.json"
-    try:
-        with open(settings, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        env_block = data.get("env") or {}
-        val = env_block.get("ILMU_API_KEY")
-        if val:
-            return val.strip()
-        # Only forward ANTHROPIC_* credentials when they are explicitly bound
-        # to ILMU AND clearly not a real Anthropic Claude key (sk-ant-...),
-        # so a genuine Claude key can never be sent to api.ilmu.ai.
-        base_url = str(env_block.get("ANTHROPIC_BASE_URL", ""))
-        if "api.ilmu.ai" in base_url:
-            for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
-                val = env_block.get(k)
-                if val and not val.strip().startswith("sk-ant-"):
-                    return val.strip()
-    except (OSError, ValueError):
-        pass
     return None
 
 
@@ -152,17 +130,54 @@ def rate_limited(ip):
         return False
 
 
-def extract_model_multipart(body, content_type):
+MULTIPART_BOUNDARY = "----jombantuboundary"
+
+
+def parse_multipart(body, content_type):
+    """Parse multipart/form-data into {name: bytes} (text fields plus the
+    'file' field). Returns None when the body is malformed."""
     m = re.search(r'boundary=("([^"]+)"|([^;]+))', content_type or "", re.I)
     if not m:
         return None
     boundary = (m.group(2) or m.group(3) or "").encode("utf-8", "latin1")
+    fields = {}
     for part in body.split(b"--" + boundary):
-        if re.search(rb'name\s*=\s*"model"', part, re.I):
-            segments = part.split(b"\r\n\r\n", 1)
-            if len(segments) > 1:
-                return segments[1].split(b"\r\n", 1)[0].decode("latin1").strip()
-    return None
+        # Each part looks like "\r\n<headers>\r\n\r\n<value>\r\n"; the final
+        # chunk is the closing "--\r\n". Trim exactly the framing CRLFs —
+        # never .strip(), which would corrupt binary audio tail bytes.
+        if part in (b"", b"\r\n", b"--", b"--\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        name_match = re.search(rb'name\s*=\s*"([^"]+)"', part, re.I)
+        if not name_match:
+            continue
+        name = name_match.group(1).decode("utf-8", "latin1")
+        segments = part.split(b"\r\n\r\n", 1)
+        if len(segments) < 2:
+            return None
+        value = segments[1]
+        if name == "model":
+            fields["model"] = value.decode("utf-8", "latin1").strip()
+        else:
+            fields[name] = value
+    return fields
+
+
+def build_multipart(parts):
+    out = []
+    for name, value in parts:
+        out.append(("--" + MULTIPART_BOUNDARY).encode("utf-8"))
+        if name == "file":
+            out.append(b'Content-Disposition: form-data; name="file"; filename="audio"\r\nContent-Type: application/octet-stream\r\n\r\n')
+        else:
+            out.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % name).encode("utf-8"))
+        out.append(value if isinstance(value, bytes) else value.encode("utf-8"))
+        out.append(b"\r\n")
+    out.append(("--" + MULTIPART_BOUNDARY + "--\r\n").encode("utf-8"))
+    return b"".join(out)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -172,6 +187,24 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[dev] %s - %s\n" % (self.address_string(), fmt % args))
 
     # ---- helpers -----------------------------------------------------
+    _health_cache = {"at": 0.0, "ok": False}
+    HEALTH_CACHE_S = 60.0
+
+    def _upstream_healthy(self):
+        now = time.time()
+        if now - self._health_cache["at"] < self.HEALTH_CACHE_S:
+            return self._health_cache["ok"]
+        ok = False
+        try:
+            req = urllib.request.Request(ILMU_ORIGIN + "/v1/models")
+            req.add_header("Authorization", "Bearer " + API_KEY)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                ok = 200 <= resp.status < 300
+        except Exception:
+            ok = False
+        self._health_cache = {"at": now, "ok": ok}
+        return ok
+
     def _cors_headers(self):
         # Local dev server: only same-origin (browser portal) and localhost.
         origin = self.headers.get("Origin")
@@ -223,10 +256,16 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(200, PORTAL_HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/health":
-            self._json(200, {
-                "ok": True,
+            configured = bool(API_KEY)
+            upstream_ok = False
+            if configured:
+                upstream_ok = self._upstream_healthy()
+            self._json(200 if configured and upstream_ok else 503, {
+                "ok": configured and upstream_ok,
+                "configured": configured,
+                "upstream": upstream_ok,
                 "service": "JomBantu ILMU Sovereign Proxy (local dev)",
-                "models": ["ilmu-glm-5.3", "ilmu-glm-5.3-flash", "ilmu-vision-v1.3", "ilmu-asr-v4.2", "ilmu-tts-v2.1"],
+                "models": ["ilmu-glm-5.3", "ilmu-glm-5.3-flash", "ilmu-mini-v3.3", "ilmu-vision-v1.3", "ilmu-asr-v4.2", "ilmu-tts-v2.1"],
             })
         else:
             self._error(404, "Not found: GET %s" % path)
@@ -242,9 +281,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if not API_KEY:
-            self._error(500, "No ILMU_API_KEY found (env var, android/local.properties, or ~/.claude/settings.json).")
+            self._error(500, "No ILMU_API_KEY found (env var or android/local.properties).")
             return
 
+        allowed_models = ROUTE_MODELS[path]
         content_type = self.headers.get("Content-Type", "application/json")
         is_multipart = path == "/v1/audio/transcriptions" and "multipart/form-data" in content_type.lower()
         max_body = MAX_AUDIO_BODY_BYTES if is_multipart else MAX_JSON_BODY_BYTES
@@ -265,7 +305,24 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if is_multipart:
-            model = extract_model_multipart(body, content_type)
+            # Parse the multipart body and rebuild a clean one, so no smuggled
+            # extra parts from the client ever reach upstream.
+            parsed = parse_multipart(body, content_type)
+            if parsed is None:
+                self._error(400, "Request body is not valid multipart/form-data.")
+                return
+            model = parsed.get("model")
+            if model != "ilmu-asr-v4.2":
+                self._error(400, 'Model "ilmu-asr-v4.2" is the only model allowed on /v1/audio/transcriptions.')
+                return
+            audio = parsed.get("file")
+            if audio is None:
+                self._error(400, "Missing required field: file.")
+                return
+            if len(audio) > MAX_AUDIO_BODY_BYTES:
+                self._error(413, "Audio file too large: limit is %d bytes." % MAX_AUDIO_BODY_BYTES)
+                return
+            body = build_multipart([("model", "ilmu-asr-v4.2"), ("file", audio)])
             parsed_json = None
         else:
             parsed_json = None
@@ -279,14 +336,24 @@ class Handler(BaseHTTPRequestHandler):
         if not model:
             self._error(400, "Missing required field: model.")
             return
-        if model not in ALLOWED_MODELS:
-            self._error(400, 'Model "%s" is not allowed. Allowed models: %s.' % (model, ", ".join(sorted(ALLOWED_MODELS))))
+        if model not in allowed_models:
+            self._error(400, 'Model "%s" is not allowed on %s. Allowed models: %s.' % (model, path, ", ".join(sorted(allowed_models))))
             return
 
         if not is_multipart and parsed_json is not None:
-            # Cap completion size so a single request can't burn excessive tokens.
-            if not isinstance(parsed_json.get("max_tokens"), int) or parsed_json["max_tokens"] > MAX_TOKENS_CAP:
-                parsed_json["max_tokens"] = MAX_TOKENS_CAP
+            if path == "/v1/chat/completions":
+                # Strict field allowlist: only what the ILMU chat API needs.
+                safe = {k: parsed_json[k] for k in CHAT_FIELD_ALLOWLIST if k in parsed_json}
+                try:
+                    safe["max_tokens"] = min(int(safe.get("max_tokens") or 1024), MAX_TOKENS_CAP)
+                except (TypeError, ValueError):
+                    safe["max_tokens"] = 1024
+                parsed_json = safe
+            elif path == "/v1/audio/speech":
+                text = parsed_json.get("input") if isinstance(parsed_json.get("input"), str) else ""
+                if len(text) > MAX_TTS_INPUT_CHARS:
+                    self._error(413, "input too long: limit is %d characters." % MAX_TTS_INPUT_CHARS)
+                    return
             body = json.dumps(parsed_json).encode("utf-8")
 
         # Respect a client-supplied sk-... key (BYOK); otherwise use dev key.
@@ -295,7 +362,10 @@ class Handler(BaseHTTPRequestHandler):
 
         request = urllib.request.Request(ILMU_ORIGIN + path, data=body, method="POST")
         request.add_header("Authorization", auth_header)
-        request.add_header("Content-Type", content_type)
+        if not is_multipart:
+            request.add_header("Content-Type", "application/json")
+        else:
+            request.add_header("Content-Type", "multipart/form-data; boundary=%s" % MULTIPART_BOUNDARY)
 
         try:
             with urllib.request.urlopen(request, timeout=120) as resp:
@@ -312,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     if not API_KEY:
-        print("WARNING: ILMU_API_KEY not set (env var or ~/.claude/settings.json env block).")
+        print("WARNING: ILMU_API_KEY not set (env var or android/local.properties).")
         print("         The portal page will still load, but /v1/* calls will fail.\n")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print("JomBantu local dev server running at http://localhost:%d" % PORT)
