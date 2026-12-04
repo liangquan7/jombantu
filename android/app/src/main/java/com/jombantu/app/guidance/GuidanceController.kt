@@ -177,11 +177,15 @@ class GuidanceController(
             // after 2.2s of silence once speech is detected (or tap red bubble anytime).
             // 600 detects real speech AND refreshes the silence timer, so
             // soft-spoken seniors (amplitude 600-1000) are never cut off early.
+            // An explicit bubble tap to finish accepts quieter speech (>= 250):
+            // only true dead silence (< 250) is dropped.
             val maxRecordMs = 15_000L
             val silenceStopMs = 2_200L
             val speechAmpThreshold = 600
+            val manualStopAmpThreshold = 250
             val startedAt = System.currentTimeMillis()
             var speechDetected = false
+            var peakAmplitude = 0
             var lastSpeechAt = startedAt
             while (scope.isActive && !earlyFinishVoiceRequested) {
                 val now = System.currentTimeMillis()
@@ -189,6 +193,7 @@ class GuidanceController(
                 if (elapsed >= maxRecordMs) break
 
                 val amp = voiceHelper.currentMaxAmplitude()
+                if (amp > peakAmplitude) peakAmplitude = amp
                 if (amp >= speechAmpThreshold) {
                     speechDetected = true
                     lastSpeechAt = now
@@ -205,7 +210,11 @@ class GuidanceController(
                 )
                 delay(250)
             }
-            if (!speechDetected) {
+            // Early-finish tap: the user explicitly asked to send, so quiet
+            // speech counts too (peak >= 250); only dead silence is dropped.
+            // A silent auto-timeout still requires the full 600 threshold.
+            val userRequestedFinish = earlyFinishVoiceRequested && peakAmplitude >= manualStopAmpThreshold
+            if (!speechDetected && !userRequestedFinish) {
                 // User never spoke: skip uploading silent audio to ASR entirely.
                 voiceHelper.cancelRecording()
                 overlay.updateBubbleState(BubbleVisualState.IDLE)
@@ -724,8 +733,9 @@ class GuidanceController(
                         completedSteps.add(visionResult.spokenInstruction)
                         stepCount++
                         // Vision fallback success: end the loading card cleanly
-                        // with the interactive action bar before speaking.
-                        overlay.updateBubbleState(BubbleVisualState.IDLE)
+                        // with the interactive action bar before speaking. The
+                        // red box is live, so the bubble must stay GUIDING.
+                        overlay.updateBubbleState(BubbleVisualState.GUIDING)
                         overlay.showBanner(
                             BannerKind.INSTRUCTION,
                             visionResult.spokenInstruction,
@@ -757,8 +767,12 @@ class GuidanceController(
         }
         // The loading card ALWAYS finishes cleanly here: end the loading state
         // and restore the interactive top card (Replay/Next/Close buttons).
+        // The bubble only drops to IDLE when NO highlight box is active — a
+        // live red box keeps it GUIDING.
         val instruction = result.spokenInstruction.ifBlank { strings.guidanceNextStepFallback }
-        overlay.updateBubbleState(BubbleVisualState.IDLE)
+        if (targetRect == null || targetRect.isEmpty) {
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+        }
         overlay.showBanner(BannerKind.INSTRUCTION, instruction, isLoading = false)
         speak(instruction)
     }

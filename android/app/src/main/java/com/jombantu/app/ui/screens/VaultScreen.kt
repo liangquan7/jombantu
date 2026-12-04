@@ -921,6 +921,7 @@ private fun BackupDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var isExportMode by remember { mutableStateOf(true) }
     var passphrase by remember { mutableStateOf("") }
     var passphraseConfirm by remember { mutableStateOf("") }
@@ -928,6 +929,9 @@ private fun BackupDialog(
     var backupCodeOutput by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var importedCount by remember { mutableStateOf<Int?>(null) }
+    // The 120k-iteration PBKDF2 inside export/import is CPU-heavy — running
+    // it on the Main thread stalls the whole UI on budget phones.
+    var isWorking by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -984,17 +988,24 @@ private fun BackupDialog(
                     )
                     SeniorButton(
                         text = strings.vaultBackupExportButton,
-                        enabled = passphrase.length >= 8 && passphrase == passphraseConfirm,
+                        enabled = passphrase.length >= 8 && passphrase == passphraseConfirm && !isWorking,
                         onClick = {
-                            try {
-                                val code = vault.exportEncryptedBackup(passphrase)
-                                backupCodeOutput = code
-                                errorMessage = null
-                                ClipboardSafetyHelper.copyPassword(
-                                    context, code, strings.vaultBackupCodeCopied
-                                )
-                            } catch (e: Exception) {
-                                errorMessage = strings.errorGeneric
+                            scope.launch {
+                                isWorking = true
+                                try {
+                                    val code = withContext(Dispatchers.Default) {
+                                        vault.exportEncryptedBackup(passphrase)
+                                    }
+                                    backupCodeOutput = code
+                                    errorMessage = null
+                                    ClipboardSafetyHelper.copyPassword(
+                                        context, code, strings.vaultBackupCodeCopied
+                                    )
+                                } catch (e: Exception) {
+                                    errorMessage = strings.errorGeneric
+                                } finally {
+                                    isWorking = false
+                                }
                             }
                         }
                     )
@@ -1029,16 +1040,23 @@ private fun BackupDialog(
                     )
                     SeniorButton(
                         text = strings.vaultBackupImportButton,
-                        enabled = backupCodeInput.isNotBlank() && passphrase.length >= 8,
+                        enabled = backupCodeInput.isNotBlank() && passphrase.length >= 8 && !isWorking,
                         onClick = {
-                            try {
-                                val count = vault.importEncryptedBackup(
-                                    backupCodeInput, passphrase
-                                )
-                                importedCount = count
-                                errorMessage = null
-                            } catch (e: Exception) {
-                                errorMessage = strings.vaultBackupWrongPassphrase
+                            scope.launch {
+                                isWorking = true
+                                try {
+                                    val count = withContext(Dispatchers.Default) {
+                                        vault.importEncryptedBackup(
+                                            backupCodeInput, passphrase
+                                        )
+                                    }
+                                    importedCount = count
+                                    errorMessage = null
+                                } catch (e: Exception) {
+                                    errorMessage = strings.vaultBackupWrongPassphrase
+                                } finally {
+                                    isWorking = false
+                                }
                             }
                         }
                     )

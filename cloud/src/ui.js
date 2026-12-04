@@ -318,7 +318,7 @@ var I18N={
       helpBank:'这是模拟银行画面。点击密码栏，隐私护盾会立刻启动。',
       helpChat:'打字或按住🎤说话（ILMU 语音识别）。下方还可以试用本地加密密码保险箱。',
       guideFail:'（使用内置步骤）',listenRec:'正在录音…再按一次停止'},
-  bm:{navFb:'Facebook',navNotice:'Terjemah Notis',navBank:'Perisai Privasi',navChat:'Assistant Suara',
+  bm:{navFb:'Facebook',navNotice:'Terjemah Notis',navBank:'Perisai Privasi',navChat:'Pembantu Suara',
       guideBtn:'🎤 Tunjukkan Langkah demi Langkah',translateBtn:'🌐 Terjemah Skrin',
       chatPh:'Taip soalan anda, atau tekan 🎤 untuk bercakap…',
       step:'Langkah',of:'/',tapHere:'Ketik dalam kotak merah',
@@ -466,6 +466,12 @@ function nextStep(){
     t('step')+' '+(fbStepIdx+1)+' '+t('of')+' '+fbSteps.length+': '+st.instruction+' — '+t('tapHere'));},350);
   speak(st.instruction);
 }
+function advanceFbStep(){
+  if(fbStepIdx===0){$('fbModal').classList.add('on');$('fbTextarea').value='';}
+  if(fbStepIdx===1&&$('fbTextarea').value.trim()===''){$('fbTextarea').value={zh:'大家早！今天天气真好，去公园散步真开心 🌻',bm:'Selamat pagi semua! Cuaca hari ini sangat baik, gembira dapat berjalan di taman 🌻',en:'Good morning everyone! Lovely weather for a walk in the park today 🌻'}[LANG];}
+  if(fbStepIdx===2){$('fbModal').classList.remove('on');$('pubText').textContent=$('fbTextarea').value||'Hello! 👋';$('publishedPost').style.display='block';}
+  nextStep();
+}
 function drawRedBox(el,label){
   currentFbTarget=el; currentFbLabel=label;
   var layer=$('overlayLayer'), box=$('redbox'), bar=$('stepbar'), body=document.querySelector('.screen-body');
@@ -475,10 +481,7 @@ function drawRedBox(el,label){
   box.style.width=(r.width+12)+'px'; box.style.height=(r.height+12)+'px';
   box.onclick=function(){
     if(MODE!=='fb')return;
-    if(fbStepIdx===0){$('fbModal').classList.add('on');$('fbTextarea').value='';}
-    if(fbStepIdx===1&&$('fbTextarea').value.trim()===''){$('fbTextarea').value={zh:'大家早！今天天气真好，去公园散步真开心 🌻',bm:'Selamat pagi semua! Cuaca hari ini sangat baik, gembira dapat berjalan di taman 🌻',en:'Good morning everyone! Lovely weather for a walk in the park today 🌻'}[LANG];}
-    if(fbStepIdx===2){$('fbModal').classList.remove('on');$('pubText').textContent=$('fbTextarea').value||'Hello! 👋';$('publishedPost').style.display='block';}
-    nextStep();
+    advanceFbStep();
   };
   bar.style.display='block'; bar.textContent=label;
 }
@@ -706,6 +709,14 @@ document.addEventListener('DOMContentLoaded',function(){
   document.querySelectorAll('.navbar button').forEach(function(b){b.onclick=function(){setMode(b.dataset.mode);};});
   $('guideBtn').onclick=startGuidance;
   $('translateBtn').onclick=translateScreen;
+  // Seniors naturally tap the real control, not just the red box — advance
+  // the step either way (mirrors the touch-passthrough behavior of the APK).
+  $('fbComposerPrompt').addEventListener('click',function(){
+    if(MODE!=='fb'||!fbSteps||fbStepIdx!==0)return; advanceFbStep();
+  });
+  $('fbPostBtn').addEventListener('click',function(){
+    if(MODE!=='fb'||!fbSteps||fbStepIdx!==2)return; advanceFbStep();
+  });
   $('maePassword').addEventListener('focus',triggerShield);
   $('maePassword').addEventListener('input',triggerShield);
   $('sendBtn').onclick=function(){sendChat($('chatInput').value);};

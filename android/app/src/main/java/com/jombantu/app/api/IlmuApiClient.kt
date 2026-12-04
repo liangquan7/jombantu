@@ -341,6 +341,7 @@ class IlmuApiClient private constructor(context: Context) {
     fun cancelAllRequests() {
         httpClient.dispatcher.cancelAll()
         guidanceHttpClient.dispatcher.cancelAll()
+        visionHttpClient.dispatcher.cancelAll()
         ttsHttpClient.dispatcher.cancelAll()
     }
 
@@ -728,6 +729,7 @@ class IlmuApiClient private constructor(context: Context) {
         }
         val items = mutableListOf<TranslatedItem>()
         var combinedScamWarning: String? = null
+        var batchSucceeded = false
 
         // Cheap per-node cache hit path first.
         val misses = mutableListOf<UiNodeItem>()
@@ -822,6 +824,7 @@ class IlmuApiClient private constructor(context: Context) {
                     guidanceHttpClient
                 )
                 parseBatch(extractJsonObject(extractAssistantContent(raw)))
+                    .also { batchSucceeded = it }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -834,7 +837,8 @@ class IlmuApiClient private constructor(context: Context) {
                         "/chat/completions",
                         chatRequestBody(MODEL_FLASH, messages)
                     )
-                    parseBatch(extractJsonObject(extractAssistantContent(raw)))
+                    batchSucceeded =
+                        parseBatch(extractJsonObject(extractAssistantContent(raw)))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -847,6 +851,14 @@ class IlmuApiClient private constructor(context: Context) {
                     throw e
                 }
             }
+        }
+
+        // Never masquerade a failed/blank network batch as an empty success:
+        // that made ScreenTranslator falsely report "No translatable content".
+        if (misses.isNotEmpty() && !batchSucceeded && items.isEmpty() &&
+            combinedScamWarning == null && localScam == null
+        ) {
+            throw IOException("Translation request failed")
         }
 
         TranslationBatchResult(

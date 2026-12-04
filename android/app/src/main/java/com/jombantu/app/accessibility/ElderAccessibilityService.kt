@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.jombantu.app.model.UiNodeItem
@@ -152,6 +153,17 @@ class ElderAccessibilityService : AccessibilityService() {
             return BANKING_KEYWORDS.any { lower.contains(it) }
         }
 
+        /** True when the given (browser URL or text) domain is a banking domain. */
+        fun isBankingDomain(domain: String?): Boolean =
+            !domain.isNullOrBlank() && BANKING_DOMAINS.any { domain.lowercase().contains(it) }
+
+        /** True for IME/keyboard packages — never the real foreground app. */
+        fun isImePackage(packageName: String): Boolean {
+            if (packageName.isBlank()) return false
+            val lower = packageName.lowercase()
+            return IME_KEYWORDS.any { lower.contains(it) }
+        }
+
         fun isSensitiveScreenText(text: String): Boolean {
             if (text.isBlank()) return false
             val lower = text.lowercase()
@@ -273,8 +285,7 @@ class ElderAccessibilityService : AccessibilityService() {
             ?: lastEventPackageName
             ?: return null
         if (pkg.isBlank() || pkg == packageName || pkg in NOISE_PACKAGES) return null
-        val lower = pkg.lowercase()
-        if (IME_KEYWORDS.any { lower.contains(it) }) return null
+        if (isImePackage(pkg)) return null
         return pkg
     }
 
@@ -297,7 +308,7 @@ class ElderAccessibilityService : AccessibilityService() {
         var found: AccessibilityNodeInfo? = null
         walkNodeTree(root) { node ->
             if (!node.isVisibleToUser) return@walkNodeTree true
-            if (found == null && node.isPassword && (node.isFocused || node.isEditable)) {
+            if (found == null && node.isVisibleToUser && node.isPassword && node.isFocused) {
                 found = node
             }
             found == null
@@ -329,8 +340,10 @@ class ElderAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return null
         val rootPkg = root.packageName?.toString() ?: return null
 
-        // Anti-Self-Loop: never extract our own windows.
+        // Anti-Self-Loop: never extract our own windows. Soft keyboards (IME)
+        // are also never the real target screen.
         if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return null
+        if (isImePackage(rootPkg)) return null
 
         // Banking windows are fully blocked unless the user explicitly opted in
         // to the redacted financial-assist mode (still never screenshotted).
@@ -398,8 +411,9 @@ class ElderAccessibilityService : AccessibilityService() {
 
             val text = scrubText(rawText)
             val desc = scrubText(node.contentDescription?.toString().orEmpty())
+            val safeHint = scrubText(hintText)
 
-            val label = text.ifBlank { desc }.ifBlank { hintText }
+            val label = text.ifBlank { desc }.ifBlank { safeHint }
             if (label.isBlank() && !node.isClickable) {
                 return@walkNodeTree true
             }
@@ -437,7 +451,9 @@ class ElderAccessibilityService : AccessibilityService() {
                 UiNodeItem(
                     id = nextId,
                     text = text,
-                    contentDesc = desc,
+                    // Hint-only nodes (blank text AND desc) keep the hint as
+                    // their label so they never become blank entries.
+                    contentDesc = if (text.isBlank() && desc.isBlank() && safeHint.isNotBlank()) safeHint else desc,
                     bounds = effectiveBounds,
                     clickable = effectiveClickable,
                     editable = node.isEditable,
@@ -549,7 +565,7 @@ class ElderAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString().orEmpty()
             val lower = (text + desc).lowercase()
             if (lower.isNotBlank() &&
-                (BANKING_DOMAINS.any { lower.contains(it) } || isSensitiveScreenText(lower))
+                (isBankingDomain(lower) || isSensitiveScreenText(lower))
             ) {
                 matched = true
                 return@walkNodeTree false
@@ -684,8 +700,18 @@ class ElderAccessibilityService : AccessibilityService() {
     }
 
     private fun screenBounds(): Rect {
-        val metrics = resources.displayMetrics
-        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        // Real full-screen bounds (including the navigation bar) so UI-tree
+        // clipping matches the Vision overlay coordinate space exactly.
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.maximumWindowMetrics.bounds
+        } else {
+            @Suppress("DEPRECATION")
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        }
     }
 
     /**

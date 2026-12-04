@@ -16,6 +16,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -101,11 +102,12 @@ class FloatingOverlayService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, FloatingOverlayService::class.java)
-            intent.action = ACTION_STOP
+            // Never start the service just to stop it: if nothing is running
+            // there is no service to receive the STOP intent.
+            if (!_isRunning && serviceInstance == null) return
             serviceInstance?.let { inst ->
-                runCatching { inst.startService(intent) }
-            } ?: runCatching { context.startService(intent) }
+                runCatching { inst.stopSelf() }
+            } ?: runCatching { context.stopService(Intent(context, FloatingOverlayService::class.java)) }
         }
     }
 
@@ -189,6 +191,16 @@ class FloatingOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Overlay permission can be revoked while the service is being started:
+        // adding overlay windows without it throws BadTokenException and crashes.
+        // Bail out cleanly without ever marking the service as running.
+        if (!Settings.canDrawOverlays(this)) {
+            _isRunning = false
+            _runningState.value = false
+            serviceInstance = null
+            stopSelf()
+            return
+        }
         serviceInstance = this
         _isRunning = true
         _runningState.value = true

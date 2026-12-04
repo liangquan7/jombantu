@@ -258,7 +258,13 @@ fun PermissionsScreen(strings: AppStrings) {
             AlertDialog(
                 onDismissRequest = { showBankingAssistDialog = false },
                 title = { Text(strings.bankingAssistDialogTitle) },
-                text = { Text(strings.bankingAssistDialogBody) },
+                text = {
+                    // Long trilingual body text must scroll instead of pushing
+                    // the action buttons off-screen with large system fonts.
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(strings.bankingAssistDialogBody)
+                    }
+                },
                 confirmButton = {
                     TextButton(onClick = {
                         ElderAccessibilityService.setBankingAssistAllowed(context, true)
@@ -332,7 +338,9 @@ fun PermissionsScreen(strings: AppStrings) {
                 onDismissRequest = { showPrivacyConsentDialog = false },
                 title = { Text(s.title, fontWeight = FontWeight.Bold) },
                 text = {
-                    Column {
+                    // Scrollable so the full trilingual consent summary stays
+                    // readable and the revoke/re-enable buttons remain visible.
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         Text(s.body, style = MaterialTheme.typography.bodyMedium)
                         if (!consentAccepted) {
                             Spacer(Modifier.height(12.dp))

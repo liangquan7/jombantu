@@ -56,6 +56,9 @@ import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.ui.sandbox.SandboxScenario
 import com.jombantu.app.ui.components.SeniorButton
 import com.jombantu.app.voice.VoiceHelper
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -90,6 +93,21 @@ fun SandboxScreen(strings: AppStrings) {
     // Stop any spoken guidance the moment the user leaves the Sandbox tab.
     DisposableEffect(Unit) {
         onDispose { voiceHelper.stopSpeaking() }
+    }
+    // Once consent is re-accepted in the Setup tab, dismiss the consent-revoked
+    // banner automatically when the user returns (no manual reset needed).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                com.jombantu.app.api.IlmuApiClient.isPrivacyConsentAccepted(context)
+            ) {
+                consentRevoked = false
+                consentRevokedNotice = null
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     // Epoch + active-job tracking: switching scenarios mid-request cancels the
     // in-flight call and guards stale writes so results never bleed across.
@@ -559,6 +577,14 @@ fun SandboxScreen(strings: AppStrings) {
                             if (myEpoch != scenarioEpoch) return@launch
                             translationResult = result
                             translationResult?.scamWarning?.let { scamWarning = it }
+                        } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
+                            if (myEpoch != scenarioEpoch) return@launch
+                            consentRevoked = true
+                            consentRevokedNotice = when (LanguageManager.language.value) {
+                                AppLanguage.ZH -> "您尚未开启或已撤回隐私同意，请在「设置」页重新开启后再使用云端翻译。"
+                                AppLanguage.BM -> "Persetujuan privasi belum aktif atau telah ditarik balik. Sila aktifkan semula di tab Tetapan untuk terjemahan awan."
+                                AppLanguage.EN -> "Cloud AI privacy consent is not active. Please re-enable it in the Setup tab to use cloud translation."
+                            }
                         } catch (e: Exception) {
                             if (myEpoch != scenarioEpoch) return@launch
                             showFallbackTranslations()

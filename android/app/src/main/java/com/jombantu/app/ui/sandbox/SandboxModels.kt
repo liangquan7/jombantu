@@ -24,8 +24,8 @@ sealed class SandboxScenario(val title: String) {
                     node(1, "", "Home", 16, 60, 112, 148, clickable = false),
                     node(2, "What's on your mind?", "", 16, 164, 524, 240, clickable = true),
                     node(3, "Create a post", "", 16, 250, 524, 320, clickable = true),
-                    node(4, "Ahmad Lim", "posted a photo", 16, 260, 524, 310, clickable = false),
-                    node(5, "Saya pergi pasar pagi tadi, sayur segar murah lagi!", "", 16, 320, 524, 400, clickable = false),
+                    node(4, "Ahmad Lim", "posted a photo", 16, 330, 524, 390, clickable = false),
+                    node(5, "Saya pergi pasar pagi tadi, sayur segar murah lagi!", "", 16, 400, 524, 480, clickable = false),
                     node(6, "Like", "", 16, 700, 180, 760, clickable = true),
                     node(7, "Comment", "", 200, 700, 380, 760, clickable = true),
                     node(8, "Share", "", 400, 700, 524, 760, clickable = true)

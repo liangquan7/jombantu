@@ -45,6 +45,14 @@ class ElderAutofillService : AutofillService() {
         )
         private const val UNLOCK_DATASET_LABEL =
             "🔓 解锁 JomBantu 密码箱 / Buka Peti Kunci / Unlock Vault"
+
+        // Mirrors ElderAccessibilityService.BANKING_DOMAINS: banking logins
+        // opened inside a mobile browser must never be auto-saved.
+        private val BANKING_DOMAIN_MARKERS = listOf(
+            "maybank2u", "cimbclicks", "pbebank", "hlb.com.my", "hongleongconnect",
+            "rhbgroup", "ambank", "bankislam", "affinonline", "allianceonline",
+            "uob.com.my", "ocbc.com.my", "mybsn", "touchngo", "tngdigital", "gxbank"
+        )
     }
 
     private data class DetectedFields(
@@ -84,7 +92,9 @@ class ElderAutofillService : AutofillService() {
     ): String? {
         node ?: return null
 
-        node.webDomain?.takeIf { it.isNotBlank() }?.let { return it }
+        // Never return early: a web-content node with webDomain may wrap the
+        // username/password fields as its children, so we must keep walking.
+        var foundDomain: String? = node.webDomain?.takeIf { it.isNotBlank() }
         node.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.hint?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
@@ -129,11 +139,9 @@ class ElderAutofillService : AutofillService() {
         }
 
         for (i in 0 until node.childCount) {
-            walk(node.getChildAt(i), username, password, texts)?.let { domain ->
-                if (domain.isNotBlank()) return domain
-            }
+            foundDomain = foundDomain ?: walk(node.getChildAt(i), username, password, texts)
         }
-        return null
+        return foundDomain
     }
 
     /**
@@ -172,6 +180,11 @@ class ElderAutofillService : AutofillService() {
         if (idEntry.isNullOrBlank()) return false
         val lower = idEntry.lowercase()
         return lower.contains("password") || lower.contains("passwd") || lower.contains("kata_laluan")
+    }
+
+    private fun isBankingDomain(domain: String): Boolean {
+        val lower = domain.lowercase()
+        return BANKING_DOMAIN_MARKERS.any { lower.contains(it) }
     }
 
     override fun onFillRequest(
@@ -217,7 +230,7 @@ class ElderAutofillService : AutofillService() {
         // any login screen instead of digging through the app.
         if (!vault.isUnlocked) {
             if (fields.usernameFields.isNotEmpty() || fields.passwordFields.isNotEmpty()) {
-                buildUnlockDataset(fields)?.let {
+                buildUnlockDataset(fields, lookupKey)?.let {
                     builder.addDataset(it)
                     offered = true
                 }
@@ -296,15 +309,17 @@ class ElderAutofillService : AutofillService() {
      * the first fillable field with a null value (the standard
      * authentication-dataset pattern — Android resolves the field after unlock).
      */
-    private fun buildUnlockDataset(fields: DetectedFields): Dataset? {
+    private fun buildUnlockDataset(fields: DetectedFields, lookupKey: String): Dataset? {
         val anchorId = fields.usernameFields.firstOrNull()?.autofillId
             ?: fields.passwordFields.firstOrNull()?.autofillId
             ?: return null
         val intent = Intent(
-            com.jombantu.app.MainActivity.ACTION_OPEN_VAULT
+            applicationContext,
+            com.jombantu.app.MainActivity::class.java
         ).apply {
-            setPackage(packageName)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            action = com.jombantu.app.MainActivity.ACTION_OPEN_VAULT
+            putExtra(com.jombantu.app.MainActivity.EXTRA_VAULT_PACKAGE, lookupKey)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val pendingIntent = PendingIntent.getActivity(
             applicationContext,
@@ -331,7 +346,9 @@ class ElderAutofillService : AutofillService() {
         val builder = Dataset.Builder()
         var added = false
 
-        if (usernameValue != null) {
+        // Blank strings must never fill a field — a dataset value of "" would
+        // clear whatever the user already typed.
+        if (!usernameValue.isNullOrBlank()) {
             fields.usernameFields.forEach { node ->
                 node.autofillId?.let {
                     builder.setValue(
@@ -343,7 +360,7 @@ class ElderAutofillService : AutofillService() {
                 }
             }
         }
-        passwordValue?.let { pwd ->
+        passwordValue?.takeIf { it.isNotBlank() }?.let { pwd ->
             fields.passwordFields.forEach { node ->
                 node.autofillId?.let {
                     builder.setValue(
@@ -408,6 +425,12 @@ class ElderAutofillService : AutofillService() {
             if (webDomain != null) break
         }
         val resolvedDomain = webDomain
+        // Banking passwords entered on a bank's website inside Chrome/Edge
+        // must never be auto-saved, exactly like native banking apps.
+        if (resolvedDomain != null && isBankingDomain(resolvedDomain)) {
+            callback.onSuccess()
+            return
+        }
         val saveKey = if (isBrowser && resolvedDomain != null) {
             "web:${resolvedDomain.lowercase()}"
         } else {

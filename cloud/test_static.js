@@ -93,6 +93,8 @@ check("ui scamGuard joins screen lines with newline (per-line check works)", POR
 check("ui BM typo fixed: 'Tekan butang panduan' (no 'butaran')", !PORTAL_HTML.includes("butaran") && PORTAL_HTML.includes("Tekan butang panduan"));
 check("ui toggleMic onstop removes the recording bubble BEFORE the transcribing message", /mediaRec\.onstop=function\(\)\{[\s\S]{0,400}?removeLastSysMsg\(\);[\s\S]{0,600}?addMsg\('sys','⏳ ilmu-asr-v4\.2 is transcribing…'\);/.test(PORTAL_HTML));
 check("ui red box repositions on scroll/resize (tracks currentFbTarget)", PORTAL_HTML.includes("currentFbTarget") && PORTAL_HTML.includes("window.addEventListener('scroll'") && PORTAL_HTML.includes("window.addEventListener('resize'") && PORTAL_HTML.includes("$('page-fb').addEventListener('scroll'"));
+check("ui BM nav chat label is 'Pembantu Suara' (not 'Assistant Suara')", PORTAL_HTML.includes("navChat:'Pembantu Suara'") && !PORTAL_HTML.includes("Assistant Suara"));
+check("ui direct clicks on FB composer/post advance the step too", PORTAL_HTML.includes("advanceFbStep") && PORTAL_HTML.includes("$('fbComposerPrompt').addEventListener('click'") && PORTAL_HTML.includes("$('fbPostBtn').addEventListener('click'"));
 
 // ---- health check honesty ----
 check("worker health checks key AND upstream", /handleHealth/.test(workerSrc) && workerSrc.includes("configured: keyConfigured") && workerSrc.includes("upstream: upstreamOk") && workerSrc.includes("503"));
