@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.TextPaint
+import android.util.TypedValue
 import android.view.View
 import android.view.animation.LinearInterpolator
 import com.jombantu.app.model.TranslatedItem
@@ -87,23 +88,34 @@ class PassthroughHighlightView(context: Context) : View(context) {
     }
     private val translationBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        // Sleeker dark-teal capsule that stays readable without overwhelming
-        // the underlying app.
-        color = Color.parseColor("#DD0B4F4A")
+        // Slightly darker translucent teal fill so white text stays crisp.
+        color = Color.parseColor("#EB0B4F4A")
+    }
+    private val translationBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        color = 0x66FFFFFF
     }
     private val labelPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 16f * density
+        // TextPaint has its own public `density` field which shadows the view's
+        // density inside this apply block, making `16f * density` ~4x too small
+        // on QHD+ screens. Convert via sp so text scales correctly, then pin
+        // TextPaint.density explicitly for measureText consistency.
+        textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, 15f, resources.displayMetrics
+        )
+        density = this@PassthroughHighlightView.density
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
     private val translationPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 14.5f * density
+        // Same density-shadowing fix as labelPaint above.
+        textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, 13.5f, resources.displayMetrics
+        )
+        density = this@PassthroughHighlightView.density
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-    }
-    private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#44000000")
     }
 
     private val tempRectF = RectF()
@@ -263,8 +275,20 @@ class PassthroughHighlightView(context: Context) : View(context) {
         if (item.translatedText.isBlank()) return
         if (item.translatedText == item.originalText) return
 
-        val singleLineMax = screenW * 0.7f
-        val lines = wrapText(item.translatedText, translationPaint, singleLineMax)
+        val singleLineMax = screenW * 0.78f
+        var lines = wrapText(item.translatedText, translationPaint, singleLineMax)
+        // Cap on-screen badges to 2 wrapped lines; the full text always lives
+        // in the scrollable Top/Bottom Card, so a crowded badge can elide.
+        if (lines.size > 2) {
+            lines = lines.take(2).toMutableList()
+            var second = lines[1]
+            while (second.isNotEmpty() &&
+                measureTextWidth(second + "…", translationPaint) > singleLineMax
+            ) {
+                second = second.dropLast(1).trimEnd()
+            }
+            lines[1] = second + "…"
+        }
         val lineHeight = translationPaint.textSize * 1.25f
         val textW = lines.maxOf { measureTextWidth(it, translationPaint) }
         val badgeW = textW + 2 * 12f * density
@@ -306,15 +330,20 @@ class PassthroughHighlightView(context: Context) : View(context) {
             if (top + badgeH > screenH - 4f * density) break
         }
 
-        // Dim scrim behind the original text so the translation reads clearly.
-        val scrim = Rect(item.bounds)
-        if (scrim.width() > 0 && scrim.height() > 0) {
-            tempRectF.set(scrim)
-            canvas.drawRoundRect(tempRectF, 6f * density, 6f * density, scrimPaint)
-        }
+        candidate.set(left, top, left + badgeW, top + badgeH)
+        val overlapsAnother = placedRects.any { RectF.intersects(it, candidate) }
+        val offScreen = top < statusBarHeight() + 4f * density ||
+            top + badgeH > screenH - 8f * density
+        // A crowded badge is skipped entirely rather than stacked on top of
+        // another badge — the full translation remains in the scrollable card.
+        if (overlapsAnother || offScreen) return
 
+        // Fixed 10dp corner radius keeps multi-line badges rectangular instead
+        // of the awkward ovals a badgeH/2 capsule produced.
+        val cornerRadius = 10f * density
         tempRectF.set(left, top, left + badgeW, top + badgeH)
-        canvas.drawRoundRect(tempRectF, badgeH / 2f, badgeH / 2f, translationBgPaint)
+        canvas.drawRoundRect(tempRectF, cornerRadius, cornerRadius, translationBgPaint)
+        canvas.drawRoundRect(tempRectF, cornerRadius, cornerRadius, translationBorderPaint)
         var textY = top + 7f * density + translationPaint.textSize
         val textX = left + 12f * density
         lines.forEach { line ->

@@ -1,5 +1,6 @@
 package com.jombantu.app.overlay
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -22,8 +23,10 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -38,6 +41,7 @@ import com.jombantu.app.translation.ScreenTranslator
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.voice.VoiceHelper
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +123,7 @@ class FloatingOverlayService : Service() {
     // Window 3 — interactive top result / guidance card.
     private var topCardView: ViewGroup? = null
     private var topCardContentView: ViewGroup? = null
+    private var topCardDragHintView: TextView? = null
     private var topCardTextView: TextView? = null
     private var topCardActionBar: LinearLayout? = null
     private var topCardReplayBtn: TextView? = null
@@ -127,6 +132,9 @@ class FloatingOverlayService : Service() {
     private var topCardHasContent = false
     private var topCardText: String = ""
     private var topCardAtBottom = false
+    private var topCardUserPinned = false
+    private var topCardDragging = false
+    private var topCardAnimator: ValueAnimator? = null
 
     @Volatile
     private var bubbleState = BubbleVisualState.IDLE
@@ -243,6 +251,7 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        topCardAnimator?.cancel()
         serviceScope.cancel()
         guidanceController.shutdown()
         screenTranslator.shutdown()
@@ -257,13 +266,27 @@ class FloatingOverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Fires ONLY when the user swipes JomBantu itself away from Recents —
+     * never on Home press or app switches, so the bubble keeps working across
+     * Facebook / Touch 'n Go. Shuts down cleanly without auto-reappearing.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        clearOverlayAndStopGuidance()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         // Re-layout the bubble to stay on-screen after rotation.
         bubbleView?.let { snapBubbleToNearestEdge(it) }
-        // Reset the top card's actual WindowManager gravity/y back to TOP so
-        // a pre-rotation bottom position doesn't persist after the rotation.
-        repositionTopCard(null)
+        // Rotation invalidates the user's pinned y position; restart the card
+        // from the top with auto-dodge re-enabled.
+        topCardUserPinned = false
+        topCardAtBottom = false
+        topCardAnimator?.cancel()
+        snapTopCardTo(false, animate = false)
     }
 
     private fun startInForeground() {
@@ -519,6 +542,7 @@ class FloatingOverlayService : Service() {
     // Window 3 — interactive top result / guidance card
     // ------------------------------------------------------------------------
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun addTopCardWindow() {
         val density = resources.displayMetrics.density
         val context = this
@@ -533,8 +557,48 @@ class FloatingOverlayService : Service() {
             elevation = 6 * density
         }
 
-        val scrollView = MaxHeightScrollView(context, (180 * density).toInt()).apply {
-            isVerticalScrollBarEnabled = false
+        // Sleek drag handle strip at the very top of the card: grab and drag
+        // anywhere on it, or single-tap it to flip between top and bottom.
+        val dragHint = TextView(context).apply {
+            setTextColor(0xB3FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            isSingleLine = true
+        }
+        val dragHandle = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (30 * density).toInt()
+            )
+            addView(
+                View(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        (36 * density).toInt(),
+                        (4 * density).toInt()
+                    ).apply { marginEnd = (8 * density).toInt() }
+                    background = GradientDrawable().apply {
+                        cornerRadius = 2 * density
+                        setColor(0x99FFFFFF.toInt())
+                    }
+                }
+            )
+            addView(
+                dragHint,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        val scrollView = MaxHeightScrollView(context, (240 * density).toInt()).apply {
+            // Persistent scrollbar so it is obvious when a longer translation
+            // or explanation can be scrolled.
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
         }
         val textView = TextView(context).apply {
             setTextColor(Color.WHITE)
@@ -542,7 +606,7 @@ class FloatingOverlayService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setLineSpacing(2f * density, 1f)
             setPadding(
-                (16 * density).toInt(), (12 * density).toInt(),
+                (16 * density).toInt(), (4 * density).toInt(),
                 (16 * density).toInt(), (8 * density).toInt()
             )
         }
@@ -553,6 +617,7 @@ class FloatingOverlayService : Service() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
+        card.addView(dragHandle)
         card.addView(
             scrollView,
             LinearLayout.LayoutParams(
@@ -623,18 +688,181 @@ class FloatingOverlayService : Service() {
                 or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
+            // Gravity is ALWAYS TOP: vertical placement is driven purely by
+            // params.y so dragging tracks the finger 1:1 with no gravity flip.
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = statusBarHeightPx() + (8 * density).toInt()
+            y = topCardTopSnapY()
+        }
+
+        attachTopCardDrag(dragHandle, root, params, scrollView)
+
+        // A bottom-pinned card that grows/shrinks after a layout pass must
+        // re-derive its y so it never clips behind the nav bar nor floats too
+        // high above it.
+        root.addOnLayoutChangeListener { view, _, _, _, bottom, _, _, _, oldBottom ->
+            if (view.visibility != View.VISIBLE) return@addOnLayoutChangeListener
+            if (!topCardAtBottom || topCardDragging || topCardAnimator?.isRunning == true) {
+                return@addOnLayoutChangeListener
+            }
+            val lp = view.layoutParams as? WindowManager.LayoutParams ?: return@addOnLayoutChangeListener
+            if (bottom != oldBottom && lp.y != topCardBottomSnapY()) {
+                lp.y = topCardBottomSnapY()
+                runCatching { windowManager.updateViewLayout(view, lp) }
+            }
         }
 
         windowManager.addView(root, params)
         topCardView = root
         topCardContentView = card
+        topCardDragHintView = dragHint
         topCardTextView = textView
         topCardActionBar = actionBar
         topCardReplayBtn = actionReplay
         topCardNextBtn = actionNext
         topCardCloseBtn = actionClose
+    }
+
+    /**
+     * Drag + tap handling for the card's drag handle strip. ACTION_DOWN
+     * captures the anchor, ACTION_MOVE tracks the finger 1:1 (clamped between
+     * snap positions), ACTION_UP either treats a still finger as a toggle tap
+     * or commits a decisive flick/drag toward the closer edge.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachTopCardDrag(
+        handle: View,
+        root: View,
+        params: WindowManager.LayoutParams,
+        scrollView: ScrollView
+    ) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var downRawY = 0f
+        var startY = 0
+        var moved = false
+
+        handle.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    topCardAnimator?.cancel()
+                    downRawY = event.rawY
+                    startY = params.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - downRawY
+                    if (moved || abs(dy) > touchSlop) {
+                        moved = true
+                        topCardDragging = true
+                        params.y = (startY + dy).toInt()
+                            .coerceIn(topCardTopSnapY(), topCardBottomSnapY())
+                        runCatching { windowManager.updateViewLayout(root, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    topCardDragging = false
+                    topCardUserPinned = true
+                    if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
+                        // Single tap on the handle flips top <-> bottom.
+                        snapTopCardTo(!topCardAtBottom, animate = true)
+                    } else {
+                        val dy = event.rawY - downRawY
+                        val snapToBottom = if (abs(dy) >= 48 * resources.displayMetrics.density) {
+                            dy > 0
+                        } else {
+                            (params.y - topCardTopSnapY()) >
+                                (topCardBottomSnapY() - params.y)
+                        }
+                        snapTopCardTo(snapToBottom, animate = true)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Allow dragging from the text area itself when the text does not need
+        // to scroll — otherwise return false so scrolling and button taps work
+        // 100% normally.
+        var contentDownRawY = 0f
+        var contentStartY = 0
+        var contentMoved = false
+        scrollView.setOnTouchListener { _, event ->
+            val scrollable =
+                scrollView.canScrollVertically(1) || scrollView.canScrollVertically(-1)
+            if (scrollable) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    topCardAnimator?.cancel()
+                    contentDownRawY = event.rawY
+                    contentStartY = params.y
+                    contentMoved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - contentDownRawY
+                    if (contentMoved || abs(dy) > touchSlop) {
+                        contentMoved = true
+                        topCardDragging = true
+                        params.y = (contentStartY + dy).toInt()
+                            .coerceIn(topCardTopSnapY(), topCardBottomSnapY())
+                        runCatching { windowManager.updateViewLayout(root, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!contentMoved) return@setOnTouchListener false
+                    topCardDragging = false
+                    topCardUserPinned = true
+                    val dy = event.rawY - contentDownRawY
+                    val snapToBottom = if (abs(dy) >= 48 * resources.displayMetrics.density) {
+                        dy > 0
+                    } else {
+                        (params.y - topCardTopSnapY()) >
+                            (topCardBottomSnapY() - params.y)
+                    }
+                    snapTopCardTo(snapToBottom, animate = true)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun topCardTopSnapY(): Int =
+        statusBarHeightPx() + (8 * resources.displayMetrics.density).toInt()
+
+    private fun topCardBottomSnapY(): Int {
+        val density = resources.displayMetrics.density
+        val measuredCardHeight =
+            topCardView?.height?.takeIf { it > 0 } ?: (200 * density).toInt()
+        return (realScreenHeightPx() - measuredCardHeight -
+            navigationBarHeightPx() - (16 * density).toInt())
+            .coerceAtLeast(topCardTopSnapY())
+    }
+
+    /** Smoothly (or instantly) moves the card to the top or bottom snap position. */
+    private fun snapTopCardTo(bottom: Boolean, animate: Boolean = true) {
+        topCardAnimator?.cancel()
+        topCardAtBottom = bottom
+        val view = topCardView ?: return
+        val params = view.layoutParams as? WindowManager.LayoutParams ?: return
+        val targetY = if (bottom) topCardBottomSnapY() else topCardTopSnapY()
+        if (!animate) {
+            params.y = targetY
+            runCatching { windowManager.updateViewLayout(view, params) }
+            return
+        }
+        topCardAnimator = ValueAnimator.ofInt(params.y, targetY).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { animator ->
+                params.y = animator.animatedValue as Int
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+            start()
+        }
     }
 
     private fun styleTopCardButton(btn: TextView) {
@@ -688,6 +916,13 @@ class FloatingOverlayService : Service() {
                 root.visibility = View.VISIBLE
                 root.animate().alpha(1f).setDuration(150).start()
             }
+            // Bottom-pinned cards re-derive their y after the new text is
+            // measured, so a taller card never overlaps the navigation bar.
+            root.post {
+                if (topCardAtBottom && !topCardDragging) {
+                    snapTopCardTo(true, animate = false)
+                }
+            }
         }
     }
 
@@ -695,10 +930,18 @@ class FloatingOverlayService : Service() {
         topCardHasContent = false
         topCardText = ""
         topCardView?.visibility = View.GONE
+        topCardUserPinned = false
+        // Next card starts fresh from the top with no stale user pin.
+        snapTopCardTo(false, animate = false)
     }
 
     private fun refreshTopCardLabels() {
         val lang = LanguageManager.language.value
+        topCardDragHintView?.text = when (lang) {
+            AppLanguage.ZH -> "↕ 上下拖动"
+            AppLanguage.BM -> "↕ Seret atas/bawah"
+            AppLanguage.EN -> "↕ Drag top/bottom"
+        }
         topCardReplayBtn?.text = when (lang) {
             AppLanguage.ZH -> "🔊 重听"
             AppLanguage.BM -> "🔊 Ulang"
@@ -754,19 +997,13 @@ class FloatingOverlayService : Service() {
      * the target is null or lower on screen.
      */
     private fun repositionTopCard(target: Rect?) {
+        // Once the user pins the card, auto-dodge must never fight their choice.
+        if (topCardUserPinned) return
         val density = resources.displayMetrics.density
         val threshold = statusBarHeightPx() + (220 * density).toInt()
         val moveToBottom = target != null && target.top < threshold
         if (moveToBottom == topCardAtBottom) return
-        topCardAtBottom = moveToBottom
-        topCardView?.let { view ->
-            val params = view.layoutParams as? WindowManager.LayoutParams ?: return
-            params.gravity = if (moveToBottom) Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            else Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            params.y = if (moveToBottom) (72 * density).toInt()
-            else statusBarHeightPx() + (12 * density).toInt()
-            runCatching { windowManager.updateViewLayout(view, params) }
-        }
+        snapTopCardTo(moveToBottom, animate = topCardView?.visibility == View.VISIBLE)
     }
 
     /** ScrollView that never grows past [maxHeightPx]; content scrolls instead. */
@@ -1125,6 +1362,7 @@ class FloatingOverlayService : Service() {
     }
 
     private fun removeAllWindows() {
+        topCardAnimator?.cancel()
         highlightView?.let { runCatching { windowManager.removeView(it) } }
         expandedPanel?.let { runCatching { windowManager.removeView(it) } }
         bubbleView?.let { runCatching { windowManager.removeView(it) } }
@@ -1134,6 +1372,7 @@ class FloatingOverlayService : Service() {
         bubbleView = null
         topCardView = null
         topCardContentView = null
+        topCardDragHintView = null
         topCardTextView = null
         topCardActionBar = null
         topCardReplayBtn = null
