@@ -28,7 +28,7 @@ android {
         buildConfigField(
             "String",
             "API_BASE_URL",
-            "\"${localProperties.getProperty("API_BASE_URL") ?: "https://api.ilmu.ai/v1"}\""
+            "\"${localProperties.getProperty("API_BASE_URL") ?: "https://jombantu-ilmu.jombantu-cloud.workers.dev/v1"}\""
         )
         buildConfigField(
             "String",

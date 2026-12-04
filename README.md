@@ -3,6 +3,10 @@
 > **Built with ILMUcode for the YTL AI Labs `ILMUcode: Jom Bina` Hackathon**  
 > Powered end-to-end by Malaysia's sovereign **ILMU Multimodal Stack** (`ilmu-glm-5.3`, `ilmu-glm-5.3-flash`, `ilmu-vision-v1.3`, `ilmu-asr-v4.2`, `ilmu-tts-v2.1`).
 
+- **Live Web Demo & APK Portal**: https://jombantu-ilmu.jombantu-cloud.workers.dev
+- **Download Android APK (v1.0, Key-Free Proxy Build)**: https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk
+- **GitHub Repository**: https://github.com/liangquan7/jombantu
+
 ---
 
 ## 1. The Real Problem & Our Real User

@@ -3,8 +3,8 @@
 // all AI calls go through the same-origin /v1/* proxy, which injects the
 // ILMU API key server-side.
 
-const APK_DOWNLOAD_URL = "https://github.com/liangquan7/ilmuhackathon/releases/latest/download/JomBantu-v1.0.apk";
-const GITHUB_REPO_URL = "https://github.com/liangquan7/ilmuhackathon";
+const APK_DOWNLOAD_URL = "https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk";
+const GITHUB_REPO_URL = "https://github.com/liangquan7/jombantu";
 
 export const PORTAL_HTML = `<!DOCTYPE html>
 <html lang="en">
