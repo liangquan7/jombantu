@@ -16,16 +16,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.RecordVoiceOver
-import androidx.compose.material3.AssistChip
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -49,6 +48,7 @@ import com.jombantu.app.model.GuidanceStatus
 import com.jombantu.app.model.GuidanceStepResult
 import com.jombantu.app.model.TranslationBatchResult
 import com.jombantu.app.model.UiNodeItem
+import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.AppStrings
 import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.ui.sandbox.SandboxScenario
@@ -130,11 +130,23 @@ fun SandboxScreen(strings: AppStrings) {
         refreshOfflineScamWarning()
         spokenInstruction = when (selectedScenario) {
             SandboxScenario.Facebook ->
-                "Offline mode: tap the highlighted button — ${currentScreen.stepName}"
+                when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "离线模式：请点击高亮的按钮 — ${currentScreen.stepName}"
+                    AppLanguage.BM -> "Mod luar talian: ketik butang yang diserlahkan — ${currentScreen.stepName}"
+                    AppLanguage.EN -> "Offline mode: tap the highlighted button — ${currentScreen.stepName}"
+                }
             SandboxScenario.Notices ->
-                "Offline mode: read this notice, then tap Next to continue"
+                when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "离线模式：阅读这份通知，然后点击“下一步”继续"
+                    AppLanguage.BM -> "Mod luar talian: baca notis ini, kemudian ketik Seterusnya untuk teruskan"
+                    AppLanguage.EN -> "Offline mode: read this notice, then tap Next to continue"
+                }
             SandboxScenario.SignUp ->
-                "Offline mode: fill in this field — ${currentScreen.stepName}"
+                when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "离线模式：请填写这个字段 — ${currentScreen.stepName}"
+                    AppLanguage.BM -> "Mod luar talian: isi medan ini — ${currentScreen.stepName}"
+                    AppLanguage.EN -> "Offline mode: fill in this field — ${currentScreen.stepName}"
+                }
         }
     }
 
@@ -253,37 +265,52 @@ fun SandboxScreen(strings: AppStrings) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-    // Scenario selector
+    // Scenario selector: horizontally scrollable so no chip is ever squeezed
+    // to zero width in longer BM/EN labels.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        listOf(
+        val scenarioLabels = mapOf(
             SandboxScenario.Facebook to strings.scenarioFacebook,
             SandboxScenario.Notices to strings.scenarioNotice,
             SandboxScenario.SignUp to strings.scenarioSignup
-        ).forEach { (scenario, label) ->
-            AssistChip(
+        )
+        listOf(
+            SandboxScenario.Facebook,
+            SandboxScenario.Notices,
+            SandboxScenario.SignUp
+        ).forEach { scenario ->
+            val label = scenarioLabels.getValue(scenario)
+            FilterChip(
+                selected = (scenario == selectedScenario),
                 onClick = { resetScenario(scenario) },
                 label = {
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
                         fontWeight = if (scenario == selectedScenario) FontWeight.Bold else FontWeight.Normal
                     )
-                },
-                leadingIcon = if (scenario == selectedScenario) {
-                    { Icon(Icons.Filled.Refresh, contentDescription = null, Modifier.size(18.dp)) }
-                } else null
+                }
             )
         }
     }
 
+    val scenarioLabel = when (selectedScenario) {
+        SandboxScenario.Facebook -> strings.scenarioFacebook
+        SandboxScenario.Notices -> strings.scenarioNotice
+        SandboxScenario.SignUp -> strings.scenarioSignup
+    }
+
     Column(
         modifier = Modifier
-            .fillMaxSize()
+            .weight(1f)
+            .fillMaxWidth()
             .padding(horizontal = 16.dp)
             .verticalScroll(rememberScrollState())
     ) {
@@ -321,14 +348,22 @@ fun SandboxScreen(strings: AppStrings) {
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Text(
-                        text = "🛡 Privacy Shield",
+                        text = when (LanguageManager.language.value) {
+                            AppLanguage.ZH -> "🛡 隐私保护已启动"
+                            AppLanguage.BM -> "🛡 Perisai Privasi"
+                            AppLanguage.EN -> "🛡 Privacy Shield"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onTertiaryContainer
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Password field detected — screen viewing paused. Use the offline password helper below.",
+                        text = when (LanguageManager.language.value) {
+                            AppLanguage.ZH -> "检测到密码输入框 — 已暂停查看画面。请使用下方的离线密码助手。"
+                            AppLanguage.BM -> "Medan kata laluan dikesan — pandangan skrin dijeda. Gunakan pembantu kata laluan luar talian di bawah."
+                            AppLanguage.EN -> "Password field detected — screen viewing paused. Use the offline password helper below."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onTertiaryContainer
                     )
@@ -340,7 +375,11 @@ fun SandboxScreen(strings: AppStrings) {
         // Offline fallback indicator.
         if (offlineFallbackActive) {
             Text(
-                text = "Offline mode — showing built-in guidance (cloud AI unavailable)",
+                text = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "离线模式 — 正在显示内置指导（云端 AI 暂不可用）"
+                    AppLanguage.BM -> "Mod luar talian — panduan terbina dalam dipaparkan (AI awan tidak tersedia)"
+                    AppLanguage.EN -> "Offline mode — showing built-in guidance (cloud AI unavailable)"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -365,7 +404,11 @@ fun SandboxScreen(strings: AppStrings) {
                     .verticalScroll(rememberScrollState())
             ) {
                 Text(
-                    text = "${selectedScenario.title} — ${currentScreen.stepName}",
+                    text = if (currentScreen.stepName != selectedScenario.title) {
+                        "$scenarioLabel · ${currentScreen.stepName}"
+                    } else {
+                        scenarioLabel
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -472,7 +515,11 @@ fun SandboxScreen(strings: AppStrings) {
                     color = MaterialTheme.colorScheme.tertiaryContainer
                 ) {
                     Text(
-                        text = "Tip: use the offline password helper below to generate and copy a strong password — it never leaves your phone.",
+                        text = when (LanguageManager.language.value) {
+                            AppLanguage.ZH -> "提示：使用下方的离线密码助手生成并复制强密码 — 密码绝不离开您的手机。"
+                            AppLanguage.BM -> "Tip: gunakan pembantu kata laluan luar talian di bawah untuk jana dan salin kata laluan kukuh — ia tidak pernah meninggalkan telefon anda."
+                            AppLanguage.EN -> "Tip: use the offline password helper below to generate and copy a strong password — it never leaves your phone."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.padding(12.dp)
