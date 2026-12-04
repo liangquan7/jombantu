@@ -81,6 +81,11 @@ class GuidanceController(
     @Volatile private var lastHandledInteractionAt = 0L
     @Volatile private var lastHighlightRect: Rect? = null
     @Volatile private var lastHighlightLabel: String? = null
+
+    /** De-duplication state so dynamic screens never loop the same speech. */
+    @Volatile private var lastSpokenInstruction: String? = null
+    @Volatile private var lastGuidedPackage: String? = null
+    @Volatile private var lastTargetNodeId: Int? = null
     private var loopJob: Job? = null
     private var voiceCaptureJob: Job? = null
     private var activePlanJob: Job? = null
@@ -111,6 +116,9 @@ class GuidanceController(
                 lastScreenSignature = null
                 lastHighlightRect = null
                 lastHighlightLabel = null
+                lastSpokenInstruction = null
+                lastGuidedPackage = null
+                lastTargetNodeId = null
                 visionFailed = false
                 privacyPauseAnnounced = false
                 activePlanJob?.cancel()
@@ -275,6 +283,9 @@ class GuidanceController(
                 lastScreenSignature = null
                 lastHighlightRect = null
                 lastHighlightLabel = null
+                lastSpokenInstruction = null
+                lastGuidedPackage = null
+                lastTargetNodeId = null
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -389,6 +400,9 @@ class GuidanceController(
                 lastScreenSignature = null
                 lastHighlightRect = null
                 lastHighlightLabel = null
+                lastSpokenInstruction = null
+                lastGuidedPackage = null
+                lastTargetNodeId = null
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -420,8 +434,10 @@ class GuidanceController(
     /**
      * Watches accessibility window events (user taps / screen changes). After
      * the [DEBOUNCE_MS] debounce window with a NEW screen signature, the next
-     * guidance step is planned. Stale red boxes are cleared immediately when
-     * the user interacts, so no outdated highlight survives a transition.
+     * guidance step is planned. Stale red boxes are cleared immediately after
+     * a REAL navigation event (window switch or user tap) only — never on the
+     * noisy lastWindowEventAt churn fired every few seconds by ad carousels,
+     * clocks and animations.
      */
     private fun beginEventLoop() {
         loopJob?.cancel()
@@ -436,11 +452,11 @@ class GuidanceController(
                 val eventAt = service.lastWindowEventAt
                 if (eventAt > lastSeenEventAt) {
                     lastSeenEventAt = eventAt
-                    // Clear the stale red box ONLY after a real interaction
-                    // (tap/scroll/window switch) — not on noisy animation /
-                    // video TYPE_WINDOW_CONTENT_CHANGED churn.
-                    if (service.lastInteractionEventAt > lastHandledInteractionAt) {
-                        lastHandledInteractionAt = service.lastInteractionEventAt
+                    // Clear the stale red box ONLY after a real navigation
+                    // event (window switch or user tap). TYPE_WINDOW_CONTENT_CHANGED
+                    // and carousel scrolls never land here.
+                    if (service.lastNavigationEventAt > lastHandledInteractionAt) {
+                        lastHandledInteractionAt = service.lastNavigationEventAt
                         if (service.currentShieldState != PrivacyShieldState.PAUSED) {
                             overlay.clearHighlight()
                         }
@@ -473,8 +489,8 @@ class GuidanceController(
             val now = service.lastWindowEventAt
             if (now > latest) {
                 latest = now
-                if (service.lastInteractionEventAt > lastHandledInteractionAt) {
-                    lastHandledInteractionAt = service.lastInteractionEventAt
+                if (service.lastNavigationEventAt > lastHandledInteractionAt) {
+                    lastHandledInteractionAt = service.lastNavigationEventAt
                     overlay.clearHighlight()
                 }
             }
@@ -592,7 +608,7 @@ class GuidanceController(
             }
 
             if (myToken != sessionToken.get()) return
-            handleStepResult(goal, result, snapshot, usedVision, myToken)
+            handleStepResult(goal, result, snapshot, usedVision, myToken, force)
         } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
             if (myToken != sessionToken.get()) return
             lastScreenSignature = null
@@ -641,7 +657,8 @@ class GuidanceController(
         result: GuidanceStepResult?,
         snapshot: com.jombantu.app.accessibility.ScreenSnapshot,
         usedVision: Boolean,
-        myToken: Long
+        myToken: Long,
+        force: Boolean
     ) {
         val strings = currentStrings()
 
@@ -741,11 +758,49 @@ class GuidanceController(
                             visionResult.spokenInstruction,
                             isLoading = false
                         )
+                        lastSpokenInstruction = visionResult.spokenInstruction
+                        lastGuidedPackage = snapshot.packageName
+                        lastTargetNodeId = null
                         speak(visionResult.spokenInstruction)
                         return
                     }
                 }
             }
+        }
+
+        // Fallback highlight match by shortLabel: buttons like "账单" / "Bills"
+        // still get a red box even when the node id could not be resolved.
+        if (targetRect == null && !usedVision && result.shortLabel.isNotBlank()) {
+            val wanted = result.shortLabel.trim()
+            if (wanted.length >= 2) {
+                targetRect = snapshot.nodes.firstOrNull { node ->
+                    node.clickable && node.visibleText.isNotBlank() &&
+                        node.visibleText.length >= 2 && (
+                        node.visibleText.contains(wanted, ignoreCase = true) ||
+                            wanted.contains(node.visibleText, ignoreCase = true)
+                        )
+                }?.bounds
+            }
+        }
+
+        val instruction = result.spokenInstruction.ifBlank { strings.guidanceNextStepFallback }
+
+        // Automatic background pump on a dynamic screen (ad carousels etc.):
+        // when this is the SAME step we already guided, silently refresh the
+        // highlight box and return WITHOUT re-speaking or counting a step —
+        // the speech loop must never repeat on churn-refreshed screens.
+        if (!force && isSameStepAsLast(snapshot.packageName, result.targetNodeId, instruction)) {
+            if (targetRect != null && !targetRect.isEmpty) {
+                overlay.updateBubbleState(BubbleVisualState.GUIDING)
+                overlay.showHighlight(targetRect, result.shortLabel)
+                lastHighlightRect = Rect(targetRect)
+                lastHighlightLabel = result.shortLabel
+            } else {
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
+            }
+            // End the loading card (no re-speaking) so the bubble never stays THINKING.
+            overlay.showBanner(BannerKind.INSTRUCTION, instruction, isLoading = false)
+            return
         }
 
         if (targetRect != null && !targetRect.isEmpty) {
@@ -769,13 +824,35 @@ class GuidanceController(
         // and restore the interactive top card (Replay/Next/Close buttons).
         // The bubble only drops to IDLE when NO highlight box is active — a
         // live red box keeps it GUIDING.
-        val instruction = result.spokenInstruction.ifBlank { strings.guidanceNextStepFallback }
         if (targetRect == null || targetRect.isEmpty) {
             overlay.updateBubbleState(BubbleVisualState.IDLE)
         }
+        lastSpokenInstruction = instruction
+        lastGuidedPackage = snapshot.packageName
+        lastTargetNodeId = result.targetNodeId
         overlay.showBanner(BannerKind.INSTRUCTION, instruction, isLoading = false)
         speak(instruction)
     }
+
+    /**
+     * True when this step is the same one we already guided: same package and
+     * either the same target node id or a near-identical spoken instruction
+     * (normalized: lowercased, punctuation and whitespace stripped).
+     */
+    private fun isSameStepAsLast(pkg: String, targetId: Int?, instruction: String): Boolean {
+        if (pkg != lastGuidedPackage) return false
+        if (targetId != null && targetId == lastTargetNodeId) return true
+        val last = lastSpokenInstruction ?: return false
+        val a = normalizeStepText(instruction)
+        val b = normalizeStepText(last)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        if (a.length >= 8 && b.length >= 8 && (a.contains(b) || b.contains(a))) return true
+        return false
+    }
+
+    private fun normalizeStepText(text: String): String =
+        text.lowercase().replace(Regex("[\\p{P}\\p{S}\\s]"), "")
 
     private fun normalizedToRect(box: IntArray, screenW: Int, screenH: Int): Rect {
         // [ymin, xmin, ymax, xmax] normalized 0..1000 -> screen pixels.
@@ -820,6 +897,9 @@ class GuidanceController(
         overlay.clearHighlight()
         lastHighlightRect = null
         lastHighlightLabel = null
+        lastSpokenInstruction = null
+        lastGuidedPackage = null
+        lastTargetNodeId = null
         val cleanMsg = message?.trim().orEmpty()
         val bannerText = when {
             cleanMsg.isNotBlank() -> cleanMsg
@@ -841,6 +921,9 @@ class GuidanceController(
             activeGoal = null
             loopJob?.cancel()
             loopJob = null
+            lastSpokenInstruction = null
+            lastGuidedPackage = null
+            lastTargetNodeId = null
         }
         overlay.clearHighlight()
     }

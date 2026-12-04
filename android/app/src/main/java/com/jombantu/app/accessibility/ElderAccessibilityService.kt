@@ -193,6 +193,16 @@ class ElderAccessibilityService : AccessibilityService() {
     var lastInteractionEventAt: Long = 0L
         private set
 
+    /**
+     * Timestamp of the last REAL navigation event: a window switch
+     * (TYPE_WINDOW_STATE_CHANGED) or a user tap (TYPE_VIEW_CLICKED) ONLY.
+     * Never updated by TYPE_WINDOW_CONTENT_CHANGED or TYPE_VIEW_SCROLLED, so
+     * auto-scrolling ad carousels, clocks and animations never fire it.
+     */
+    @Volatile
+    var lastNavigationEventAt: Long = 0L
+        private set
+
     /** Screen bounds of the most recently clicked node, if known. */
     @Volatile
     var lastClickedBounds: Rect? = null
@@ -239,9 +249,18 @@ class ElderAccessibilityService : AccessibilityService() {
         val eventType = event.eventType
         when (eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 lastInteractionEventAt = System.currentTimeMillis()
+                lastNavigationEventAt = lastInteractionEventAt
+            }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                // Horizontal auto-scrolling ad carousels (Touch 'n Go / Shopee /
+                // Facebook banner rotators) are background churn, not user
+                // interaction: they must never count as interaction, emit
+                // scroll events, or disturb guidance.
+                if (!isAutoCarouselScroll(event)) {
+                    lastInteractionEventAt = System.currentTimeMillis()
+                }
             }
             else -> { /* TYPE_WINDOW_CONTENT_CHANGED etc. stay non-interactions */ }
         }
@@ -255,7 +274,7 @@ class ElderAccessibilityService : AccessibilityService() {
                 Rect().also { node.getBoundsInScreen(it) }
             }
         }
-        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && !isAutoCarouselScroll(event)) {
             _scrollEvents.value = System.currentTimeMillis()
         }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -272,6 +291,23 @@ class ElderAccessibilityService : AccessibilityService() {
                 refreshShieldState(pkg)
             }
         }
+    }
+
+    /**
+     * True for horizontal auto-scrolling carousel events: ViewPager /
+     * HorizontalScrollView class names, or (API 28+) a scroll with a
+     * horizontal delta but zero vertical delta — the signature of a
+     * banner-ad rotator rather than a user list scroll.
+     */
+    private fun isAutoCarouselScroll(event: AccessibilityEvent): Boolean {
+        val className = event.className?.toString().orEmpty()
+        if (className.contains("ViewPager") || className.contains("HorizontalScrollView")) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (event.scrollDeltaY == 0 && event.scrollDeltaX != 0) return true
+        }
+        return false
     }
 
     /**
