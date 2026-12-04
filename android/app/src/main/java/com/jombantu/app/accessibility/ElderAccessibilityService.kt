@@ -89,9 +89,16 @@ class ElderAccessibilityService : AccessibilityService() {
         private val BANKING_KEYWORDS = listOf(
             "bank", "ewallet", "maybank", "cimb", "pbebank",
             "rhb", "ambank", "hongleong", "bankislam", "tngdigital",
-            "duitnow", "boost", "hlb", "uob", "ocbc", "bsn",
-            "alliance", "bigpay", "grabpay", "affin", "publicbank",
+            "duitnow", "myboost", "hlb", "uob", "ocbc", "mybsn",
+            "alliancebank", "bigpay", "grabpay", "affin", "publicbank",
             "gxbank", "aeonbank"
+        )
+
+        /** Banking domains spotted in visible text (browser banking pages). */
+        private val BANKING_DOMAINS = listOf(
+            "maybank2u", "cimbclicks", "pbebank", "hlb.com.my", "hongleongconnect",
+            "rhbgroup", "ambank", "bankislam", "affinonline", "allianceonline",
+            "uob.com.my", "ocbc.com.my", "mybsn", "touchngo", "tngdigital", "gxbank"
         )
 
         /** Screens belonging to these are pure noise for reading purposes. */
@@ -512,7 +519,44 @@ class ElderAccessibilityService : AccessibilityService() {
             currentShieldState = PrivacyShieldState.PAUSED
             return false
         }
+        // Browser banking pages: Chrome/Samsung Internet/Edge show a bank
+        // website inside a non-banking package, with no focused password field.
+        // A quick shallow scan of visible text/content descriptions for banking
+        // domains or sensitive screen text (Secure2u, PIN prompts) blocks the
+        // screenshot — a bank site open in a browser is NEVER captured.
+        if (containsBankingBrowserContent(root)) {
+            if (!isBankingAssistAllowed(this)) {
+                currentShieldState = PrivacyShieldState.PAUSED
+            }
+            return false
+        }
         return true
+    }
+
+    /**
+     * Shallow visible-node scan (capped at 80 nodes) for banking-domain strings
+     * or sensitive screen text, so banking websites opened inside browsers are
+     * treated exactly like native banking apps.
+     */
+    private fun containsBankingBrowserContent(root: AccessibilityNodeInfo): Boolean {
+        var scanned = 0
+        var matched = false
+        walkNodeTree(root) { node ->
+            if (scanned >= MAX_NODES || matched) return@walkNodeTree false
+            if (!node.isVisibleToUser) return@walkNodeTree true
+            scanned++
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            val lower = (text + desc).lowercase()
+            if (lower.isNotBlank() &&
+                (BANKING_DOMAINS.any { lower.contains(it) } || isSensitiveScreenText(lower))
+            ) {
+                matched = true
+                return@walkNodeTree false
+            }
+            true
+        }
+        return matched
     }
 
     /**
@@ -550,7 +594,11 @@ class ElderAccessibilityService : AccessibilityService() {
                     val bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, null)
                     if (bitmap != null) {
                         val softwareBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
-                        base64 = encodeJpegBase64(softwareBitmap)
+                        try {
+                            base64 = encodeJpegBase64(softwareBitmap)
+                        } finally {
+                            runCatching { softwareBitmap.recycle() }
+                        }
                         runCatching { bitmap.recycle() }
                     }
                 } finally {
@@ -627,8 +675,12 @@ class ElderAccessibilityService : AccessibilityService() {
             bitmap.compress(Bitmap.CompressFormat.JPEG, 60, stream)
             stream.toByteArray()
         }
-        if (bitmap !== source) runCatching { source.recycle() }
-        return if (bytes.isEmpty()) null else Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return try {
+            if (bytes.isEmpty()) null else Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } finally {
+            if (bitmap !== source) runCatching { bitmap.recycle() }
+            runCatching { source.recycle() }
+        }
     }
 
     private fun screenBounds(): Rect {

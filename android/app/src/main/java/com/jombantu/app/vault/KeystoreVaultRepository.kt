@@ -124,6 +124,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
      * Decrypts and loads the vault into [entries]. Returns true if a vault
      * exists and was decrypted (or if there is no vault yet — first unlock).
      */
+    @Synchronized
     fun unlock(): Boolean {
         if (isUnlocked) return true
         if (!vaultFile.exists()) {
@@ -147,6 +148,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         _entries.value = emptyList()
     }
 
+    @Synchronized
     fun saveOrUpdateEntry(
         appLabel: String,
         packageName: String,
@@ -181,6 +183,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         return entry
     }
 
+    @Synchronized
     fun deleteEntry(id: String) {
         check(isUnlocked) { "Vault is locked" }
         persist(_entries.value.filterNot { it.id == id })
@@ -289,6 +292,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
      * Decrypts a recovery code and merges entries back into this vault.
      * Returns the number of entries imported. Throws on wrong passphrase.
      */
+    @Synchronized
     fun importEncryptedBackup(backupCode: String, passphrase: String): Int {
         check(isUnlocked) { "Vault is locked" }
         val code = backupCode.trim()
@@ -353,6 +357,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
      * returns false and leaves the vault file untouched (fail closed, never
      * destroy the only copy).
      */
+    @Synchronized
     fun resetVaultWithBackup(): Boolean {
         if (vaultFile.exists()) {
             val backup = File(context.filesDir, "vault_corrupted.bak")

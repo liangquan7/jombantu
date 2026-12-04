@@ -107,6 +107,8 @@ class PassthroughHighlightView(context: Context) : View(context) {
     }
 
     private val tempRectF = RectF()
+    // Reused across frames so the 60fps pulse animation never allocates Paths.
+    private val arrowPath = android.graphics.Path()
 
     // --------------------------------------------------------------------------
     // Public API (called from the service on the main thread)
@@ -194,30 +196,33 @@ class PassthroughHighlightView(context: Context) : View(context) {
         drawArrowInto(canvas, box)
 
         // Label pill placed above the box (or below if there is no room).
-        val label = h.shortLabel.ifBlank { " " }
-        val textW = measureTextWidth(label, labelPaint)
-        val pillW = textW + 2 * 14f * density
-        val pillH = labelPaint.textSize + 2 * 8f * density
-        val pillLeft = clamp(
-            box.centerX() - pillW / 2f,
-            8f * density,
-            screenW - pillW - 8f * density
-        )
-        var pillTop = box.top - pillH - 14f * density
-        var arrowDown = true
-        if (pillTop < statusBarHeight() + 8f * density) {
-            pillTop = min(box.bottom + 14f * density, screenH - pillH - 8f * density)
-            arrowDown = false
+        // An empty label draws no pill at all instead of a blank capsule.
+        val label = h.shortLabel.trim()
+        if (label.isNotEmpty()) {
+            val textW = measureTextWidth(label, labelPaint)
+            val pillW = textW + 2 * 14f * density
+            val pillH = labelPaint.textSize + 2 * 8f * density
+            val pillLeft = clamp(
+                box.centerX() - pillW / 2f,
+                8f * density,
+                screenW - pillW - 8f * density
+            )
+            var pillTop = box.top - pillH - 14f * density
+            var arrowDown = true
+            if (pillTop < statusBarHeight() + 8f * density) {
+                pillTop = min(box.bottom + 14f * density, screenH - pillH - 8f * density)
+                arrowDown = false
+            }
+            tempRectF.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            canvas.drawRoundRect(tempRectF, pillH / 2f, pillH / 2f, labelBgPaint)
+            canvas.drawText(
+                label,
+                pillLeft + 14f * density,
+                pillTop + 8f * density + labelPaint.textSize * 0.85f,
+                labelPaint
+            )
+            drawArrow(canvas, box, pillLeft + pillW / 2f, arrowDown)
         }
-        tempRectF.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
-        canvas.drawRoundRect(tempRectF, pillH / 2f, pillH / 2f, labelBgPaint)
-        canvas.drawText(
-            label,
-            pillLeft + 14f * density,
-            pillTop + 8f * density + labelPaint.textSize * 0.85f,
-            labelPaint
-        )
-        drawArrow(canvas, box, pillLeft + pillW / 2f, arrowDown)
     }
 
     private fun drawArrowInto(canvas: Canvas, box: Rect) {
@@ -225,31 +230,29 @@ class PassthroughHighlightView(context: Context) : View(context) {
         val cy = box.exactCenterY()
         val x0 = box.left - 6f * density
         val size = 7f * density
-        val path = android.graphics.Path().apply {
-            moveTo(x0 - size, cy - size)
-            lineTo(x0 - size, cy + size)
-            lineTo(x0 + size * 0.4f, cy)
-            close()
-        }
-        canvas.drawPath(path, arrowPaint)
+        arrowPath.reset()
+        arrowPath.moveTo(x0 - size, cy - size)
+        arrowPath.lineTo(x0 - size, cy + size)
+        arrowPath.lineTo(x0 + size * 0.4f, cy)
+        arrowPath.close()
+        canvas.drawPath(arrowPath, arrowPaint)
     }
 
     private fun drawArrow(canvas: Canvas, box: Rect, pillCenterX: Float, arrowDown: Boolean) {
         val size = 6f * density
         val y = if (arrowDown) box.top - 6f * density else box.bottom + 6f * density
-        val path = android.graphics.Path().apply {
-            if (arrowDown) {
-                moveTo(pillCenterX - size, y - size)
-                lineTo(pillCenterX + size, y - size)
-                lineTo(pillCenterX, y + size * 0.6f)
-            } else {
-                moveTo(pillCenterX - size, y + size)
-                lineTo(pillCenterX + size, y + size)
-                lineTo(pillCenterX, y - size * 0.6f)
-            }
-            close()
+        arrowPath.reset()
+        if (arrowDown) {
+            arrowPath.moveTo(pillCenterX - size, y - size)
+            arrowPath.lineTo(pillCenterX + size, y - size)
+            arrowPath.lineTo(pillCenterX, y + size * 0.6f)
+        } else {
+            arrowPath.moveTo(pillCenterX - size, y + size)
+            arrowPath.lineTo(pillCenterX + size, y + size)
+            arrowPath.lineTo(pillCenterX, y - size * 0.6f)
         }
-        canvas.drawPath(path, arrowPaint)
+        arrowPath.close()
+        canvas.drawPath(arrowPath, arrowPaint)
     }
 
     private fun drawTranslationBadge(

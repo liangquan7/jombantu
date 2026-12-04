@@ -85,6 +85,7 @@ fun SandboxScreen(strings: AppStrings) {
     var fallbackTranslations by remember { mutableStateOf<Map<Int, String>?>(null) }
     var composerFilled by remember { mutableStateOf(false) }
     var consentRevoked by remember { mutableStateOf(false) }
+    var consentRevokedNotice by remember { mutableStateOf<String?>(null) }
 
     // Stop any spoken guidance the moment the user leaves the Sandbox tab.
     DisposableEffect(Unit) {
@@ -195,6 +196,7 @@ fun SandboxScreen(strings: AppStrings) {
         fallbackTranslations = null
         composerFilled = false
         consentRevoked = false
+        consentRevokedNotice = null
     }
 
     suspend fun requestNextGuidanceStep(myEpoch: Int) {
@@ -262,13 +264,17 @@ fun SandboxScreen(strings: AppStrings) {
         } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
             if (myEpoch == scenarioEpoch) {
                 consentRevoked = true
-                guidanceActive = false
-                highlightNodeId = null
-                spokenInstruction = when (LanguageManager.language.value) {
+                consentRevokedNotice = when (LanguageManager.language.value) {
                     AppLanguage.ZH -> "您尚未开启或已撤回隐私同意，请在「设置」页重新开启后再使用云端指导。"
                     AppLanguage.BM -> "Persetujuan privasi belum aktif atau telah ditarik balik. Sila aktifkan semula di tab Tetapan untuk panduan awan."
                     AppLanguage.EN -> "Cloud AI privacy consent is not active. Please re-enable it in the Setup tab to use cloud guidance."
                 }
+                guidanceActive = false
+                highlightNodeId = null
+                // The dedicated banner below the simulated screen shows the
+                // notice; clear spokenInstruction so the exact message is never
+                // shown twice (bottom banner + red banner).
+                spokenInstruction = null
             }
         } catch (e: Exception) {
             if (myEpoch == scenarioEpoch) showFallbackStep()
@@ -523,7 +529,7 @@ fun SandboxScreen(strings: AppStrings) {
                 color = MaterialTheme.colorScheme.errorContainer
             ) {
                 Text(
-                    text = spokenInstruction ?: "",
+                    text = consentRevokedNotice ?: "",
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(12.dp)

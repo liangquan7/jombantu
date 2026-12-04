@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -82,9 +83,20 @@ fun PermissionsScreen(strings: AppStrings) {
     val accessibilityConnected by ElderAccessibilityService.isConnected.collectAsState()
     val accessibilityGranted = accessibilityConnected && accessibilityEnabledInSettings
 
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> micGranted = granted }
+    ) { granted ->
+        micGranted = granted
+        // Follow up with the notification permission on Android 13+ so the
+        // overlay foreground-service notification displays cleanly.
+        if (granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     var autofillEnabled by remember { mutableStateOf(isJomBantuTheAutofillProvider(context)) }
     var bankingAssistEnabled by remember {
@@ -139,6 +151,11 @@ fun PermissionsScreen(strings: AppStrings) {
             onAction = {
                 if (!micGranted) {
                     micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
         )
@@ -163,28 +180,32 @@ fun PermissionsScreen(strings: AppStrings) {
         )
 
         // Android 13+ Restricted Settings unlock — manual guide + App Info deep link.
-        PermissionCard(
-            icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-            title = strings.stepRestricted,
-            description = strings.stepRestrictedDesc,
-            granted = false,
-            strings = strings,
-            actionLabel = strings.openSettings,
-            showGrantedBadge = false,
-            onAction = {
-                context.startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:${context.packageName}")
+        // Android 8–12 never restricts sideloaded accessibility, so the step is
+        // hidden there to avoid confusing users with an inapplicable wizard.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            PermissionCard(
+                icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
+                title = strings.stepRestricted,
+                description = strings.stepRestrictedDesc,
+                granted = false,
+                strings = strings,
+                actionLabel = strings.openSettings,
+                showGrantedBadge = false,
+                onAction = {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}")
+                        )
                     )
+                },
+                extraGuideLines = listOf(
+                    strings.restrictedGuideLine1,
+                    strings.restrictedGuideLine2,
+                    strings.restrictedGuideLine3
                 )
-            },
-            extraGuideLines = listOf(
-                strings.restrictedGuideLine1,
-                strings.restrictedGuideLine2,
-                strings.restrictedGuideLine3
             )
-        )
+        }
 
         PermissionCard(
             icon = { Icon(Icons.Filled.Accessibility, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },

@@ -121,7 +121,18 @@ class ScreenTranslator(
 
         try {
             val result = apiClient.translateNodes(foreignNodes, language)
+            // Model scam warning wins; otherwise fall back to the local check
+            // computed over ALL visible text (not just foreign nodes). Computed
+            // IMMEDIATELY so the empty-result early returns below never
+            // discard it.
+            val finalScam = result.scamWarning ?: localScam
             if (result.items.isEmpty()) {
+                if (finalScam != null) {
+                    val warning = "${strings.scamWarningTitle} $finalScam"
+                    bridge.showBanner(BannerKind.SCAM, warning, false)
+                    bridge.speak(warning)
+                    return
+                }
                 bridge.clearBanner()
                 bridge.speak(strings.translationNoContent)
                 return
@@ -140,8 +151,8 @@ class ScreenTranslator(
 
             if (cleanItems.isEmpty()) {
                 bridge.showTranslations(emptyList())
-                if (localScam != null) {
-                    val warning = "${strings.scamWarningTitle} $localScam"
+                if (finalScam != null) {
+                    val warning = "${strings.scamWarningTitle} $finalScam"
                     bridge.showBanner(BannerKind.SCAM, warning, false)
                     bridge.speak(warning)
                     return
@@ -170,9 +181,6 @@ class ScreenTranslator(
                 .joinToString("\n") { "• ${it.translatedText.trim()}" }
             val summaryText = "$summaryHeader\n$summaryLines"
 
-            // Model scam warning wins; otherwise fall back to the local check
-            // computed over ALL visible text (not just foreign nodes).
-            val finalScam = result.scamWarning ?: localScam
             if (finalScam != null) {
                 val warning = "${strings.scamWarningTitle} $finalScam"
                 bridge.showBanner(BannerKind.SCAM, "$warning\n\n$summaryText", false)

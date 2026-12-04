@@ -301,7 +301,7 @@ var LANG=(function(){ // match the visitor's browser language by default
   }catch(e){}
   return 'en';
 })(), MODE='fb';
-var fbSteps=null, fbStepIdx=-1, chatHistory=[], vaultCipher=null, vaultPass=null, currentAudio=null, currentAudioUrl=null;
+var fbSteps=null, fbStepIdx=-1, chatHistory=[], vaultCipher=null, vaultPass=null, currentAudio=null, currentAudioUrl=null, currentFbTarget=null, currentFbLabel='';
 
 var I18N={
   zh:{navFb:'Facebook 发帖',navNotice:'通知翻译',navBank:'隐私护盾',navChat:'语音助手',
@@ -327,7 +327,7 @@ var I18N={
       scamWarn:'AMARAN: Mesej penipuan disyaki! JANGAN beri kod TAC kepada sesiapa dan jangan muat turun fail .apk!',
       shieldOn:'Perisai Privasi Aktif',shieldMsg:'Skrin perbankan atau kata laluan dikesan — JomBantu telah berhenti membaca skrin. Tiada apa-apa dihantar.',
       sysHello:'Selamat datang! Saya JomBantu, rakan AI anda 🌸 Apa yang boleh saya bantu?',
-      helpFb:'Tekan butaran panduan — kotak merah akan membimbing anda menerbitkan siaran Facebook.',
+      helpFb:'Tekan butang panduan — kotak merah akan membimbing anda menerbitkan siaran Facebook.',
       helpNotice:'Tekan "Terjemah Skrin" — semua notis BM/EN diterjemah serta-merta. Perhatikan amaran penipuan!',
       helpBank:'Ini skrin bank simulasi. Ketik medan kata laluan untuk melihat Perisai Privasi bertindak.',
       helpChat:'Taip atau tekan 🎤 untuk bercakap (ILMU ASR). Cuba juga peti besi kata laluan terenkripsi di bawah.',
@@ -467,6 +467,7 @@ function nextStep(){
   speak(st.instruction);
 }
 function drawRedBox(el,label){
+  currentFbTarget=el; currentFbLabel=label;
   var layer=$('overlayLayer'), box=$('redbox'), bar=$('stepbar'), body=document.querySelector('.screen-body');
   var br=body.getBoundingClientRect(), r=el.getBoundingClientRect();
   box.style.display='block';
@@ -481,7 +482,7 @@ function drawRedBox(el,label){
   };
   bar.style.display='block'; bar.textContent=label;
 }
-function hideRedBox(){$('redbox').style.display='none';$('stepbar').style.display='none';}
+function hideRedBox(){currentFbTarget=null;currentFbLabel='';$('redbox').style.display='none';$('stepbar').style.display='none';}
 function finishGuidance(){
   hideRedBox();
   $('fbDone').textContent=t('guideDone');
@@ -602,6 +603,7 @@ function toggleMic(){
       mediaRec.onstop=function(){
         try{recStream.getTracks().forEach(function(tr){tr.stop();});}catch(e){}
         $('micBtn').classList.remove('rec');
+        removeLastSysMsg(); // clear the 🔴 Recording… bubble
         var mime=(mediaRec.mimeType||'audio/webm').toLowerCase();
         // Safari records audio/mp4 — the filename extension must match the
         // container or upstream ASR may reject/miss the audio.
@@ -713,6 +715,14 @@ document.addEventListener('DOMContentLoaded',function(){
   $('vaultReveal').onclick=vaultReveal;
   $('vaultCopy').onclick=vaultCopy;
   $('helpBubble').onclick=function(){$('helpTip').classList.toggle('on');};
+  // Keep the pulsing red box glued to its target when the FB page scrolls
+  // or the viewport resizes (getBoundingClientRect is viewport-relative).
+  function repositionRedBox(){
+    if(MODE==='fb'&&currentFbTarget)drawRedBox(currentFbTarget,currentFbLabel);
+  }
+  window.addEventListener('scroll',repositionRedBox,{passive:true});
+  window.addEventListener('resize',repositionRedBox,{passive:true});
+  $('page-fb').addEventListener('scroll',repositionRedBox,{passive:true});
 });
 })();
 </script>

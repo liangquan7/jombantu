@@ -89,6 +89,11 @@ check("ui SCAM_RE tightens tahniah to prize-verb patterns", PORTAL_HTML.includes
 check("ui looksLikeScam evaluates line-by-line", PORTAL_HTML.includes("var lines=text.split('\\n');"));
 check("ui scamGuard joins screen lines with newline (per-line check works)", PORTAL_HTML.includes(".join('\\n');"));
 
+// ---- P1-19 regression checks ----
+check("ui BM typo fixed: 'Tekan butang panduan' (no 'butaran')", !PORTAL_HTML.includes("butaran") && PORTAL_HTML.includes("Tekan butang panduan"));
+check("ui toggleMic onstop removes the recording bubble BEFORE the transcribing message", /mediaRec\.onstop=function\(\)\{[\s\S]{0,400}?removeLastSysMsg\(\);[\s\S]{0,600}?addMsg\('sys','⏳ ilmu-asr-v4\.2 is transcribing…'\);/.test(PORTAL_HTML));
+check("ui red box repositions on scroll/resize (tracks currentFbTarget)", PORTAL_HTML.includes("currentFbTarget") && PORTAL_HTML.includes("window.addEventListener('scroll'") && PORTAL_HTML.includes("window.addEventListener('resize'") && PORTAL_HTML.includes("$('page-fb').addEventListener('scroll'"));
+
 // ---- health check honesty ----
 check("worker health checks key AND upstream", /handleHealth/.test(workerSrc) && workerSrc.includes("configured: keyConfigured") && workerSrc.includes("upstream: upstreamOk") && workerSrc.includes("503"));
 check("worker health probe has 60s cache + 5s timeout", workerSrc.includes("HEALTH_CACHE_MS = 60_000") && workerSrc.includes("AbortSignal.timeout(5000)"));

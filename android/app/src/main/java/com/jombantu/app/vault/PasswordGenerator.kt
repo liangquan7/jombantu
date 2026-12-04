@@ -1,5 +1,6 @@
 package com.jombantu.app.vault
 
+import com.jombantu.app.ui.i18n.AppLanguage
 import java.security.SecureRandom
 
 /**
@@ -114,20 +115,51 @@ object PasswordGenerator {
     }
 
     /** Spells a password for the 🔊 read-aloud feature: "capital A, m, a, n, dash, ...". */
-    fun spellOut(password: String): String =
+    fun spellOut(password: String): String = spellOut(password, AppLanguage.EN)
+
+    /** Trilingual read-aloud spelling (EN keeps the original wording for tests). */
+    fun spellOut(password: String, language: AppLanguage): String =
         password.map { ch ->
-            when {
-                ch.isUpperCase() -> "capital $ch"
-                ch == '-' -> "dash"
-                ch == '!' -> "exclamation"
-                ch == '@' -> "at"
-                ch == '#' -> "hash"
-                ch == '$' -> "dollar"
-                ch == '%' -> "percent"
-                ch == '&' -> "and"
-                ch == '*' -> "star"
-                ch == '?' -> "question mark"
-                else -> ch.toString()
+            when (language) {
+                AppLanguage.EN -> when {
+                    ch.isUpperCase() -> "capital $ch"
+                    ch == '-' -> "dash"
+                    ch == '!' -> "exclamation"
+                    ch == '@' -> "at"
+                    ch == '#' -> "hash"
+                    ch == '$' -> "dollar"
+                    ch == '%' -> "percent"
+                    ch == '&' -> "and"
+                    ch == '*' -> "star"
+                    ch == '?' -> "question mark"
+                    else -> ch.toString()
+                }
+                AppLanguage.ZH -> when {
+                    ch.isUpperCase() -> "大写 $ch"
+                    ch == '-' -> "横杠"
+                    ch == '!' -> "感叹号"
+                    ch == '@' -> "艾特"
+                    ch == '#' -> "井号"
+                    ch == '$' -> "美元符"
+                    ch == '%' -> "百分号"
+                    ch == '&' -> "和号"
+                    ch == '*' -> "星号"
+                    ch == '?' -> "问号"
+                    else -> ch.toString()
+                }
+                AppLanguage.BM -> when {
+                    ch.isUpperCase() -> "huruf besar $ch"
+                    ch == '-' -> "sengkang"
+                    ch == '!' -> "tanda seru"
+                    ch == '@' -> "et"
+                    ch == '#' -> "pagar"
+                    ch == '$' -> "dolar"
+                    ch == '%' -> "peratus"
+                    ch == '&' -> "dan"
+                    ch == '*' -> "bintang"
+                    ch == '?' -> "tanda soal"
+                    else -> ch.toString()
+                }
             }
         }.joinToString(", ")
 }

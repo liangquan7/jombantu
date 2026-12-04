@@ -249,7 +249,9 @@ class FloatingOverlayService : Service() {
         super.onConfigurationChanged(newConfig)
         // Re-layout the bubble to stay on-screen after rotation.
         bubbleView?.let { snapBubbleToNearestEdge(it) }
-        topCardAtBottom = false
+        // Reset the top card's actual WindowManager gravity/y back to TOP so
+        // a pre-rotation bottom position doesn't persist after the rotation.
+        repositionTopCard(null)
     }
 
     private fun startInForeground() {

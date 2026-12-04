@@ -35,6 +35,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +49,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.jombantu.app.ui.i18n.AppStrings
 import com.jombantu.app.ui.components.SeniorButton
 import com.jombantu.app.vault.BiometricAuthHelper
@@ -265,7 +269,10 @@ fun VaultScreen(
                         onSpeak = {
                             // Spell out secrets via offline Android TTS only — never a network TTS.
                             voiceHelper.speakLocalOnly(
-                                PasswordGenerator.spellOut(entry.password),
+                                PasswordGenerator.spellOut(
+                                    entry.password,
+                                    com.jombantu.app.ui.i18n.LanguageManager.language.value
+                                ),
                                 com.jombantu.app.ui.i18n.LanguageManager.language.value
                             )
                         },
@@ -1074,9 +1081,12 @@ private fun VaultPinSetupDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var mismatch by remember { mutableStateOf(false) }
+    // PBKDF2 hashing is CPU-heavy — keep it off the UI thread on budget phones.
+    var isWorking by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1117,11 +1127,17 @@ private fun VaultPinSetupDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = pin.length == 4 && confirm.length == 4,
+                enabled = pin.length == 4 && confirm.length == 4 && !isWorking,
                 onClick = {
                     if (pin == confirm) {
-                        BiometricAuthHelper.setVaultPin(context, pin)
-                        onPinSet()
+                        isWorking = true
+                        scope.launch {
+                            withContext(Dispatchers.Default) {
+                                BiometricAuthHelper.setVaultPin(context, pin)
+                            }
+                            isWorking = false
+                            onPinSet()
+                        }
                     } else {
                         mismatch = true
                         confirm = ""
@@ -1146,8 +1162,10 @@ private fun VaultPinEntryDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
+    var isWorking by remember { mutableStateOf(false) }
     var lockoutSec by remember { mutableStateOf(BiometricAuthHelper.pinLockoutRemainingSec(context)) }
 
     // Tick the lockout countdown down so the button re-enables when it expires.
@@ -1191,14 +1209,21 @@ private fun VaultPinEntryDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = pin.length == 4 && lockoutSec <= 0,
+                enabled = pin.length == 4 && lockoutSec <= 0 && !isWorking,
                 onClick = {
-                    if (BiometricAuthHelper.verifyVaultPin(context, pin)) {
-                        onVerified()
-                    } else {
-                        wrong = true
-                        pin = ""
-                        lockoutSec = BiometricAuthHelper.pinLockoutRemainingSec(context)
+                    isWorking = true
+                    scope.launch {
+                        val ok = withContext(Dispatchers.Default) {
+                            BiometricAuthHelper.verifyVaultPin(context, pin)
+                        }
+                        isWorking = false
+                        if (ok) {
+                            onVerified()
+                        } else {
+                            wrong = true
+                            pin = ""
+                            lockoutSec = BiometricAuthHelper.pinLockoutRemainingSec(context)
+                        }
                     }
                 }
             ) {

@@ -136,7 +136,13 @@ class IlmuApiClient private constructor(context: Context) {
                 val malayWord = Regex(
                     "\\b(sila|anda|untuk|dengan|yang|jangan|tekan|klik|masuk|daftar|" +
                         "hantar|simpan|tutup|buka|seterusnya|semak|bayar|jumlah|sekarang|" +
-                        "akaun|butang|halaman|bil|tarikh|akhir|baki|kata|laluan)\\b",
+                        "akaun|butang|halaman|bil|tarikh|akhir|baki|kata|laluan|" +
+                        "caj|perkhidmatan|bayaran|hadiah|tahniah|menang|memenangi|wang|tunai|" +
+                        "notis|elektrik|hospital|klinik|temujanji|kad|pengenalan|kembali|batal|" +
+                        "sahkan|tetapan|profil|mesej|panggilan|muat|turun|kemaskini|rujukan|" +
+                        "resit|penyata|segera|amaran|perhatian|sambung|pilih|tukar|bahasa|kod|" +
+                        "pengesahan|nombor|telefon|alamat|nama|penuh|masukkan|selesai|berjaya|" +
+                        "gagal|cuba|lagi|bawa|buku)\\b",
                     RegexOption.IGNORE_CASE
                 )
                 val englishOnlyWord = Regex(
@@ -152,7 +158,13 @@ class IlmuApiClient private constructor(context: Context) {
                 val malayKeyword = Regex(
                     "\\b(sila|anda|untuk|dengan|yang|jangan|klik|tekan|masuk|log|daftar|" +
                         "hantar|simpan|cari|tutup|buka|seterusnya|semak|baiki|bayar|jumlah|" +
-                        "sekarang|akaun|perlu|ingin|boleh|kami|mereka|telah|akan|dari|kepada)\\b",
+                        "sekarang|akaun|perlu|ingin|boleh|kami|mereka|telah|akan|dari|kepada|" +
+                        "caj|perkhidmatan|tarikh|akhir|bayaran|baki|hadiah|tahniah|menang|" +
+                        "memenangi|wang|tunai|notis|elektrik|hospital|klinik|temujanji|kad|" +
+                        "pengenalan|kembali|batal|sahkan|tetapan|profil|mesej|panggilan|muat|" +
+                        "turun|kemaskini|rujukan|resit|penyata|segera|amaran|perhatian|" +
+                        "sambung|pilih|tukar|bahasa|kod|pengesahan|nombor|telefon|alamat|nama|" +
+                        "penuh|masukkan|selesai|berjaya|gagal|cuba|lagi|bil|bawa|buku)\\b",
                     RegexOption.IGNORE_CASE
                 )
                 if (!malayKeyword.containsMatchIn(trimmed)) return false
@@ -792,7 +804,7 @@ class IlmuApiClient private constructor(context: Context) {
                         translationCache.put("t:${item.originalText}:$targetName", item.translatedText)
                     }
                     items.addAll(batch)
-                    combinedScamWarning = json.optStringOrNull("scam_warning")
+                    combinedScamWarning = json.optStringOrNull("scam_warning") ?: combinedScamWarning
                     true
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to parse translation JSON: ${e.message}")

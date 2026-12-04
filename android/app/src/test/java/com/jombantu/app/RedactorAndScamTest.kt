@@ -83,6 +83,15 @@ class RedactorAndScamTest {
     }
 
     @Test
+    fun expandedMalayVocabularyTriggersEnTranslation() {
+        // Everyday Malaysian bill/hospital/banking/UI phrases must be
+        // recognized as Malay so the EN target actually translates them.
+        assertTrue(IlmuApiClient.needsTranslation("Caj perkhidmatan", AppLanguage.EN))
+        assertTrue(IlmuApiClient.needsTranslation("Temujanji klinik esok", AppLanguage.EN))
+        assertTrue(IlmuApiClient.needsTranslation("Jumlah bayaran baki", AppLanguage.EN))
+    }
+
+    @Test
     fun scamDetectorFlagsRealThreatsAndIgnoresLegitBankSms() {
         assertNotNull(
             IlmuApiClient.detectLocalScamPatterns(
@@ -111,6 +120,12 @@ class RedactorAndScamTest {
         assertNotNull(
             IlmuApiClient.detectLocalScamPatterns(
                 listOf("PDRM waran tangkap, pindahkan wang segera"),
+                AppLanguage.BM
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Tahniah! Anda memenangi hadiah wang tunai RM10,000"),
                 AppLanguage.BM
             )
         )

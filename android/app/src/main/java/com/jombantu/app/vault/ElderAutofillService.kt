@@ -1,6 +1,8 @@
 package com.jombantu.app.vault
 
 import android.app.assist.AssistStructure
+import android.app.PendingIntent
+import android.content.Intent
 import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
@@ -34,12 +36,22 @@ class ElderAutofillService : AutofillService() {
     companion object {
         private const val HINT_NEW_PASSWORD = "newPassword"
         private const val HINT_NEW_USERNAME = "newUsername"
+
+        // Packages where fill targets are websites, not apps — credentials are
+        // keyed per web domain instead of per browser package.
+        private val BROWSER_PACKAGE_MARKERS = listOf(
+            "chrome", "firefox", "mozilla", "edge", "emmx", "brave",
+            "opera", "sbrowser", "browser", "duckduckgo"
+        )
+        private const val UNLOCK_DATASET_LABEL =
+            "🔓 解锁 JomBantu 密码箱 / Buka Peti Kunci / Unlock Vault"
     }
 
     private data class DetectedFields(
         val usernameFields: List<AssistStructure.ViewNode>,
         val passwordFields: List<AssistStructure.ViewNode>,
-        val allTexts: List<String>
+        val allTexts: List<String>,
+        val webDomain: String?
     ) {
         val hasUsername: Boolean get() = usernameFields.isNotEmpty()
         val hasPassword: Boolean get() = passwordFields.isNotEmpty()
@@ -49,22 +61,30 @@ class ElderAutofillService : AutofillService() {
         val username = mutableListOf<AssistStructure.ViewNode>()
         val password = mutableListOf<AssistStructure.ViewNode>()
         val texts = mutableListOf<String>()
+        var webDomain: String? = null
         val structure = context.structure
 
         for (i in 0 until structure.windowNodeCount) {
-            walk(structure.getWindowNodeAt(i).rootViewNode, username, password, texts)
+            webDomain = walk(
+                structure.getWindowNodeAt(i).rootViewNode,
+                username,
+                password,
+                texts
+            ) ?: webDomain
         }
-        return DetectedFields(username, password, texts)
+        return DetectedFields(username, password, texts, webDomain?.takeIf { it.isNotBlank() })
     }
 
+    /** Returns a web domain found on this node (browsers attach it to web-content nodes). */
     private fun walk(
         node: AssistStructure.ViewNode?,
         username: MutableList<AssistStructure.ViewNode>,
         password: MutableList<AssistStructure.ViewNode>,
         texts: MutableList<String>
-    ) {
-        node ?: return
+    ): String? {
+        node ?: return null
 
+        node.webDomain?.takeIf { it.isNotBlank() }?.let { return it }
         node.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.hint?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
@@ -109,8 +129,11 @@ class ElderAutofillService : AutofillService() {
         }
 
         for (i in 0 until node.childCount) {
-            walk(node.getChildAt(i), username, password, texts)
+            walk(node.getChildAt(i), username, password, texts)?.let { domain ->
+                if (domain.isNotBlank()) return domain
+            }
         }
+        return null
     }
 
     /**
@@ -176,13 +199,32 @@ class ElderAutofillService : AutofillService() {
         }
 
         val vault = KeystoreVaultRepository.get(applicationContext)
-        val appLabel = appLabelFor(targetPackage)
+        // Browser web-domain keying: inside a browser, credentials belong to
+        // the website (web:<domain>), not the browser package — so Chrome and
+        // Firefox share the same site login, and sites never collide.
+        val isBrowser = BROWSER_PACKAGE_MARKERS.any { targetPackage.contains(it, ignoreCase = true) }
+        val webDomain = fields.webDomain?.takeIf { it.isNotBlank() }
+        val lookupKey = if (isBrowser && webDomain != null) {
+            "web:${webDomain.lowercase()}"
+        } else {
+            targetPackage
+        }
+        val appLabel = if (isBrowser && webDomain != null) webDomain else appLabelFor(targetPackage)
         val builder = FillResponse.Builder()
         var offered = false
 
-        // Offer existing saved credentials once the senior has unlocked the Vault in-app.
-        if (vault.isUnlocked) {
-            findEntriesForApp(vault, targetPackage, appLabel).forEach { entry ->
+        // Locked-vault unlock dataset: seniors can unlock the vault right from
+        // any login screen instead of digging through the app.
+        if (!vault.isUnlocked) {
+            if (fields.usernameFields.isNotEmpty() || fields.passwordFields.isNotEmpty()) {
+                buildUnlockDataset(fields)?.let {
+                    builder.addDataset(it)
+                    offered = true
+                }
+            }
+        } else {
+            // Offer existing saved credentials once the senior has unlocked the Vault in-app.
+            findEntriesForApp(vault, lookupKey, appLabel).forEach { entry ->
                 buildDataset(
                     fields = fields,
                     presentationText = getString(R.string.autofill_fill_saved) + " ${entry.username}",
@@ -245,6 +287,39 @@ class ElderAutofillService : AutofillService() {
         val byPackage = vault.findEntriesForPackage(packageName)
         if (byPackage.isNotEmpty()) return byPackage
         return vault.entries.value.filter { it.appLabel.equals(appLabel, ignoreCase = true) }
+    }
+
+    /**
+     * Dataset shown when the vault is locked: tapping it opens MainActivity
+     * with ACTION_OPEN_VAULT so the senior can unlock (fingerprint/PIN) right
+     * from the login screen, then re-focus the field to autofill. Anchored to
+     * the first fillable field with a null value (the standard
+     * authentication-dataset pattern — Android resolves the field after unlock).
+     */
+    private fun buildUnlockDataset(fields: DetectedFields): Dataset? {
+        val anchorId = fields.usernameFields.firstOrNull()?.autofillId
+            ?: fields.passwordFields.firstOrNull()?.autofillId
+            ?: return null
+        val intent = Intent(
+            com.jombantu.app.MainActivity.ACTION_OPEN_VAULT
+        ).apply {
+            setPackage(packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            0,
+            intent,
+            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return try {
+            Dataset.Builder()
+                .setAuthentication(pendingIntent.intentSender)
+                .setValue(anchorId, null, datasetPresentation(UNLOCK_DATASET_LABEL))
+                .build()
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun buildDataset(
@@ -320,6 +395,25 @@ class ElderAutofillService : AutofillService() {
         }
 
         val appLabel = appLabelFor(targetPackage)
+        // Mirror the fill-side keying so browser credentials are saved under
+        // web:<domain> and later found by the same lookup key.
+        val isBrowser = BROWSER_PACKAGE_MARKERS.any { targetPackage.contains(it, ignoreCase = true) }
+        var webDomain: String? = null
+        for (i in 0 until structure.windowNodeCount) {
+            collectSavedValues(structure.getWindowNodeAt(i).rootViewNode) { node ->
+                if (webDomain == null) {
+                    node.webDomain?.takeIf { it.isNotBlank() }?.let { webDomain = it }
+                }
+            }
+            if (webDomain != null) break
+        }
+        val resolvedDomain = webDomain
+        val saveKey = if (isBrowser && resolvedDomain != null) {
+            "web:${resolvedDomain.lowercase()}"
+        } else {
+            targetPackage
+        }
+        val saveLabel = if (isBrowser && resolvedDomain != null) resolvedDomain else appLabel
 
         for (i in 0 until structure.windowNodeCount) {
             collectSavedValues(structure.getWindowNodeAt(i).rootViewNode) { node ->
@@ -352,8 +446,8 @@ class ElderAutofillService : AutofillService() {
         return try {
             val vault = KeystoreVaultRepository.get(applicationContext)
             vault.saveEntryFromAutofill(
-                appLabel = appLabel,
-                packageName = targetPackage,
+                appLabel = saveLabel,
+                packageName = saveKey,
                 username = username ?: "",
                 password = finalPassword
             )
