@@ -399,7 +399,7 @@ function fallbackSpeak(text){
 function speak(text){
   stopAudio();
   return fetch('/v1/audio/speech',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model:'ilmu-tts-v2.1',input:text,voice:'alloy'})})
+    body:JSON.stringify({model:'ilmu-tts-v2.1',input:text,voice:'nova'})})
     .then(function(r){if(!r.ok)throw new Error('tts '+r.status);
       return r.blob().then(function(b){
         currentAudio=new Audio(URL.createObjectURL(b));

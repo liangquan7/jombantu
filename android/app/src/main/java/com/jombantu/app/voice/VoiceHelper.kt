@@ -150,10 +150,10 @@ class VoiceHelper private constructor(private val context: Context) {
     }
 
     /**
-     * When the offline fallback speaks, try to honor the gender implied by the
-     * selected ILMU voice id ("onyx" is male, everything else is female) by
-     * picking a matching-locale Android TTS voice whose name hints at the right
-     * gender. Falls back to the plain locale voice when nothing matches.
+     * When the offline fallback speaks, try to honor the gender of the selected
+     * ILMU voice (nova/shimmer are female, fable/onyx are male) by picking a
+     * matching-locale Android TTS voice whose name hints at the right gender.
+     * Falls back to the plain locale voice when nothing matches.
      *
      * When [requireOffline] is true (secrets like spelled-out passwords), only
      * voices with no network requirement are eligible, so the local-only
@@ -162,8 +162,7 @@ class VoiceHelper private constructor(private val context: Context) {
     private fun applyPreferredAndroidTtsVoice(requireOffline: Boolean = false) {
         val tts = androidTts ?: return
         runCatching {
-            val voiceId = selectedTtsVoiceId()
-            val preferFemale = voiceId != "onyx"
+            val preferFemale = IlmuApiClient.getSelectedVoice(context).isFemale
             val targetLocale = ttsLocaleFor(LanguageManager.language.value)
             val voices = tts.voices ?: return
             val localeMatch = voices.filter { it.locale.language == targetLocale.language }

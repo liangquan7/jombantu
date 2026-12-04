@@ -38,9 +38,9 @@ import java.util.concurrent.TimeUnit
  */
 enum class AssistantVoice(val apiId: String, val isFemale: Boolean) {
     GENTLE_FEMALE("nova", true),
-    BRIGHT_FEMALE("shimmer", true),
-    WARM_FEMALE("coral", true),
-    CALM_MALE("onyx", false)
+    CALM_FEMALE("shimmer", true),
+    WARM_MALE("fable", false),
+    BRIGHT_MALE("onyx", false)
 }
 
 class IlmuApiClient private constructor(context: Context) {

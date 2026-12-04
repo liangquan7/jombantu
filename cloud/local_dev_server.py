@@ -55,8 +55,14 @@ MAX_TTS_INPUT_CHARS = 600
 
 CHAT_FIELD_ALLOWLIST = ("model", "messages", "temperature", "max_tokens")
 TTS_FIELD_ALLOWLIST = ("model", "input", "voice", "response_format", "speed")
-TTS_VOICES = {"alloy", "echo", "fable", "onyx", "nova", "shimmer"}
-TTS_VOICE_DEFAULT = "alloy"
+# All 18 official ILMU TTS voices; unknown voices fall back to "nova" (gentle
+# female), mirroring worker.js.
+TTS_VOICES = {
+    "ash", "echo", "nova", "onyx", "sage", "alloy",
+    "cedar", "coral", "fable", "marin", "verse", "ballad",
+    "shimmer", "voice_1", "voice_2", "voice_3", "voice_4", "voice_5",
+}
+TTS_VOICE_DEFAULT = "nova"
 
 _rate_lock = threading.Lock()
 _rate_buckets = {}  # ip -> [timestamps]

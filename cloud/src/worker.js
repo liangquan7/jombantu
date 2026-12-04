@@ -127,7 +127,14 @@ const MAX_JSON_BODY_BYTES = 450_000; // 450 KB — plenty for a 720px JPEG + pro
 const MAX_AUDIO_BODY_BYTES = 5_000_000; // 5 MB
 const MAX_TOKENS_CAP = 2048;
 const MAX_TTS_INPUT_CHARS = 600;
-const TTS_VOICES = new Set(["alloy", "echo", "fable", "onyx", "nova", "shimmer"]);
+// All 18 official ILMU TTS voices; unknown voices fall back to "nova"
+// (gentle female) — never "alloy" (male), which silently mismatched the app's
+// voice picker when a stored voice id was retired upstream.
+const TTS_VOICES = new Set([
+  "ash", "echo", "nova", "onyx", "sage", "alloy",
+  "cedar", "coral", "fable", "marin", "verse", "ballad",
+  "shimmer", "voice_1", "voice_2", "voice_3", "voice_4", "voice_5",
+]);
 
 async function handleProxy(request, env, path) {
   const ip = clientIp(request);
@@ -231,7 +238,7 @@ async function handleProxy(request, env, path) {
       // Strict TTS field allowlist + voice validation, mirroring the chat
       // allowlist: nothing but model/input/voice/response_format/speed may
       // reach upstream, and unknown voices fall back to a safe default.
-      const voice = TTS_VOICES.has(parsedJson.voice) ? parsedJson.voice : "alloy";
+      const voice = TTS_VOICES.has(parsedJson.voice) ? parsedJson.voice : "nova";
       upstreamBody = JSON.stringify({
         model: parsedJson.model,
         input,

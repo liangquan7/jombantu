@@ -230,9 +230,9 @@ data class AppStrings(
     val voicePickerTitle: String,
     val voicePickerDesc: String,
     val voiceGentleFemale: String,
-    val voiceBrightFemale: String,
-    val voiceWarmFemale: String,
-    val voiceCalmMale: String,
+    val voiceCalmFemale: String,
+    val voiceWarmMale: String,
+    val voiceBrightMale: String,
     val voicePreviewButton: String,
     val voicePreviewSample: String
 )
@@ -395,11 +395,11 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bankingAssistConfirm = "同意并开启",
         bankingAssistCancel = "保持严格屏蔽",
         voicePickerTitle = "语音声音选择",
-        voicePickerDesc = "选择朗读和指导时使用的声音，默认已设为温柔女声",
+        voicePickerDesc = "自由选择 2 种女声或 2 种男声（默认：温柔女声）",
         voiceGentleFemale = "温柔女声",
-        voiceBrightFemale = "清甜女声",
-        voiceWarmFemale = "亲切女声",
-        voiceCalmMale = "沉稳男声",
+        voiceCalmFemale = "知性女声",
+        voiceWarmMale = "沉稳男声",
+        voiceBrightMale = "爽朗男声",
         voicePreviewButton = "🔊 试听当前声音",
         voicePreviewSample = "您好，我是贴心助手，我会一步一步陪您轻松操作手机。"
     )
@@ -561,11 +561,11 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bankingAssistConfirm = "Setuju & Aktifkan",
         bankingAssistCancel = "Kekal Sekatan Ketat",
         voicePickerTitle = "Pilihan Suara Pembantu",
-        voicePickerDesc = "Pilih suara untuk panduan dan bacaan skrin (lalai: wanita lembut)",
+        voicePickerDesc = "Pilih 2 suara wanita atau 2 suara lelaki (lalai: Wanita Lembut)",
         voiceGentleFemale = "Wanita Lembut",
-        voiceBrightFemale = "Wanita Cerah",
-        voiceWarmFemale = "Wanita Mesra",
-        voiceCalmMale = "Lelaki Tenang",
+        voiceCalmFemale = "Wanita Tenang",
+        voiceWarmMale = "Lelaki Tenang",
+        voiceBrightMale = "Lelaki Ceria",
         voicePreviewButton = "🔊 Uji Suara",
         voicePreviewSample = "Helo, saya JomBantu. Saya sedia membantu anda langkah demi langkah."
     )
@@ -727,11 +727,11 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bankingAssistConfirm = "Agree & Enable",
         bankingAssistCancel = "Keep Strict Block",
         voicePickerTitle = "Assistant Voice",
-        voicePickerDesc = "Choose the voice used for guidance and read-aloud (default: gentle female)",
+        voicePickerDesc = "Choose from 2 female or 2 male voices (default: Gentle Female)",
         voiceGentleFemale = "Gentle Female",
-        voiceBrightFemale = "Bright Female",
-        voiceWarmFemale = "Warm Female",
-        voiceCalmMale = "Calm Male",
+        voiceCalmFemale = "Calm Female",
+        voiceWarmMale = "Warm Male",
+        voiceBrightMale = "Clear Male",
         voicePreviewButton = "🔊 Preview Voice",
         voicePreviewSample = "Hello, I am JomBantu. I am here to guide you step by step."
     )

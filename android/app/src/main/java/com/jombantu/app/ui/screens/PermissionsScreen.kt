@@ -387,9 +387,9 @@ private fun VoicePickerCard(strings: AppStrings) {
 
             val options = listOf(
                 AssistantVoice.GENTLE_FEMALE to strings.voiceGentleFemale,
-                AssistantVoice.BRIGHT_FEMALE to strings.voiceBrightFemale,
-                AssistantVoice.WARM_FEMALE to strings.voiceWarmFemale,
-                AssistantVoice.CALM_MALE to strings.voiceCalmMale
+                AssistantVoice.CALM_FEMALE to strings.voiceCalmFemale,
+                AssistantVoice.WARM_MALE to strings.voiceWarmMale,
+                AssistantVoice.BRIGHT_MALE to strings.voiceBrightMale
             )
 
             options.chunked(2).forEach { rowOptions ->
