@@ -99,6 +99,10 @@ class VoiceHelper private constructor(private val context: Context) {
 
     fun isCurrentlyRecording(): Boolean = isRecording.get()
 
+    /** Returns peak mic amplitude since last call (0..32767) for gentle end-of-speech detection. */
+    fun currentMaxAmplitude(): Int =
+        if (!isRecording.get()) 0 else runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+
     fun startRecording(): File? {
         if (isRecording.get()) return recordingFile
         val dir = File(context.cacheDir, "voice").apply { mkdirs() }

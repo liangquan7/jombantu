@@ -67,6 +67,7 @@ class GuidanceController(
     @Volatile private var lastScreenSignature: String? = null
     @Volatile private var visionFailed = false
     @Volatile private var earlyFinishVoiceRequested = false
+    @Volatile private var privacyPauseAnnounced = false
     private var loopJob: Job? = null
     private var voiceCaptureJob: Job? = null
     private var activePlanJob: Job? = null
@@ -96,6 +97,7 @@ class GuidanceController(
                 stepCount = 0
                 lastScreenSignature = null
                 visionFailed = false
+                privacyPauseAnnounced = false
                 activePlanJob?.cancel()
                 activePlanJob = null
             }
@@ -103,8 +105,6 @@ class GuidanceController(
             // until the first step result replaces it in place.
             overlay.updateBubbleState(BubbleVisualState.THINKING)
             if (myToken != sessionToken.get()) return@launch
-            val strings = currentStrings()
-            speak(strings.guidanceStarted)
             beginEventLoop()
             pumpOnce(force = true)
         }
@@ -147,12 +147,29 @@ class GuidanceController(
                 speak(strings.errorGeneric)
                 return@launch
             }
-            // Give the senior up to 6 seconds to state their goal (or tap bubble early to finish!).
+            // Give seniors up to 15 seconds to speak comfortably, with gentle auto-stop
+            // after 2.2s of silence once speech is detected (or tap red bubble anytime).
+            val maxRecordMs = 15_000L
+            val silenceStopMs = 2_200L
+            val speechAmpThreshold = 1200
             val startedAt = System.currentTimeMillis()
+            var speechDetected = false
+            var lastSpeechAt = startedAt
             while (scope.isActive && !earlyFinishVoiceRequested) {
-                val elapsed = System.currentTimeMillis() - startedAt
-                if (elapsed >= 6000L) break
-                val remainSec = ((6000L - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+                val now = System.currentTimeMillis()
+                val elapsed = now - startedAt
+                if (elapsed >= maxRecordMs) break
+
+                val amp = voiceHelper.currentMaxAmplitude()
+                if (amp >= speechAmpThreshold) {
+                    speechDetected = true
+                    lastSpeechAt = now
+                }
+                if (speechDetected && elapsed >= 2200L && (now - lastSpeechAt) >= silenceStopMs) {
+                    break
+                }
+
+                val remainSec = ((maxRecordMs - elapsed + 999L) / 1000L).coerceAtLeast(1L)
                 overlay.showBanner(
                     BannerKind.INSTRUCTION,
                     "🎤 ${strings.guidanceListeningForGoal} (${remainSec}s · ${strings.guidanceTapBubbleToSend})",
@@ -335,7 +352,7 @@ class GuidanceController(
     private fun beginEventLoop() {
         loopJob?.cancel()
         loopJob = scope.launch {
-            var lastSeenEventAt = 0L
+            var lastSeenEventAt = ElderAccessibilityService.instance?.lastWindowEventAt ?: 0L
             while (isActive && activeGoal != null) {
                 val service = ElderAccessibilityService.instance
                 if (service == null) {
@@ -344,8 +361,10 @@ class GuidanceController(
                 }
                 val eventAt = service.lastWindowEventAt
                 if (eventAt > lastSeenEventAt) {
-                    // New interaction: drop the stale highlight instantly.
-                    overlay.clearHighlight()
+                    // Drop stale highlight only when not already resting in Privacy Shield.
+                    if (service.currentShieldState != PrivacyShieldState.PAUSED) {
+                        overlay.clearHighlight()
+                    }
                     lastSeenEventAt = eventAt
                     // Wait for the screen to settle (debounce) before re-planning.
                     val settledAt = waitAndCheckDebounce(eventAt, service)
@@ -394,11 +413,16 @@ class GuidanceController(
         }
 
         // Privacy Shield has absolute priority over any reading.
+        // Announce ONLY ONCE per paused screen so animations/banners never trigger a speech loop.
         if (service.currentShieldState == PrivacyShieldState.PAUSED) {
             overlay.clearHighlight()
-            val strings = currentStrings()
-            overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
-            speak(strings.privacyPaused)
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+            if (!privacyPauseAnnounced) {
+                privacyPauseAnnounced = true
+                val strings = currentStrings()
+                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                speak(strings.privacyPaused)
+            }
             return
         }
 
@@ -406,14 +430,25 @@ class GuidanceController(
         if (snapshot == null) {
             when (service.currentShieldState) {
                 PrivacyShieldState.PAUSED -> {
-                    val strings = currentStrings()
-                    overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
-                    speak(strings.privacyPaused)
+                    overlay.clearHighlight()
+                    overlay.updateBubbleState(BubbleVisualState.IDLE)
+                    if (!privacyPauseAnnounced) {
+                        privacyPauseAnnounced = true
+                        val strings = currentStrings()
+                        overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                        speak(strings.privacyPaused)
+                    }
                 }
-                else -> speak(currentStrings().guidanceNoScreen)
+                else -> {
+                    overlay.updateBubbleState(BubbleVisualState.IDLE)
+                    speak(currentStrings().guidanceNoScreen)
+                }
             }
             return
         }
+        // Returned to a non-banking/non-password screen: allow future privacy alerts if re-entered.
+        privacyPauseAnnounced = false
+        overlay.updateBubbleState(BubbleVisualState.THINKING)
 
         if (stepCount >= MAX_STEPS) {
             finishGuidance(reachedLimit = true)

@@ -622,7 +622,11 @@ class FloatingOverlayService : Service() {
         topCardActionBar?.visibility =
             if (isLoading) View.GONE else View.VISIBLE
         topCardNextBtn?.visibility =
-            if (!isLoading && guidanceController.isGuidanceActive) View.VISIBLE else View.GONE
+            if (!isLoading && guidanceController.isGuidanceActive && kind == BannerKind.INSTRUCTION) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         refreshTopCardLabels()
 
         topCardView?.let { root ->
