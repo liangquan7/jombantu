@@ -386,6 +386,7 @@ class FloatingOverlayService : Service() {
     // Expanded action panel (still inside Window 2's overlay stack)
     // ------------------------------------------------------------------------
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun expandPanel(bubbleParams: WindowManager.LayoutParams) {
         val strings = stringsForCurrentLanguage()
         val density = resources.displayMetrics.density
@@ -399,10 +400,62 @@ class FloatingOverlayService : Service() {
                 setStroke((2 * density).toInt(), Color.parseColor("#FF064E3B"))
             }
             setPadding(
-                (14 * density).toInt(), (14 * density).toInt(),
+                (14 * density).toInt(), (12 * density).toInt(),
                 (14 * density).toInt(), (14 * density).toInt()
             )
+            // Tap anywhere outside the menu to dismiss/collapse it cleanly.
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    collapsePanel()
+                    true
+                } else {
+                    false
+                }
+            }
         }
+
+        // Top header row with title + clear "Hide / 收起 ✕" button so the panel can
+        // always be closed without stopping the floating bubble.
+        val dismissLabel = when (LanguageManager.language.value) {
+            AppLanguage.ZH -> "收起 ✕"
+            AppLanguage.BM -> "Tutup ✕"
+            AppLanguage.EN -> "Hide ✕"
+        }
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val titleView = TextView(context).apply {
+            text = strings.appTitle
+            setTextColor(Color.parseColor("#FF064E3B"))
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val dismissBtn = TextView(context).apply {
+            text = dismissLabel
+            setTextColor(Color.parseColor("#FF1F2937"))
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = 10 * density
+                setColor(Color.parseColor("#FFE5E7EB"))
+            }
+            setPadding(
+                (12 * density).toInt(), (6 * density).toInt(),
+                (12 * density).toInt(), (6 * density).toInt()
+            )
+            setOnClickListener { collapsePanel() }
+        }
+        headerRow.addView(titleView)
+        headerRow.addView(dismissBtn)
+        panel.addView(headerRow)
+        panel.addView(spacing(10f, density))
 
         fun actionButton(label: String, bg: Int, onClick: () -> Unit): TextView =
             TextView(context).apply {
@@ -468,6 +521,7 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                 or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
