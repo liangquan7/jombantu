@@ -18,7 +18,6 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.jombantu.app.model.UiNodeItem
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
-import kotlin.math.max
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -92,7 +91,7 @@ class ElderAccessibilityService : AccessibilityService() {
             "rhb", "ambank", "hongleong", "bankislam", "tngdigital",
             "duitnow", "boost", "hlb", "uob", "ocbc", "bsn",
             "alliance", "bigpay", "grabpay", "affin", "publicbank",
-            "gx", "aeonbank"
+            "gxbank", "aeonbank"
         )
 
         /** Screens belonging to these are pure noise for reading purposes. */
@@ -290,12 +289,22 @@ class ElderAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return null
         var found: AccessibilityNodeInfo? = null
         walkNodeTree(root) { node ->
+            if (!node.isVisibleToUser) return@walkNodeTree true
             if (found == null && node.isPassword && (node.isFocused || node.isEditable)) {
                 found = node
             }
             found == null
         }
         return found
+    }
+
+    /**
+     * Live shield re-evaluation for callers holding a possibly stale PAUSED
+     * state (e.g., the user dismissed an in-Activity password dialog without
+     * a fresh TYPE_WINDOW_STATE_CHANGED event).
+     */
+    fun refreshShieldStateLive() {
+        refreshShieldStateIfNeeded()
     }
 
     /**
@@ -513,7 +522,8 @@ class ElderAccessibilityService : AccessibilityService() {
      * (e.g. FLAG_SECURE screens) — callers must treat null as a graceful skip.
      */
     suspend fun captureCompressedScreenshotBase64(
-        hideOverlayFirst: suspend () -> Unit
+        hideOverlayFirst: suspend () -> Unit,
+        restoreOverlayAfter: suspend () -> Unit = {}
     ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         refreshShieldStateIfNeeded()
@@ -523,9 +533,11 @@ class ElderAccessibilityService : AccessibilityService() {
         if (!isCurrentWindowSafeToCapture()) return null
 
         var base64: String? = null
+        var overlayHidden = false
         try {
             // Overlay views may only be touched on the main thread.
             withContext(Dispatchers.Main) { hideOverlayFirst() }
+            overlayHidden = true
             delay(130)
 
             // RE-CHECK immediately before the capture: the user may have
@@ -549,6 +561,14 @@ class ElderAccessibilityService : AccessibilityService() {
             throw e
         } catch (e: Exception) {
             base64 = null
+        } finally {
+            // Cancellation during delay(130)/takeScreenshot must never leave
+            // the floating overlay permanently invisible.
+            if (overlayHidden) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    restoreOverlayAfter()
+                }
+            }
         }
         return base64
     }
@@ -580,12 +600,22 @@ class ElderAccessibilityService : AccessibilityService() {
         } else {
             source
         }
-        // Redact the top status/notification band with an OPAQUE dark bar.
+        // Redact ONLY the real status bar height (scaled proportionally into
+        // the resized bitmap, plus a small 8px safety margin, capped at 7% so
+        // app toolbars right below the status bar stay visible to Vision).
         // Painting (not cropping) keeps the bitmap dimensions unchanged, so
         // normalized Vision bounding-box y coordinates stay perfectly aligned
         // with real screen coordinates, while incoming bank TAC heads-up
         // notifications and status bar contents are fully hidden.
-        val bandHeight = max(120, (bitmap.height * 0.10f).toInt())
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusBarPx = if (resId > 0) {
+            resources.getDimensionPixelSize(resId)
+        } else {
+            (32 * resources.displayMetrics.density).toInt()
+        }
+        val scaleFactor = bitmap.width.toFloat() / source.width.toFloat()
+        val bandHeight = ((statusBarPx * scaleFactor).toInt() + 8)
+            .coerceAtMost((bitmap.height * 0.07f).toInt())
         if (bandHeight > 0 && bitmap.height > bandHeight) {
             val canvas = Canvas(bitmap)
             canvas.drawRect(

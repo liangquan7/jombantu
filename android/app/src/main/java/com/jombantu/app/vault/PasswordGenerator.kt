@@ -32,13 +32,13 @@ object PasswordGenerator {
         "Kasut", "Kaya", "Kekal", "Kelapa", "Kenanga", "Kereta", "Ketam", "Kuih",
         "Lampu", "Langit", "Lebah", "Loyal", "Madu", "Mahkota", "Mangga", "Marina",
         "Melati", "Mentari", "Merah", "Mewah", "Mutu", "Nyaman", "Padi", "Pagi",
-        "Pandai", "Patah", "Pelangi", "Perahu", "Perak", "Piala", "Puas", "Purnama",
+        "Pandai", "Pantai", "Pelangi", "Perahu", "Perak", "Piala", "Puas", "Purnama",
         "Putih", "Raja", "Rakyat", "Rimba", "Rembulan", "Riang", "Rotan", "Sabar",
         "Satu", "Sawi", "Sejahtera", "Seri", "Setia", "Sinar", "Soleh", "Suka",
         "Sumber", "Syukur", "Taman", "Tapak", "Tarum", "Tawar", "Teguh", "Telur",
         "Tempong", "Tenteram", "Terang", "Timun", "Tongkat", "Topi", "Tuala", "Ubi",
         "Untung", "Wangi", "Warisan", "Wira", "Wau", "Yuran", "Zaman", "Zuriah",
-        "Abadi", "Benar", "Cekatan", "Durjana", "Elok", "Fikir", "Garang", "Harum"
+        "Abadi", "Benar", "Cekatan", "Dermawan", "Elok", "Fikir", "Garang", "Harum"
     )
 
     // 1 and 0 excluded; I, l and O excluded to eliminate look-alike confusion.

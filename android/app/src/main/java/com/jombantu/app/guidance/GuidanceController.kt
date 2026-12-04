@@ -44,6 +44,9 @@ class GuidanceController(
         private const val MAX_STEPS = 12
         private const val DEBOUNCE_MS = 1200L
         private const val EVENT_POLL_MS = 400L
+
+        /** Cap on the total debounce wait from the first pending event. */
+        private const val MAX_DEBOUNCE_WAIT_MS = 3_000L
     }
 
     interface OverlayBridge {
@@ -277,6 +280,7 @@ class GuidanceController(
                 speak(strings.guidanceNeedsAccessibility)
                 return@launch
             }
+            service.refreshShieldStateLive()
             if (service.currentShieldState == PrivacyShieldState.PAUSED) {
                 overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
                 speak(strings.privacyPaused)
@@ -309,8 +313,10 @@ class GuidanceController(
                 val (explanation, scamWarning) = if (meaningful >= 2) {
                     apiClient.explainScreen(snapshot.nodes, language)
                 } else {
-                    val shot = service.captureCompressedScreenshotBase64 { overlay.hideOverlayForScreenshot() }
-                    overlay.restoreOverlayAfterScreenshot()
+                    val shot = service.captureCompressedScreenshotBase64(
+                        hideOverlayFirst = { overlay.hideOverlayForScreenshot() },
+                        restoreOverlayAfter = { overlay.restoreOverlayAfterScreenshot() }
+                    )
                     if (shot != null) apiClient.explainScreenVision(shot, language)
                     else apiClient.explainScreen(snapshot.nodes, language)
                 }
@@ -327,6 +333,9 @@ class GuidanceController(
                     overlay.clearBanner()
                     speak(strings.guidanceNoScreen)
                 }
+            } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
+                if (myToken != sessionToken.get()) return@launch
+                showConsentRevokedNotice()
             } catch (e: Exception) {
                 android.util.Log.e("JomBantuGuidance", "explainCurrentScreen failed", e)
                 if (myToken != sessionToken.get()) return@launch
@@ -439,12 +448,17 @@ class GuidanceController(
         }
     }
 
-    /** Suspends until [DEBOUNCE_MS] of quiet or the goal is cancelled. */
+    /**
+     * Suspends until [DEBOUNCE_MS] of quiet or the goal is cancelled. A
+     * [MAX_DEBOUNCE_WAIT_MS] cap from the FIRST pending event ensures
+     * continuously animating screens can never starve guidance indefinitely.
+     */
     private suspend fun waitAndCheckDebounce(
         initialEventAt: Long,
         service: ElderAccessibilityService
     ): Boolean {
         var latest = initialEventAt
+        val firstEventAt = System.currentTimeMillis()
         while (scope.isActive && activeGoal != null) {
             delay(150)
             val now = service.lastWindowEventAt
@@ -456,6 +470,9 @@ class GuidanceController(
                 }
             }
             if (System.currentTimeMillis() - latest >= DEBOUNCE_MS) {
+                return true
+            }
+            if (System.currentTimeMillis() - firstEventAt >= MAX_DEBOUNCE_WAIT_MS) {
                 return true
             }
         }
@@ -483,7 +500,11 @@ class GuidanceController(
         }
 
         // Privacy Shield has absolute priority over any reading.
-        // Announce ONLY ONCE per paused screen so animations/banners never trigger a speech loop.
+        // Refresh LIVE state first: an in-Activity password dialog may have
+        // closed without a fresh window event, and a stale PAUSED would trap
+        // guidance forever. Announce ONLY ONCE per paused screen so
+        // animations/banners never trigger a speech loop.
+        service.refreshShieldStateLive()
         if (service.currentShieldState == PrivacyShieldState.PAUSED) {
             overlay.clearHighlight()
             overlay.updateBubbleState(BubbleVisualState.IDLE)
@@ -563,10 +584,21 @@ class GuidanceController(
 
             if (myToken != sessionToken.get()) return
             handleStepResult(goal, result, snapshot, usedVision, myToken)
+        } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
+            if (myToken != sessionToken.get()) return
+            lastScreenSignature = null
+            showConsentRevokedNotice()
+            stopGuidanceQuietly()
         } catch (e: Exception) {
             android.util.Log.e("JomBantuGuidance", "pumpOnce failed", e)
             if (myToken != sessionToken.get()) return
-            speak(currentStrings().errorGeneric)
+            // Reset the screen signature so the user can retry on the SAME
+            // screen after the error, and never leave the bubble thinking.
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+            lastScreenSignature = null
+            val errorText = currentStrings().errorGeneric
+            overlay.showBanner(BannerKind.INSTRUCTION, errorText, isLoading = false)
+            speak(errorText)
         }
     }
 
@@ -579,8 +611,10 @@ class GuidanceController(
             // Vision already failed once this goal — do not retry per step.
             return null
         }
-        val screenshot = service.captureCompressedScreenshotBase64 { overlay.hideOverlayForScreenshot() }
-        overlay.restoreOverlayAfterScreenshot()
+        val screenshot = service.captureCompressedScreenshotBase64(
+            hideOverlayFirst = { overlay.hideOverlayForScreenshot() },
+            restoreOverlayAfter = { overlay.restoreOverlayAfterScreenshot() }
+        )
         if (screenshot == null) {
             visionFailed = true
             return null
@@ -603,6 +637,11 @@ class GuidanceController(
         val strings = currentStrings()
 
         if (result == null) {
+            // Reset the signature so the user can retry on the SAME screen,
+            // and never leave the bubble stuck in THINKING.
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+            lastScreenSignature = null
+            overlay.showBanner(BannerKind.INSTRUCTION, strings.guidanceNoScreen, isLoading = false)
             speak(strings.guidanceNoScreen)
             return
         }
@@ -610,7 +649,8 @@ class GuidanceController(
         // Scam alerts take precedence over the normal step rendering.
         if (result.status == GuidanceStatus.SCAM_ALERT || result.scamWarning != null) {
             val warning = "${strings.scamWarningTitle} ${result.scamWarning ?: ""}".trim()
-            overlay.showBanner(BannerKind.SCAM, warning)
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+            overlay.showBanner(BannerKind.SCAM, warning, isLoading = false)
             speak(warning)
             return
         }
@@ -623,11 +663,15 @@ class GuidanceController(
             }
             GuidanceStatus.PRIVACY_PAUSED -> {
                 overlay.clearHighlight()
-                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
+                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused, isLoading = false)
                 speak(strings.privacyPaused)
                 return
             }
             GuidanceStatus.ERROR -> {
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
+                lastScreenSignature = null
+                overlay.showBanner(BannerKind.INSTRUCTION, strings.errorGeneric, isLoading = false)
                 speak(strings.errorGeneric)
                 return
             }
@@ -679,6 +723,14 @@ class GuidanceController(
                     if (visionResult.spokenInstruction.isNotBlank()) {
                         completedSteps.add(visionResult.spokenInstruction)
                         stepCount++
+                        // Vision fallback success: end the loading card cleanly
+                        // with the interactive action bar before speaking.
+                        overlay.updateBubbleState(BubbleVisualState.IDLE)
+                        overlay.showBanner(
+                            BannerKind.INSTRUCTION,
+                            visionResult.spokenInstruction,
+                            isLoading = false
+                        )
                         speak(visionResult.spokenInstruction)
                         return
                     }
@@ -703,9 +755,12 @@ class GuidanceController(
             completedSteps.add(result.spokenInstruction)
             stepCount++
         }
-        speak(
-            result.spokenInstruction.ifBlank { strings.guidanceNextStepFallback }
-        )
+        // The loading card ALWAYS finishes cleanly here: end the loading state
+        // and restore the interactive top card (Replay/Next/Close buttons).
+        val instruction = result.spokenInstruction.ifBlank { strings.guidanceNextStepFallback }
+        overlay.updateBubbleState(BubbleVisualState.IDLE)
+        overlay.showBanner(BannerKind.INSTRUCTION, instruction, isLoading = false)
+        speak(instruction)
     }
 
     private fun normalizedToRect(box: IntArray, screenW: Int, screenH: Int): Rect {
@@ -781,6 +836,19 @@ class GuidanceController(
         scope.launch {
             voiceHelper.speak(text, language)
         }
+    }
+
+    /** Explicit trilingual notice shown/spoken when privacy consent was revoked. */
+    private fun showConsentRevokedNotice() {
+        val notice = when (LanguageManager.language.value) {
+            AppLanguage.ZH -> "请在「设置」页重新开启隐私同意后再使用屏幕助手"
+            AppLanguage.BM -> "Sila aktifkan semula persetujuan privasi di halaman Tetapan sebelum menggunakan pembantu skrin."
+            AppLanguage.EN -> "Please re-enable the privacy consent on the Setup page before using the screen assistant."
+        }
+        overlay.clearHighlight()
+        overlay.updateBubbleState(BubbleVisualState.IDLE)
+        overlay.showBanner(BannerKind.INSTRUCTION, notice, isLoading = false)
+        speak(notice)
     }
 
     private fun currentStrings() =

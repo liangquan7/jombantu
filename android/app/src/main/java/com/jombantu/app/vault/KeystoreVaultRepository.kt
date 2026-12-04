@@ -141,6 +141,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         }
     }
 
+    @Synchronized
     fun lock() {
         _isUnlockedState.value = false
         _entries.value = emptyList()
@@ -168,11 +169,11 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
             }
         val entry = VaultEntry(
             id = target?.id ?: existingId ?: newId(),
-            appLabel = target?.appLabel?.takeIf { it.isNotBlank() } ?: appLabel,
+            appLabel = betterAppLabel(target?.appLabel, appLabel, packageName),
             packageName = packageName,
             username = username,
             password = password,
-            notes = if (target?.notes.isNullOrBlank()) notes else target!!.notes,
+            notes = if (notes.isNotBlank()) notes else target?.notes ?: notes,
             createdAt = target?.createdAt ?: System.currentTimeMillis()
         )
         val updated = current.filterNot { it.id == entry.id } + entry
@@ -229,11 +230,11 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         }
         val entry = VaultEntry(
             id = existing?.id ?: newId(),
-            appLabel = existing?.appLabel ?: appLabel,
+            appLabel = betterAppLabel(existing?.appLabel, appLabel, packageName),
             packageName = packageName,
             username = username,
             password = password,
-            notes = existing?.notes ?: notes,
+            notes = if (notes.isNotBlank()) notes else existing?.notes ?: notes,
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         val updated = currentList.filterNot { it.id == entry.id } + entry
@@ -401,6 +402,18 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
 
     private fun newId(): String =
         java.util.UUID.randomUUID().toString()
+
+    /**
+     * Keeps the richer label when updating: an incoming label beats a blank one
+     * or one that was derived from the package name (e.g. "Katana" from
+     * "com.facebook.katana"), but a real friendly name ("Facebook") is never
+     * downgraded.
+     */
+    private fun betterAppLabel(existing: String?, incoming: String, packageName: String): String {
+        if (existing.isNullOrBlank()) return incoming
+        val suffix = packageName.substringAfterLast('.')
+        return if (existing.equals(suffix, ignoreCase = true)) incoming else existing
+    }
 
     private fun serializeEntries(entries: List<VaultEntry>): String {
         val array = JSONArray()

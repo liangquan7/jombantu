@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +83,13 @@ fun SandboxScreen(strings: AppStrings) {
     var privacyShieldActive by remember { mutableStateOf(false) }
     var offlineFallbackActive by remember { mutableStateOf(false) }
     var fallbackTranslations by remember { mutableStateOf<Map<Int, String>?>(null) }
+    var composerFilled by remember { mutableStateOf(false) }
+    var consentRevoked by remember { mutableStateOf(false) }
+
+    // Stop any spoken guidance the moment the user leaves the Sandbox tab.
+    DisposableEffect(Unit) {
+        onDispose { voiceHelper.stopSpeaking() }
+    }
     // Epoch + active-job tracking: switching scenarios mid-request cancels the
     // in-flight call and guards stale writes so results never bleed across.
     var scenarioEpoch by remember { mutableIntStateOf(0) }
@@ -142,9 +150,9 @@ fun SandboxScreen(strings: AppStrings) {
                 }
             SandboxScenario.Notices ->
                 when (LanguageManager.language.value) {
-                    AppLanguage.ZH -> "离线模式：阅读这份通知，然后点击“下一步”继续"
-                    AppLanguage.BM -> "Mod luar talian: baca notis ini, kemudian ketik Seterusnya untuk teruskan"
-                    AppLanguage.EN -> "Offline mode: read this notice, then tap Next to continue"
+                    AppLanguage.ZH -> "离线模式：请仔细阅读这份通知 — 留意上方的红色诈骗警告！"
+                    AppLanguage.BM -> "Mod luar talian: semak notis ini dengan teliti — perhatikan amaran scam merah di atas!"
+                    AppLanguage.EN -> "Offline mode: review this notice carefully — watch for the red scam alert above!"
                 }
             SandboxScenario.SignUp ->
                 when (LanguageManager.language.value) {
@@ -185,6 +193,8 @@ fun SandboxScreen(strings: AppStrings) {
         privacyShieldActive = false
         offlineFallbackActive = false
         fallbackTranslations = null
+        composerFilled = false
+        consentRevoked = false
     }
 
     suspend fun requestNextGuidanceStep(myEpoch: Int) {
@@ -249,6 +259,17 @@ fun SandboxScreen(strings: AppStrings) {
             if (result.spokenInstruction.isNotBlank()) {
                 voiceHelper.speak(result.spokenInstruction, LanguageManager.language.value)
             }
+        } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
+            if (myEpoch == scenarioEpoch) {
+                consentRevoked = true
+                guidanceActive = false
+                highlightNodeId = null
+                spokenInstruction = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "您尚未开启或已撤回隐私同意，请在「设置」页重新开启后再使用云端指导。"
+                    AppLanguage.BM -> "Persetujuan privasi belum aktif atau telah ditarik balik. Sila aktifkan semula di tab Tetapan untuk panduan awan."
+                    AppLanguage.EN -> "Cloud AI privacy consent is not active. Please re-enable it in the Setup tab to use cloud guidance."
+                }
+            }
         } catch (e: Exception) {
             if (myEpoch == scenarioEpoch) showFallbackStep()
         } finally {
@@ -258,6 +279,29 @@ fun SandboxScreen(strings: AppStrings) {
 
     fun onSandboxNodeTapped(node: UiNodeItem) {
         if (isBusy) return
+        // Facebook Composer: typing into the text field fills the demo post and
+        // moves the highlight to POST — it must never jump straight past POST.
+        if (selectedScenario == SandboxScenario.Facebook &&
+            currentScreen.stepName == "Composer" &&
+            node.editable && !composerFilled
+        ) {
+            composerFilled = true
+            val postButton = currentScreen.nodes.firstOrNull {
+                it.visibleText.equals("POST", ignoreCase = true)
+            }
+            if (highlightNodeId != null && guidanceActive && postButton != null) {
+                highlightNodeId = postButton.id
+                spokenInstruction = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "很好！帖子文字已填好 — 现在点击高亮的 POST 按钮发布。"
+                    AppLanguage.BM -> "Bagus! teks siaran sudah diisi — sekarang ketik butang POST yang diserlahkan."
+                    AppLanguage.EN -> "Great! The post text is filled in — now tap the highlighted POST button."
+                }
+                scope.launch {
+                    voiceHelper.speak(spokenInstruction ?: "", LanguageManager.language.value)
+                }
+            }
+            return
+        }
         if (highlightNodeId != null && node.id == highlightNodeId && guidanceActive) {
             completedSteps = completedSteps + currentScreen.stepName
             highlightNodeId = null
@@ -470,9 +514,22 @@ fun SandboxScreen(strings: AppStrings) {
 
         Spacer(Modifier.height(12.dp))
 
-        spokenInstruction?.let {
-            Text(it, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(8.dp))
+        // Consent-revoked notice: tells the user to re-enable consent in Setup
+        // instead of silently entering offline mode as if the network failed.
+        if (consentRevoked) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer
+            ) {
+                Text(
+                    text = spokenInstruction ?: "",
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
         }
 
         // Action buttons
@@ -649,7 +706,12 @@ private fun SandboxNode(
                         .offset { IntOffset(0, (3 * pulse).roundToInt()) }
                         .border(width = 4.dp, color = RedBox.copy(alpha = pulse.coerceIn(0.25f, 1f)), shape = shape)
                 } else {
-                    Modifier.border(width = 2.dp, color = RedBox.copy(alpha = 0.45f), shape = shape)
+                    // Neutral hairline border so ONLY the highlighted target glows red.
+                    Modifier.border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        shape = shape
+                    )
                 }
             )
     ) {

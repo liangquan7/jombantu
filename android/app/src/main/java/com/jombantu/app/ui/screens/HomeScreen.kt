@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -104,7 +105,10 @@ private fun mentionsStepByStep(text: String): Boolean =
         text.contains("红色方框")
 
 @Composable
-fun HomeScreen(strings: AppStrings) {
+fun HomeScreen(
+    strings: AppStrings,
+    chatLog: SnapshotStateList<ChatMessage> = remember { mutableStateListOf() }
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val voiceHelper = remember { VoiceHelper.get(context) }
@@ -135,7 +139,6 @@ fun HomeScreen(strings: AppStrings) {
     var peakAmplitude by remember { mutableStateOf(0) }
     var textInput by remember { mutableStateOf("") }
     var recordingSeconds by remember { mutableIntStateOf(0) }
-    val chatLog = remember { mutableStateListOf<ChatMessage>() }
     val chatListState = rememberLazyListState()
 
     val pulseAlpha by rememberInfiniteTransition(label = "recording-pulse").animateFloat(
@@ -166,9 +169,16 @@ fun HomeScreen(strings: AppStrings) {
         })
     }
 
-    // Release the microphone the moment the user leaves the Home tab.
+    // Detach the speech listener and release the microphone only when the Home
+    // tab is actually mid-recording — never kill a floating-bubble recording
+    // that is still running just because the user switched tabs.
     DisposableEffect(Unit) {
-        onDispose { voiceHelper.cancelRecording() }
+        onDispose {
+            voiceHelper.setSpeechListener(null)
+            if (isListening) {
+                voiceHelper.cancelRecording()
+            }
+        }
     }
 
     // Live floating-helper state (service lifecycle) + accessibility connection.
@@ -232,6 +242,13 @@ fun HomeScreen(strings: AppStrings) {
                 if (reply.isNotBlank()) {
                     voiceHelper.speak(finalReply, LanguageManager.language.value)
                 }
+            } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
+                val consentMsg = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "您尚未开启或已撤回隐私同意，请在「设置」页重新开启后再使用云端对话。"
+                    AppLanguage.BM -> "Persetujuan privasi belum aktif atau telah ditarik balik. Sila aktifkan semula di tab Tetapan."
+                    AppLanguage.EN -> "Cloud AI privacy consent is not active. Please re-enable it in the Setup tab to use chat."
+                }
+                chatLog.add(ChatMessage(isUser = false, text = consentMsg))
             } catch (e: Exception) {
                 chatLog.add(ChatMessage(isUser = false, text = strings.errorGeneric))
             } finally {
@@ -521,6 +538,7 @@ fun HomeScreen(strings: AppStrings) {
                                             }
                                         } else {
                                             voiceHelper.stopSpeaking()
+                                            isSpeaking = false
                                         }
                                     },
                                     isSpeaking = isSpeaking

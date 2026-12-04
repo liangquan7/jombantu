@@ -162,12 +162,16 @@ async function handleProxy(request, env, path) {
   // Reject oversized payloads via Content-Length before reading the body...
   const declaredLength = Number(request.headers.get("Content-Length") || "0");
   if (declaredLength > maxBodyBytes) {
-    return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
+    return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`, corsHeadersFor(request));
   }
 
   let upstreamBody;
   let upstreamContentType = contentType;
   let model = null;
+
+  if (path === "/v1/audio/transcriptions" && !isMultipartTranscription) {
+    return errorJson(400, "Expected multipart/form-data for /v1/audio/transcriptions.", corsHeadersFor(request));
+  }
 
   if (isMultipartTranscription) {
     // Parse the multipart body properly and rebuild a clean FormData, so no
@@ -221,13 +225,19 @@ async function handleProxy(request, env, path) {
     }
 
     if (path === "/v1/chat/completions") {
+      if (!Array.isArray(parsedJson.messages) || parsedJson.messages.length === 0) {
+        return errorJson(400, "Missing or invalid required field: messages.", corsHeadersFor(request));
+      }
       // Strict field allowlist: only what the ILMU chat API needs — strips
       // arbitrary client fields like stream, tools, n, best_of.
       upstreamBody = JSON.stringify({
         model: parsedJson.model,
         messages: parsedJson.messages,
-        temperature: parsedJson.temperature,
-        max_tokens: Math.min(Number(parsedJson.max_tokens) || 1024, MAX_TOKENS_CAP),
+        temperature:
+          typeof parsedJson.temperature === "number" && Number.isFinite(parsedJson.temperature)
+            ? Math.min(Math.max(parsedJson.temperature, 0), 2)
+            : undefined,
+        max_tokens: Math.max(1, Math.min(Number(parsedJson.max_tokens) || 1024, MAX_TOKENS_CAP)),
       });
     } else if (path === "/v1/audio/speech") {
       // TTS input cap keeps one request from synthesizing a whole novel.
@@ -244,7 +254,10 @@ async function handleProxy(request, env, path) {
         input,
         voice,
         response_format: typeof parsedJson.response_format === "string" ? parsedJson.response_format : undefined,
-        speed: Number.isFinite(Number(parsedJson.speed)) ? Number(parsedJson.speed) : undefined,
+        speed:
+          typeof parsedJson.speed === "number" && Number.isFinite(parsedJson.speed)
+            ? Math.min(Math.max(parsedJson.speed, 0.25), 4.0)
+            : undefined,
       });
     } else {
       upstreamBody = JSON.stringify(parsedJson);

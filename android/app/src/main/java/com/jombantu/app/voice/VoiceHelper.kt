@@ -109,6 +109,14 @@ class VoiceHelper private constructor(private val context: Context) {
         listener = newListener
     }
 
+    /**
+     * Compose state must ONLY be mutated on the Main thread: every listener
+     * callback is therefore posted to the main handler.
+     */
+    private fun notifyListener(action: SpeechListener.() -> Unit) {
+        mainHandler.post { listener?.action() }
+    }
+
     private fun initAndroidTts() {
         androidTts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -217,6 +225,8 @@ class VoiceHelper private constructor(private val context: Context) {
         if (!isRecording.get()) 0 else runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
 
     fun startRecording(): File? {
+        // Assistant TTS must never bleed into the mic.
+        stopSpeaking()
         if (isRecording.get()) return recordingFile
         val dir = File(context.cacheDir, "voice").apply { mkdirs() }
         val file = File(dir, "recording_${System.currentTimeMillis()}.m4a")
@@ -263,8 +273,10 @@ class VoiceHelper private constructor(private val context: Context) {
         recorder?.release()
         recorder = null
         if (file == null || !file.exists() || file.length() < 512) {
-            recordingFile?.delete()
-            recordingFile = null
+            if (recordingFile == file) {
+                recordingFile?.delete()
+                recordingFile = null
+            }
             return null
         }
         return try {
@@ -277,7 +289,8 @@ class VoiceHelper private constructor(private val context: Context) {
             null
         } finally {
             file.delete()
-            recordingFile = null
+            // Never clobber a NEWER recording started while transcription ran.
+            if (recordingFile == file) recordingFile = null
         }
     }
 
@@ -334,9 +347,15 @@ class VoiceHelper private constructor(private val context: Context) {
     private suspend fun playIlmuAudio(audio: ByteArray, fallbackText: String, language: AppLanguage) {
         val file = File.createTempFile("speech_", ".mp3", context.cacheDir)
         currentTempAudioFile = file
+        val gen = speakGeneration.get()
         try {
             withContext(Dispatchers.IO) { file.writeBytes(audio) }
+            if (gen != speakGeneration.get()) {
+                file.delete()
+                return
+            }
             withContext(Dispatchers.Main) {
+                if (gen != speakGeneration.get()) return@withContext
                 val newPlayer = MediaPlayer()
                 player = newPlayer
                 newPlayer.setAudioAttributes(
@@ -347,7 +366,7 @@ class VoiceHelper private constructor(private val context: Context) {
                 )
                 newPlayer.setDataSource(file.absolutePath)
                 newPlayer.setOnPreparedListener {
-                    listener?.onSpeechStarted()
+                    notifyListener { onSpeechStarted() }
                     it.start()
                 }
                 newPlayer.setOnCompletionListener {
@@ -355,15 +374,16 @@ class VoiceHelper private constructor(private val context: Context) {
                     if (player === newPlayer) player = null
                     if (currentTempAudioFile === file) currentTempAudioFile = null
                     file.delete()
-                    listener?.onSpeechFinished()
+                    notifyListener { onSpeechFinished() }
                 }
                 newPlayer.setOnErrorListener { mp, _, _ ->
                     mp.release()
                     if (player === newPlayer) player = null
                     if (currentTempAudioFile === file) currentTempAudioFile = null
                     file.delete()
+                    // Fail over to offline TTS WITHOUT reporting failure —
+                    // the utterance still gets spoken, just via the fallback.
                     speakWithAndroidTts(fallbackText, language)
-                    listener?.onSpeechFailed()
                     true
                 }
                 newPlayer.prepareAsync()
@@ -431,7 +451,7 @@ class VoiceHelper private constructor(private val context: Context) {
             if (!applyPreferredAndroidTtsVoice(requireOffline = true)) {
                 // Fail closed: never route a spoken secret through a voice that
                 // may require a network connection.
-                listener?.onSpeechFailed()
+                notifyListener { onSpeechFailed() }
                 mainHandler.post {
                     android.widget.Toast.makeText(
                         context,
@@ -447,16 +467,16 @@ class VoiceHelper private constructor(private val context: Context) {
         val tts = androidTts ?: return
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                listener?.onSpeechStarted()
+                notifyListener { onSpeechStarted() }
             }
 
             override fun onDone(utteranceId: String?) {
-                listener?.onSpeechFinished()
+                notifyListener { onSpeechFinished() }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                listener?.onSpeechFailed()
+                notifyListener { onSpeechFailed() }
             }
         })
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jombantu_${System.currentTimeMillis()}")
@@ -477,6 +497,8 @@ class VoiceHelper private constructor(private val context: Context) {
             runCatching { file.delete() }
         }
         androidTts?.stop()
+        // The UI's isSpeaking state must ALWAYS reset immediately on stop.
+        notifyListener { onSpeechFinished() }
     }
 
     fun shutdown() {

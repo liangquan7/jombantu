@@ -1,6 +1,7 @@
 package com.jombantu.app.ui.screens
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -92,10 +93,7 @@ fun PermissionsScreen(strings: AppStrings) {
     var showBankingAssistDialog by remember { mutableStateOf(false) }
     var showPrivacyConsentDialog by remember { mutableStateOf(false) }
     var consentAccepted by remember {
-        mutableStateOf(
-            context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
-                .getBoolean("privacy_consent_accepted", true)
-        )
+        mutableStateOf(IlmuApiClient.isPrivacyConsentAccepted(context))
     }
 
     val privacyConsentReviewLabel = when (LanguageManager.language.value) {
@@ -392,12 +390,17 @@ private data class PrivacyConsentDialogStrings(
  * together with the service's live StateFlow so the badge shows the true state.
  */
 private fun isAccessibilityServiceEnabledInSettings(context: android.content.Context): Boolean {
-    val expected = "com.jombantu.app/com.jombantu.app.accessibility.ElderAccessibilityService"
     val enabled = Settings.Secure.getString(
         context.contentResolver,
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
     ) ?: return false
-    return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    val expectedClassName = ElderAccessibilityService::class.java.name
+    return enabled.split(':').any { entry ->
+        // Handles both the full "pkg/pkg.ServiceClass" form and Android's
+        // short "pkg/.ServiceClass" form written by some Settings builds.
+        val cn = ComponentName.unflattenFromString(entry) ?: return@any false
+        cn.packageName == context.packageName && cn.className == expectedClassName
+    }
 }
 
 /** True when JomBantu is the system's currently enabled autofill provider. */

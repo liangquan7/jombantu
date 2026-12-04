@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +57,7 @@ import com.jombantu.app.BuildConfig
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.ui.i18n.stringsFor
+import com.jombantu.app.ui.screens.ChatMessage
 import com.jombantu.app.ui.screens.HomeScreen
 import com.jombantu.app.ui.screens.PermissionsScreen
 import com.jombantu.app.ui.screens.SandboxScreen
@@ -77,12 +79,18 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LanguageManager.init(this)
+        val initialPackage = intent?.getStringExtra(EXTRA_VAULT_PACKAGE)
+        val initialQuickGenerate = intent?.getBooleanExtra(EXTRA_VAULT_QUICK_GENERATE, false) == true &&
+            intent?.action == ACTION_OPEN_VAULT
+        // Consume the deep-link extras now so a configuration change (rotation)
+        // recreating the Activity does not re-open the Quick Generate card.
+        intent?.removeExtra(EXTRA_VAULT_PACKAGE)
+        intent?.removeExtra(EXTRA_VAULT_QUICK_GENERATE)
         setContent {
             JomBantuTheme {
                 JomBantuApp(
-                    initialVaultPackage = intent?.getStringExtra(EXTRA_VAULT_PACKAGE),
-                    vaultQuickGenerate = intent?.getBooleanExtra(EXTRA_VAULT_QUICK_GENERATE, false) == true &&
-                        intent?.action == ACTION_OPEN_VAULT
+                    initialVaultPackage = initialPackage,
+                    vaultQuickGenerate = initialQuickGenerate
                 )
                 FirstLaunchPrivacyConsentDialog()
             }
@@ -158,6 +166,9 @@ fun JomBantuApp(
         mutableStateOf(if (initialVaultPackage != null || vaultQuickGenerate) AppTab.VAULT else AppTab.HOME)
     }
     var showSettingsDialog by remember { mutableStateOf(false) }
+
+    // Hoisted so switching to Setup/Vault and back never wipes the conversation.
+    val homeChatLog = remember { mutableStateListOf<ChatMessage>() }
 
     // Deep-link state: foreground package + quick-generate flag from the bubble.
     var vaultPackageFilter by remember { mutableStateOf(initialVaultPackage) }
@@ -264,7 +275,7 @@ fun JomBantuApp(
                 .padding(innerPadding)
         ) {
             when (currentTab) {
-                AppTab.HOME -> HomeScreen(strings)
+                AppTab.HOME -> HomeScreen(strings = strings, chatLog = homeChatLog)
                 AppTab.SANDBOX -> SandboxScreen(strings)
                 AppTab.SETUP -> PermissionsScreen(strings)
                 AppTab.VAULT -> VaultScreen(
@@ -320,6 +331,13 @@ private fun LanguagePillSelector(
 private const val CONSENT_PREFS = "jombantu_prefs"
 private const val KEY_PRIVACY_CONSENT = "privacy_consent_accepted"
 
+private data class ConsentDialogCopy(
+    val title: String,
+    val body: String,
+    val accept: String,
+    val offlineOnly: String
+)
+
 @Composable
 private fun FirstLaunchPrivacyConsentDialog() {
     val context = LocalContext.current
@@ -328,46 +346,55 @@ private fun FirstLaunchPrivacyConsentDialog() {
 
     if (!show) return
 
-    val (title, body, accept) = when (language) {
-        AppLanguage.ZH -> Triple(
+    val (title, body, accept, offlineOnly) = when (language) {
+        AppLanguage.ZH -> ConsentDialogCopy(
             "隐私保护说明",
             "欢迎使用贴心助手 JomBantu！\n\n" +
                 "1️⃣ 屏幕文字：当您主动点击「帮助 / 翻译 / 讲解」时，经过脱敏的屏幕文字才会发送到 YTL ILMU 云端进行 AI 分析。绝不包含密码、您正在输入的文字框，以及预设拦截的银行 / 电子钱包应用；非银行应用的聊天文字也只会在您主动点击时才发送。\n" +
                 "2️⃣ 首页聊天：当您在首页聊天（打字或语音）时，聊天内容会发送到 YTL ILMU 云端进行 AI 回复。聊天文字同样会先脱敏（身份证号、TAC 验证码、电子邮件与账号数字会被遮盖），但请切勿在聊天中输入密码或 TAC 验证码！\n" +
                 "3️⃣ 语音：当您点击语音按钮时，您的语音会暂时发送到 YTL ILMU 语音识别（ASR）进行转文字。\n" +
-                "4️⃣ 截图备用：仅当屏幕文字树无法读取时才会使用截图；银行 / 电子钱包应用一律不截图，且状态栏与顶部通知区域会被裁剪掉。\n" +
+                "4️⃣ 截图备用：仅当屏幕文字树无法读取时才会使用截图；银行 / 电子钱包应用一律不截图，且状态栏区域会被遮盖。\n" +
                 "5️⃣ 密码箱 100% 只保存在这台手机上，绝不上传任何服务器（朗读密码也仅用离线语音）。\n\n" +
                 "您可以随时在「设置」页查看或撤回此同意。",
-            "我明白了，开始使用"
+            "我明白了，开始使用",
+            "暂不启用云端（仅用离线密码箱）"
         )
-        AppLanguage.BM -> Triple(
+        AppLanguage.BM -> ConsentDialogCopy(
             "Penjelasan Privasi",
             "Selamat datang ke JomBantu!\n\n" +
                 "1️⃣ Teks skrin: Hanya apabila anda sendiri menekan butang Bantu / Terjemah / Terangkan, teks skrin yang telah disunting akan dihantar ke awan YTL ILMU untuk analisis AI. Tidak sekali-kali termasuk kata laluan, medan yang anda taip, atau aplikasi perbankan / e-dompet yang disekat secara lalai; teks sembang aplikasi bukan perbankan juga hanya dihantar apabila anda menekan butang tersebut.\n" +
                 "2️⃣ Sembang Utama: Apabila anda bersembang di halaman utama (menaip atau suara), mesej sembang dihantar ke awan YTL ILMU untuk balasan AI. Mesej juga disunting dahulu (nombor IC, kod TAC, e-mel dan nombor akaun disamarkan) — tetapi jangan sesekali taip kata laluan atau kod TAC dalam sembang!\n" +
                 "3️⃣ Suara: Apabila anda menekan butang suara, audio suara anda dihantar sementara ke ASR YTL ILMU untuk ditukar kepada teks.\n" +
-                "4️⃣ Tangkapan skrin (sandaran): Hanya digunakan jika pokok teks skrin tidak dapat dibaca; aplikasi perbankan / e-dompet tidak akan ditangkap, dan bar status serta kawasan notifikasi atas akan dipangkas keluar.\n" +
+                "4️⃣ Tangkapan skrin (sandaran): Hanya digunakan jika pokok teks skrin tidak dapat dibaca; aplikasi perbankan / e-dompet tidak akan ditangkap, dan kawasan bar status akan disamarkan.\n" +
                 "5️⃣ Peti Kunci kata laluan 100% disimpan dalam telefon ini sahaja dan tidak dihantar ke mana-mana pelayan (baca laluan juga melalui suara luar talian sahaja).\n\n" +
                 "Anda boleh menyemak atau menarik balik persetujuan ini pada bila-bila masa di tab Tetapan.",
-            "Saya faham, mula guna"
+            "Saya faham, mula guna",
+            "Mod Luar Talian Sahaja (Peti Kunci)"
         )
-        AppLanguage.EN -> Triple(
+        AppLanguage.EN -> ConsentDialogCopy(
             "Privacy Notice",
             "Welcome to JomBantu!\n\n" +
                 "1️⃣ Screen text: Only when you actively tap Help / Translate / Explain, redacted screen text is sent to YTL ILMU Cloud for AI analysis. It never includes passwords, fields you are typing into, or banking / e-wallet apps blocked by default; visible non-banking chat text is also only sent when you actively tap those buttons.\n" +
                 "2️⃣ Home chat: When you chat on the Home screen (typing or voice), your chat messages are sent to YTL ILMU Cloud for AI replies. Chat text is likewise redacted first (IC numbers, TAC codes, emails and account numbers are masked) — but please never type passwords or TAC codes into chat!\n" +
                 "3️⃣ Voice: When you tap the Voice button, your audio is temporarily sent to YTL ILMU ASR to be converted into text.\n" +
-                "4️⃣ Fallback screenshots: Used only when the screen text tree is unavailable; banking / e-wallet apps are never captured, and the status bar & top notification area are cropped out.\n" +
+                "4️⃣ Fallback screenshots: Used only when the screen text tree is unavailable; banking / e-wallet apps are never captured, and the status bar band is masked out.\n" +
                 "5️⃣ The Password Vault is 100% offline on this phone and never sent to any server (password read-aloud also uses offline voice only).\n\n" +
                 "You can review or revoke this consent anytime in the Setup tab.",
-            "I understand, let's start"
+            "I understand, let's start",
+            "Offline Vault Only (Skip Cloud)"
         )
     }
 
     AlertDialog(
         onDismissRequest = { /* consent must be accepted once */ },
         title = { Text(title, fontWeight = FontWeight.Bold) },
-        text = { Text(body, style = MaterialTheme.typography.bodyMedium) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(body, style = MaterialTheme.typography.bodyMedium)
+            }
+        },
         confirmButton = {
             TextButton(onClick = {
                 context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
@@ -375,6 +402,13 @@ private fun FirstLaunchPrivacyConsentDialog() {
                 show = false
             }) {
                 Text(accept, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            // Decline cloud consent for this session without persisting
+            // acceptance — the 100% offline Password Vault stays usable.
+            TextButton(onClick = { show = false }) {
+                Text(offlineOnly, style = MaterialTheme.typography.labelLarge)
             }
         }
     )

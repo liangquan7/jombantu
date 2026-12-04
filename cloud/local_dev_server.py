@@ -173,18 +173,20 @@ def parse_multipart(body, content_type):
             part = part[2:]
         if part.endswith(b"\r\n"):
             part = part[:-2]
-        name_match = re.search(rb'name\s*=\s*"([^"]+)"', part, re.I)
-        if not name_match:
-            continue
-        name = name_match.group(1).decode("utf-8", "latin1")
         segments = part.split(b"\r\n\r\n", 1)
         if len(segments) < 2:
             return None
-        value = segments[1]
+        headers, value = segments
+        # Regex only the headers block — the value may be binary audio whose
+        # bytes could coincidentally contain name="..."/filename="..." text.
+        name_match = re.search(rb'name\s*=\s*"([^"]+)"', headers, re.I)
+        if not name_match:
+            continue
+        name = name_match.group(1).decode("utf-8", "latin1")
         if name == "model":
             fields["model"] = value.decode("utf-8", "latin1").strip()
         elif name == "file":
-            file_match = re.search(rb'filename\s*=\s*"([^"]*)"', part, re.I)
+            file_match = re.search(rb'filename\s*=\s*"([^"]*)"', headers, re.I)
             if file_match:
                 fields["filename"] = file_match.group(1).decode("utf-8", "latin1")
             fields[name] = value
@@ -196,7 +198,7 @@ def parse_multipart(body, content_type):
 def build_multipart(parts):
     out = []
     for name, value in parts:
-        out.append(("--" + MULTIPART_BOUNDARY).encode("utf-8"))
+        out.append(("--" + MULTIPART_BOUNDARY + "\r\n").encode("utf-8"))
         if name == "file":
             filename = value[1] if isinstance(value, tuple) else "audio.m4a"
             out.append(('Content-Disposition: form-data; name="file"; filename="%s"\r\nContent-Type: application/octet-stream\r\n\r\n' % filename).encode("utf-8"))

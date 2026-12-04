@@ -16,27 +16,28 @@ object Redactor {
      * code, e.g. "Your TAC is 123456" or "Kod pengesahan: 987654".
      */
     private val CODE_AFTER_KEYWORD = Regex(
-        "(?i)(?:\\b(?:tac|otp|kod(?:\\s+pengesahan)?|pin)\\b|验证码|驗證碼)([^\\d]{0,12})(\\d{4,8})\\b"
+        "(?i)(?:\\b(?:tac|otp|kod(?:\\s+pengesahan)?|pin|verification\\s+code|one[- ]time\\s+(?:code|pass(?:word|code))|msos)\\b|验证码|驗證碼)([^\\d]{0,12})(\\d{4,8})\\b"
     )
 
     /** A 4-8 digit code immediately followed by a nearby TAC/OTP keyword. */
     private val CODE_BEFORE_KEYWORD = Regex(
-        "(?i)\\b(\\d{4,8})\\b([^\\d]{0,12})(?:\\b(?:tac|otp)\\b|验证码|驗證碼)"
+        "(?i)\\b(\\d{4,8})\\b([^\\d]{0,12})(?:\\b(?:tac|otp|verification\\s+code|one[- ]time\\s+(?:code|pass(?:word|code))|msos)\\b|验证码|驗證碼)"
     )
 
     /**
-     * Long account/card style numbers: 9-19 digits possibly separated by spaces
-     * or dashes. Short numbers, prices and timestamps stay untouched.
+     * Long account/card style numbers: 9+ digits (IBAN/reference numbers can
+     * exceed 19) possibly separated by spaces or dashes. Short numbers, prices
+     * and timestamps stay untouched.
      */
-    private val LONG_NUMBER = Regex("\\b(?:\\d[ -]?){9,19}\\b")
+    private val LONG_NUMBER = Regex("\\b(?:\\d[ -]?){9,}\\b")
 
     /** Currency amounts / balances, e.g. "RM 358.10", "MYR1,250.00", "50.20 RM". */
     private val CURRENCY_PREFIX = Regex(
-        "(?i)\\b(?:RM|MYR|USD|SGD)\\s?\\d[\\d,]*(?:\\.\\d{1,2})?\\b"
+        "(?i)\\b(?:RM|MYR|USD|SGD)[\\s\\u00A0]*\\d[\\d,]*(?:\\.\\d{1,2})?\\b"
     )
 
     private val CURRENCY_SUFFIX = Regex(
-        "(?i)\\b\\d[\\d,]*(?:\\.\\d{1,2})?\\s?(?:RM|MYR)\\b"
+        "(?i)\\b\\d[\\d,]*(?:\\.\\d{1,2})?[\\s\\u00A0]+(?:RM|MYR)\\b"
     )
 
     /** Malaysian / international phone numbers, e.g. "012-345 6789", "+60 12-345 6789". */

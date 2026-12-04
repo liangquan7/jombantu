@@ -49,21 +49,29 @@ object ClipboardSafetyHelper {
     private fun scheduleAutoClear(clipboard: ClipboardManager) {
         pendingClear?.let { handler.removeCallbacks(it) }
         val clear = Runnable {
-            val expected = lastCopiedHash ?: return@Runnable
-            // On Android 10+ a background app often reads primaryClip as null;
-            // that null may still be our password, so err on clearing.
-            val current = clipboard.primaryClip
-                ?.takeIf { it.description.hasMimeType("text/plain") }
-                ?.getItemAt(0)?.text?.toString()
-            val stillOurs = current != null &&
-                MessageDigest.isEqual(expected, sha256(current))
-            if (current == null || stillOurs) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    clipboard.clearPrimaryClip()
-                } else {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            val expected = lastCopiedHash
+            if (expected != null) {
+                // Android 10+ restricts background clipboard access — any read
+                // or write here can throw, and an uncaught exception on the
+                // Main thread would crash the whole app.
+                runCatching {
+                    // On Android 10+ a background app often reads primaryClip
+                    // as null; that null may still be our password, so err on
+                    // clearing.
+                    val current = clipboard.primaryClip
+                        ?.takeIf { it.description.hasMimeType("text/plain") }
+                        ?.getItemAt(0)?.text?.toString()
+                    val stillOurs = current != null &&
+                        MessageDigest.isEqual(expected, sha256(current))
+                    if (current == null || stillOurs) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            clipboard.clearPrimaryClip()
+                        } else {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                        }
+                        lastCopiedHash = null
+                    }
                 }
-                lastCopiedHash = null
             }
         }
         pendingClear = clear

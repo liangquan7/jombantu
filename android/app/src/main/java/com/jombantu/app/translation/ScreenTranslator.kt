@@ -181,11 +181,25 @@ class ScreenTranslator(
                 bridge.showBanner(BannerKind.INSTRUCTION, summaryText, false)
                 val spokenPreview = cleanItems
                     .take(4)
-                    .joinToString("；")
+                    .joinToString("；") { it.translatedText.trim() }
                     .take(120)
                 bridge.speak(
                     spokenPreview.ifBlank { strings.translationDoneSpoken.format(cleanItems.size) }
                 )
+            }
+        } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
+            if (localScam != null) {
+                val warning = "${strings.scamWarningTitle} $localScam"
+                bridge.showBanner(BannerKind.SCAM, warning, false)
+                bridge.speak(warning)
+            } else {
+                val consentNotice = when (language) {
+                    AppLanguage.ZH -> "请在「设置」页重新开启隐私同意后再使用翻译"
+                    AppLanguage.BM -> "Sila aktifkan semula persetujuan privasi di halaman Tetapan sebelum menggunakan terjemahan."
+                    AppLanguage.EN -> "Please re-enable the privacy consent on the Setup page before using translation."
+                }
+                bridge.showBanner(BannerKind.INSTRUCTION, consentNotice, false)
+                bridge.speak(consentNotice)
             }
         } catch (e: Exception) {
             bridge.clearBanner()

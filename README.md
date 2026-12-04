@@ -31,7 +31,7 @@ Millions of middle-aged and elderly Malaysians use smartphones daily yet struggl
 
 ### B. One-Tap In-Place Screen Translation + Scam & TAC Guard
 - Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via **`ilmu-mini-v3.3`** (with automatic `ilmu-glm-5.3-flash` fallback) and an on-device per-node LRU cache so repeated texts never burn duplicate tokens.
-- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (auto-clearing on scroll, with vertical collision avoidance and rotation-safe layout) and speaks the translated content via `ilmu-tts-v2.1` (4s fast timeout + on-device short-phrase disk cache + instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
+- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (auto-clearing on scroll/tap, with vertical collision avoidance and rotation-safe layout) and speaks the translated content via `ilmu-tts-v2.1` (switchable 2 female / 2 male voices defaulting to gentle female `nova`, 10s read timeout + on-device short-phrase disk cache + instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
 - **Scam & TAC Guard**: Uses verb-gated multilingual pattern matching (ZH/BM/EN) to flag requests asking seniors to share TAC/OTP codes, `.apk` sideload links, Macau-scam authority threats (PDRM/LHDN/Bank Negara), fake cash prizes, or "account suspended" threats with a bright red banner and spoken warning — without false-alarming on legitimate bank TAC SMS notifications.
 
 ### C. Malaysian Banking, PII Redaction & Password Privacy Shield ("Eyes Closed" Mode)
@@ -127,7 +127,7 @@ python cloud/local_dev_server.py
 
 ### Option 4: Deploy Secure Cloudflare Worker Proxy + Live Portal
 ```bash
-node cloud/test_static.js        # 46 static security & regression checks
+node cloud/test_static.js        # 80+ static security & JS behavioral regression checks
 cd cloud
 npx wrangler secret put ILMU_API_KEY
 npx wrangler deploy
@@ -147,7 +147,7 @@ npx wrangler deploy
   - `vault/` — `KeystoreVaultRepository.kt` (TEE AES-256-GCM), `ElderAutofillService.kt`, `BiometricAuthHelper.kt` (PIN backoff), `PasswordGenerator.kt`, `ClipboardSafetyHelper.kt`
   - `ui/` — Trilingual (`ZH` / `BM` / `EN`) WCAG-contrasted screens & offline-capable `SandboxScreen.kt`
   - `src/test/` — JVM JUnit 4 tests (`PasswordGeneratorTest.kt`, `RedactorAndScamTest.kt`)
-- `cloud/` — Hardened Cloudflare Worker (`src/worker.js` with route-model allowlist, strict JSON field filtering, real upstream `/api/health`, daily circuit breaker), interactive browser simulator (`src/ui.js`), `local_dev_server.py`, and `test_static.js` (46 checks)
+- `cloud/` — Hardened Cloudflare Worker (`src/worker.js` with route-model allowlist, strict JSON/TTS field filtering, real upstream `/api/health`, daily circuit breaker), interactive browser simulator (`src/ui.js`), `local_dev_server.py`, and `test_static.js` (80+ static & behavioral checks)
 - `CLAUDE.md` — Architecture & engineering specification
 
 ---

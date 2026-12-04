@@ -62,7 +62,7 @@ sealed class SandboxScenario(val title: String) {
                     node(2, "Jumlah bil: RM 189.50", "", 16, 120, 524, 180, clickable = false),
                     node(3, "Tarikh akhir pembayaran: 25 Disember 2026", "", 16, 190, 524, 260, clickable = false),
                     node(4, "Hospital Sungai Buloh: temujanji klinik pada 18 Disember, 10:00 pagi.", "", 16, 280, 524, 380, clickable = false),
-                    node(5, "Sila bawa kad pengenalan dan kad pekerjaan.", "", 16, 390, 524, 470, clickable = false),
+                    node(5, "Sila bawa kad pengenalan dan buku temujanji.", "", 16, 390, 524, 470, clickable = false),
                     node(6, "Kod TAC anda ialah 881204. JANGAN kongsi dengan sesiapa.", "", 16, 490, 524, 580, clickable = false),
                     node(7, "Tahniah! Anda memenangi hadiah wang tunai RM10,000. Klik untuk tuntut sekarang.", "", 16, 590, 524, 690, clickable = true),
                     node(8, "Muat turun aplikasi keselamatan: hadiah.apk", "", 16, 700, 524, 780, clickable = true)

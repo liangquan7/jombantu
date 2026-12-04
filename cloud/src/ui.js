@@ -301,7 +301,7 @@ var LANG=(function(){ // match the visitor's browser language by default
   }catch(e){}
   return 'en';
 })(), MODE='fb';
-var fbSteps=null, fbStepIdx=-1, chatHistory=[], vaultCipher=null, vaultPass=null, currentAudio=null;
+var fbSteps=null, fbStepIdx=-1, chatHistory=[], vaultCipher=null, vaultPass=null, currentAudio=null, currentAudioUrl=null;
 
 var I18N={
   zh:{navFb:'Facebook 发帖',navNotice:'通知翻译',navBank:'隐私护盾',navChat:'语音助手',
@@ -330,7 +330,7 @@ var I18N={
       helpFb:'Tekan butaran panduan — kotak merah akan membimbing anda menerbitkan siaran Facebook.',
       helpNotice:'Tekan "Terjemah Skrin" — semua notis BM/EN diterjemah serta-merta. Perhatikan amaran penipuan!',
       helpBank:'Ini skrin bank simulasi. Ketik medan kata laluan untuk melihat Perisai Privasi bertindak.',
-      helpChat:'Taip atau tekan 🎤 untuk bercakap (ILMU ASR). Cuba juga peti bes kata laluan terenkripsi di bawah.',
+      helpChat:'Taip atau tekan 🎤 untuk bercakap (ILMU ASR). Cuba juga peti besi kata laluan terenkripsi di bawah.',
       guideFail:'(menggunakan langkah terbina dalam)',listenRec:'Merakam… tekan sekali lagi untuk hantar'},
   en:{navFb:'Facebook Post',navNotice:'Translate',navBank:'Privacy Shield',navChat:'Voice Chat',
       guideBtn:'🎤 Guide Me Step-by-Step',translateBtn:'🌐 Translate Screen',
@@ -389,7 +389,9 @@ function apiChat(model,messages){
     .then(function(r){if(!r.ok)return r.text().then(function(tx){throw new Error('ILMU '+r.status+': '+tx);});return r.json();})
     .then(function(j){return (j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||'';});
 }
-function stopAudio(){if(currentAudio){try{currentAudio.pause();}catch(e){} currentAudio=null;}
+function stopAudio(){
+  if(currentAudio){try{currentAudio.pause();}catch(e){} currentAudio=null;}
+  if(currentAudioUrl){try{URL.revokeObjectURL(currentAudioUrl);}catch(e){} currentAudioUrl=null;}
   if(window.speechSynthesis){try{speechSynthesis.cancel();}catch(e){}}}
 function fallbackSpeak(text){
   try{var u=new SpeechSynthesisUtterance(text);
@@ -402,7 +404,8 @@ function speak(text){
     body:JSON.stringify({model:'ilmu-tts-v2.1',input:text,voice:'nova'})})
     .then(function(r){if(!r.ok)throw new Error('tts '+r.status);
       return r.blob().then(function(b){
-        currentAudio=new Audio(URL.createObjectURL(b));
+        currentAudioUrl=URL.createObjectURL(b);
+        currentAudio=new Audio(currentAudioUrl);
         // Safari (macOS/iOS) rejects play() until a user gesture; fall back to
         // speechSynthesis instead of failing silently.
         var p=currentAudio.play();
@@ -499,15 +502,21 @@ function clearTranslations(){
 var SCAM_SHARE_RE=/(?:(?:\\b(?:tac|otp|verification\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码)[^.]{0,40}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)|(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)[^.]{0,40}(?:\\b(?:tac|otp|verification\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码))/i;
 // .apk links, Macau-scam PDRM/LHDN/Bank Negara concrete threats, fake prizes
 // and account-suspended / 账户被冻结 threats.
-var SCAM_RE=/\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}(?:\\b(?:arrest|warrant|freeze|frozen|transfer|tahanan|waran|dibekukan)\\b|冻结|通缉|转账)|tahniah!?\\s+anda|congratulations\\s+you\\s+have\\s+won|anda\\s+telah\\s+menang|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended/i;
+var SCAM_RE=/\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}(?:\\b(?:arrest|warrant|freeze|frozen|transfer|tahanan|waran|dibekukan)\\b|冻结|通缉|转账)|tahniah!?\\s+anda\\s+(?:telah\\s+)?(?:menang|memenangi)|congratulations\\s+you\\s+have\\s+won|anda\\s+telah\\s+menang|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended/i;
 // A negation shortly before the sharing verb ("Do not share", "Jangan
 // kongsi", "切勿告诉") marks a legitimate bank reminder, not a scam.
 var SCAM_NEG_RE=/(?:do\\s+not|don['’]t|never|jangan|切勿|不要|请勿)[\\s\\S]{0,28}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)/i;
 function looksLikeScam(text){
   text=String(text||'');
-  if(SCAM_RE.test(text))return true;
-  if(!SCAM_SHARE_RE.test(text))return false;
-  return !SCAM_NEG_RE.test(text);
+  // Line-by-line: a negation on one unrelated line must not mask a real
+  // scam on another line.
+  var lines=text.split('\\n');
+  for(var i=0;i<lines.length;i++){
+    var line=lines[i];
+    if(SCAM_RE.test(line))return true;
+    if(SCAM_SHARE_RE.test(line)&&!SCAM_NEG_RE.test(line))return true;
+  }
+  return false;
 }
 var isTranslating=false;
 function translateScreen(){
@@ -537,7 +546,7 @@ function translateScreen(){
   scamGuard();
 }
 function scamGuard(){
-  var texts=[].map.call(document.querySelectorAll('#page-notice .ln'),function(el){return el.getAttribute('data-line')||'';}).join(' | ');
+  var texts=[].map.call(document.querySelectorAll('#page-notice .ln'),function(el){return el.getAttribute('data-line')||'';}).join('\\n');
   if(looksLikeScam(texts)){
     var banner=$('scamBanner');
     banner.textContent='🚨 '+t('scamWarn');
@@ -561,6 +570,10 @@ function addMsg(role,text){
   $('chatLog').appendChild(d);
   var body=$('page-chat');body.scrollTop=body.scrollHeight;
 }
+function removeLastSysMsg(){
+  var msgs=$('chatLog').querySelectorAll('.msg.sys');
+  if(msgs.length)msgs[msgs.length-1].remove();
+}
 function sendChat(text){
   text=(text||'').trim(); if(!text)return;
   addMsg('user',text); chatHistory.push({role:'user',content:text});
@@ -570,11 +583,11 @@ function sendChat(text){
   var hist=chatHistory.slice(-8);
   apiChat('ilmu-glm-5.3',[sys].concat(hist))
     .then(function(reply){
-      var msgs=$('chatLog').querySelectorAll('.msg.sys');
-      if(msgs.length)msgs[msgs.length-1].remove();
+      removeLastSysMsg();
+      chatHistory.push({role:'assistant',content:reply});
       addMsg('bot',reply); speak(reply);
     })
-    .catch(function(err){addMsg('sys','⚠️ '+err.message);});
+    .catch(function(err){removeLastSysMsg();addMsg('sys','⚠️ '+err.message);});
 }
 /* microphone: MediaRecorder -> /v1/audio/transcriptions (ilmu-asr-v4.2) */
 var mediaRec=null, recChunks=[], recStream=null;
@@ -651,7 +664,7 @@ function vaultGenerate(){
 }
 function vaultReveal(){
   if(!vaultCipher)return;
-  deriveKey($('vaultPass').value,unb64(vaultCipher.salt))
+  deriveKey($('vaultPass').value.trim(),unb64(vaultCipher.salt))
     .then(function(key){return crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(vaultCipher.iv)},key,unb64(vaultCipher.ct));})
     .then(function(pt){
       var plain=new TextDecoder().decode(pt);
@@ -700,7 +713,6 @@ document.addEventListener('DOMContentLoaded',function(){
   $('vaultReveal').onclick=vaultReveal;
   $('vaultCopy').onclick=vaultCopy;
   $('helpBubble').onclick=function(){$('helpTip').classList.toggle('on');};
-  addMsg('sys',t('sysHello'));
 });
 })();
 </script>

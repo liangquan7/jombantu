@@ -56,7 +56,7 @@ check("worker daily circuit breaker (4000/UTC day)", workerSrc.includes("DAILY_M
 check("worker rate limit is CGNAT-friendly (100/min)", /RATE_LIMIT_MAX\s*=\s*100/.test(workerSrc) && workerSrc.includes("100 requests/minute"));
 check("worker rate-limit check fires before daily-limit check", workerSrc.indexOf("rateLimited(ip)") < workerSrc.indexOf("dailyLimitReached()"));
 check("worker daily quota only counted after validation passes (single increment)", workerSrc.indexOf("dailyCount++;") > workerSrc.indexOf("dailyLimitReached()") && (workerSrc.match(/dailyCount\+\+;/g) || []).length === 1 && workerSrc.indexOf("dailyCount++;") > workerSrc.indexOf("is not allowed on"));
-check("worker TTS field allowlist (model/input/voice/response_format/speed)", workerSrc.includes("TTS_VOICES") && /response_format:\s*typeof parsedJson\.response_format/.test(workerSrc) && /speed:\s*Number\.isFinite\(Number\(parsedJson\.speed\)\)/.test(workerSrc));
+check("worker TTS field allowlist (model/input/voice/response_format/speed)", workerSrc.includes("TTS_VOICES") && /response_format:\s*typeof parsedJson\.response_format/.test(workerSrc) && /speed:\s*typeof parsedJson\.speed === "number" && Number\.isFinite\(parsedJson\.speed\)[\s\S]*?Math\.min\(Math\.max\(parsedJson\.speed, 0\.25\), 4\.0\)/.test(workerSrc));
 check("worker TTS voices include all 18 official voices", /TTS_VOICES = new Set\(\[\s*"ash", "echo", "nova", "onyx", "sage", "alloy",\s*"cedar", "coral", "fable", "marin", "verse", "ballad",\s*"shimmer", "voice_1", "voice_2", "voice_3", "voice_4", "voice_5",\s*\]\);/.test(workerSrc));
 check("worker TTS voice allowlist keeps coral and nova (no silent rewrite to male alloy)", workerSrc.includes('"coral"') && workerSrc.includes('"nova"') && /TTS_VOICES\.has\(parsedJson\.voice\) \? parsedJson\.voice : "nova"/.test(workerSrc));
 check("python mirrors 18-voice TTS allowlist and nova fallback", /TTS_VOICES = \{\s*"ash", "echo", "nova", "onyx", "sage", "alloy",\s*"cedar", "coral", "fable", "marin", "verse", "ballad",\s*"shimmer", "voice_1", "voice_2", "voice_3", "voice_4", "voice_5",\s*\}/.test(pySrc) && pySrc.includes('TTS_VOICE_DEFAULT = "nova"'));
@@ -66,12 +66,28 @@ check("worker portal HTML responses carry security headers", workerSrc.includes(
 check("ui translate busy flag prevents duplicate badges", PORTAL_HTML.includes("if(isTranslating)return;"));
 
 // ---- chat field allowlist ----
-check("worker chat allowlist strips stream/tools/n/best_of", workerSrc.includes("JSON.stringify({") && /model:\s*parsedJson\.model/.test(workerSrc) && /messages:\s*parsedJson\.messages/.test(workerSrc) && /temperature:\s*parsedJson\.temperature/.test(workerSrc) && /max_tokens:\s*Math\.min\(Number\(parsedJson\.max_tokens\)\s*\|\|\s*1024,\s*MAX_TOKENS_CAP\)/.test(workerSrc) && !/parsedJson\.stream/.test(workerSrc));
+check("worker chat allowlist strips stream/tools/n/best_of", workerSrc.includes("JSON.stringify({") && /model:\s*parsedJson\.model/.test(workerSrc) && /messages:\s*parsedJson\.messages/.test(workerSrc) && /temperature:\s*typeof parsedJson\.temperature === "number" && Number\.isFinite\(parsedJson\.temperature\)/.test(workerSrc) && /max_tokens:\s*Math\.max\(1, Math\.min\(Number\(parsedJson\.max_tokens\)\s*\|\|\s*1024,\s*MAX_TOKENS_CAP\)\)/.test(workerSrc) && !/parsedJson\.stream/.test(workerSrc));
 check("python chat allowlist mirrors worker", pySrc.includes('CHAT_FIELD_ALLOWLIST = ("model", "messages", "temperature", "max_tokens")'));
 
 // ---- multipart handling ----
 check("worker parses multipart via request.formData()", workerSrc.includes("await request.formData()"));
 check("worker rebuilds clean FormData (no raw multipart smuggling)", workerSrc.includes("const cleanForm = new FormData()") && !/extractModelFromMultipart/.test(workerSrc));
+
+// ---- P0/P1 regression checks ----
+check("python build_multipart writes CRLF after boundary (RFC 7578)", pySrc.includes('out.append(("--" + MULTIPART_BOUNDARY + "\\r\\n").encode("utf-8"))'));
+check("python parse_multipart splits headers before regex (never searches raw value)", pySrc.includes("headers, value = segments") && pySrc.includes(`re.search(rb'name\\s*=\\s*"([^"]+)"', headers, re.I)`) && !pySrc.includes(`re.search(rb'name\\s*=\\s*"([^"]+)"', part, re.I)`));
+check("worker 413 Content-Length error carries CORS headers", /errorJson\(413, `Payload too large: limit is \$\{maxBodyBytes\} bytes for this endpoint\.`, corsHeadersFor\(request\)\)/.test(workerSrc));
+check("worker rejects non-multipart body on /v1/audio/transcriptions", workerSrc.includes('return errorJson(400, "Expected multipart/form-data for /v1/audio/transcriptions.", corsHeadersFor(request));'));
+check("worker chat validates messages array before forwarding", workerSrc.includes("!Array.isArray(parsedJson.messages) || parsedJson.messages.length === 0"));
+check("worker TTS speed only forwarded when typeof number (null/''/false never become 0)", /typeof parsedJson\.speed === "number" && Number\.isFinite\(parsedJson\.speed\)/.test(workerSrc) && !/Number\.isFinite\(Number\(parsedJson\.speed\)\)/.test(workerSrc));
+check("ui init no duplicate welcome message (applyLang already adds one)", (PORTAL_HTML.match(/addMsg\('sys',t\('sysHello'\)\)/g) || []).length === 1);
+check("ui chatHistory keeps assistant replies for real multi-turn", PORTAL_HTML.includes("chatHistory.push({role:'assistant',content:reply})"));
+check("ui chat catch removes thinking placeholder before fallback message", /\.catch\(function\(err\)\{removeLastSysMsg\(\);addMsg\('sys','⚠️ '\+err\.message\);\}\)/.test(PORTAL_HTML));
+check("ui stopAudio revokes the audio ObjectURL", PORTAL_HTML.includes("currentAudioUrl=URL.createObjectURL") && PORTAL_HTML.includes("URL.revokeObjectURL(currentAudioUrl)"));
+check("ui vault trims passphrase on encrypt and decrypt", PORTAL_HTML.includes("var pass=$('vaultPass').value.trim();") && PORTAL_HTML.includes("deriveKey($('vaultPass').value.trim()"));
+check("ui SCAM_RE tightens tahniah to prize-verb patterns", PORTAL_HTML.includes("tahniah!?\\s+anda\\s+(?:telah\\s+)?(?:menang|memenangi)"));
+check("ui looksLikeScam evaluates line-by-line", PORTAL_HTML.includes("var lines=text.split('\\n');"));
+check("ui scamGuard joins screen lines with newline (per-line check works)", PORTAL_HTML.includes(".join('\\n');"));
 
 // ---- health check honesty ----
 check("worker health checks key AND upstream", /handleHealth/.test(workerSrc) && workerSrc.includes("configured: keyConfigured") && workerSrc.includes("upstream: upstreamOk") && workerSrc.includes("503"));
@@ -130,6 +146,9 @@ if (scriptMatch) {
       for (const s of ["RM0 Maybank: Your TAC is 654321. Do not share with anyone.", "Jangan sekali-kali kongsi kod TAC anda.", "Sila hantar kod pos anda", "Contact Support"]) {
         check(`looksLikeScam passes safe message: ${JSON.stringify(s)}`, looksLikeScam(s) === false);
       }
+      check("looksLikeScam flags Tahniah! Anda memenangi prize scam", looksLikeScam("Tahniah! Anda memenangi hadiah wang tunai RM10,000") === true);
+      check("looksLikeScam passes normal Tahniah anda berjaya mendaftar", looksLikeScam("Tahniah anda berjaya mendaftar") === false);
+      check("looksLikeScam per-line: negation on one line cannot mask scam on another", looksLikeScam("Jangan kongsi kod TAC anda.\nPlease provide your TAC 884213") === true);
     }
   } catch (err) {
     check("portal script runs in vm without throwing", false);

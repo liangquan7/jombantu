@@ -183,32 +183,32 @@ class ElderAutofillService : AutofillService() {
         // Offer existing saved credentials once the senior has unlocked the Vault in-app.
         if (vault.isUnlocked) {
             findEntriesForApp(vault, targetPackage, appLabel).forEach { entry ->
-                builder.addDataset(
-                    buildDataset(
-                        fields = fields,
-                        presentationText = getString(R.string.autofill_fill_saved) + " ${entry.username}",
-                        usernameValue = entry.username,
-                        passwordValue = entry.password
-                    )
-                )
-                offered = true
+                buildDataset(
+                    fields = fields,
+                    presentationText = getString(R.string.autofill_fill_saved) + " ${entry.username}",
+                    usernameValue = entry.username,
+                    passwordValue = entry.password
+                )?.let {
+                    builder.addDataset(it)
+                    offered = true
+                }
             }
         }
 
         // One-tap strong password generation & local encrypted save — ONLY on
         // registration/sign-up forms; never spam login screens while locked.
         // RANDOM mode because the system types it.
-        if (isLikelyRegistrationForm(fields, fields.allTexts)) {
+        if (isLikelyRegistrationForm(fields, fields.allTexts) && fields.passwordFields.isNotEmpty()) {
             val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
-            builder.addDataset(
-                buildDataset(
-                    fields = fields,
-                    presentationText = getString(R.string.autofill_generate_new),
-                    usernameValue = null,
-                    passwordValue = generatedPwd
-                )
-            )
-            offered = true
+            buildDataset(
+                fields = fields,
+                presentationText = getString(R.string.autofill_generate_new),
+                usernameValue = null,
+                passwordValue = generatedPwd
+            )?.let {
+                builder.addDataset(it)
+                offered = true
+            }
         }
 
         // Offer to save whatever credentials the user submits on password forms.
@@ -252,8 +252,9 @@ class ElderAutofillService : AutofillService() {
         presentationText: String,
         usernameValue: String?,
         passwordValue: String?
-    ): Dataset {
+    ): Dataset? {
         val builder = Dataset.Builder()
+        var added = false
 
         if (usernameValue != null) {
             fields.usernameFields.forEach { node ->
@@ -263,6 +264,7 @@ class ElderAutofillService : AutofillService() {
                         AutofillValue.forText(usernameValue),
                         datasetPresentation(presentationText)
                     )
+                    added = true
                 }
             }
         }
@@ -274,10 +276,13 @@ class ElderAutofillService : AutofillService() {
                         AutofillValue.forText(pwd),
                         datasetPresentation(presentationText)
                     )
+                    added = true
                 }
             }
         }
-        return builder.build()
+        // Dataset.Builder.build() throws IllegalStateException when no values
+        // were added — only offer a dataset that actually fills something.
+        return if (added) builder.build() else null
     }
 
     private fun datasetPresentation(label: String): RemoteViews =
@@ -307,10 +312,20 @@ class ElderAutofillService : AutofillService() {
         var password: String? = null
         val targetPackage = structure.activityComponent?.packageName
             ?: applicationContext.packageName
+
+        // Banking passwords must never be auto-saved silently.
+        if (com.jombantu.app.accessibility.ElderAccessibilityService.isBankingPackage(targetPackage)) {
+            callback.onSuccess()
+            return
+        }
+
         val appLabel = appLabelFor(targetPackage)
 
         for (i in 0 until structure.windowNodeCount) {
             collectSavedValues(structure.getWindowNodeAt(i).rootViewNode) { node ->
+                // Only real TEXT fields can hold credentials — skipping other
+                // types avoids reading toggles, sliders, dates, etc.
+                if (node.autofillType != View.AUTOFILL_TYPE_TEXT) return@collectSavedValues
                 val value = node.autofillValue?.textValue?.toString()
                 if (!value.isNullOrBlank()) {
                     if (isPasswordNode(node)) password = value

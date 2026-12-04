@@ -188,8 +188,11 @@ object BiometricAuthHelper {
     private fun registerFailedPinAttempt(prefs: SharedPreferences) {
         val attempts = prefs.getInt(KEY_PIN_FAILED_ATTEMPTS, 0) + 1
         if (attempts >= MAX_PIN_ATTEMPTS) {
+            // Cap the shift so many repeated failures can never overflow
+            // 1L shl shift (30s, 60s, 120s, ... capped at 600s).
+            val shift = (attempts - MAX_PIN_ATTEMPTS).coerceIn(0, 5)
             val lockoutSec = minOf(
-                BASE_LOCKOUT_SEC shl (attempts - MAX_PIN_ATTEMPTS),
+                BASE_LOCKOUT_SEC shl shift,
                 MAX_LOCKOUT_SEC
             )
             prefs.edit()
