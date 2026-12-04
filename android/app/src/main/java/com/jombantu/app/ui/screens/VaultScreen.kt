@@ -779,7 +779,21 @@ private fun BackupDialog(
                         value = passphrase,
                         onValueChange = { passphrase = it },
                         label = { Text(strings.vaultBackupPassphrase, style = MaterialTheme.typography.bodySmall) },
-                        singleLine = true
+                        singleLine = true,
+                        trailingIcon = {
+                            // 1-tap passphrase generator so seniors never
+                            // struggle typing an 8+ char passphrase.
+                            IconButton(onClick = {
+                                val generated = PasswordGenerator.generateBackupPassphrase()
+                                passphrase = generated
+                                passphraseConfirm = generated
+                            }) {
+                                Text(
+                                    text = "🎲",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                        }
                     )
                     OutlinedTextField(
                         value = passphraseConfirm,
@@ -789,7 +803,7 @@ private fun BackupDialog(
                     )
                     SeniorButton(
                         text = strings.vaultBackupExportButton,
-                        enabled = passphrase.length >= 4 && passphrase == passphraseConfirm,
+                        enabled = passphrase.length >= 8 && passphrase == passphraseConfirm,
                         onClick = {
                             try {
                                 val code = vault.exportEncryptedBackup(passphrase)
@@ -834,7 +848,7 @@ private fun BackupDialog(
                     )
                     SeniorButton(
                         text = strings.vaultBackupImportButton,
-                        enabled = backupCodeInput.isNotBlank() && passphrase.length >= 4,
+                        enabled = backupCodeInput.isNotBlank() && passphrase.length >= 8,
                         onClick = {
                             try {
                                 val count = vault.importEncryptedBackup(

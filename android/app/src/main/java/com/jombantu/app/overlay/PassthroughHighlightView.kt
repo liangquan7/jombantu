@@ -36,8 +36,13 @@ class PassthroughHighlightView(context: Context) : View(context) {
     )
 
     private val density = resources.displayMetrics.density
-    private val screenW = resources.displayMetrics.widthPixels
-    private val screenH = resources.displayMetrics.heightPixels
+
+    // Dynamic so rotation never misplaces boxes/badges: prefer the view's own
+    // laid-out size, falling back to display metrics before first layout.
+    private val screenW: Int
+        get() = if (width > 0) width else resources.displayMetrics.widthPixels
+    private val screenH: Int
+        get() = if (height > 0) height else resources.displayMetrics.heightPixels
 
     // --- Guidance highlight -------------------------------------------------
     private var highlight: Highlight? = null
@@ -179,9 +184,11 @@ class PassthroughHighlightView(context: Context) : View(context) {
             drawBanner(canvas)
         }
 
-        // Translation badges.
+        // Translation badges (with vertical collision avoidance so adjacent
+        // badges never stack on top of each other).
+        val placedRects = mutableListOf<RectF>()
         translationBadges.forEach { item ->
-            drawTranslationBadge(canvas, item)
+            drawTranslationBadge(canvas, item, placedRects)
         }
 
         // Pulsing guidance box + label + arrow.
@@ -196,7 +203,6 @@ class PassthroughHighlightView(context: Context) : View(context) {
         val verticalPad = 12f * density
         val horizontalPad = 18f * density
 
-        val textWidth = measureTextWidth(bannerText, labelPaint)
         val singleLineMax = screenW - 2 * horizontalMargin - 2 * horizontalPad
         val lines = wrapText(bannerText, labelPaint, singleLineMax)
         val lineHeight = labelPaint.textSize * 1.3f
@@ -300,7 +306,11 @@ class PassthroughHighlightView(context: Context) : View(context) {
         canvas.drawPath(path, arrowPaint)
     }
 
-    private fun drawTranslationBadge(canvas: Canvas, item: TranslatedItem) {
+    private fun drawTranslationBadge(
+        canvas: Canvas,
+        item: TranslatedItem,
+        placedRects: MutableList<RectF>
+    ) {
         if (item.translatedText.isBlank()) return
         if (item.translatedText == item.originalText) return
 
@@ -313,7 +323,7 @@ class PassthroughHighlightView(context: Context) : View(context) {
 
         // Prefer placing the badge just below the node; clamp on-screen and
         // collision-shift downwards if it overlaps the node itself.
-        var left = clamp(
+        val left = clamp(
             item.bounds.left.toFloat(),
             6f * density,
             screenW - badgeW - 6f * density
@@ -323,6 +333,29 @@ class PassthroughHighlightView(context: Context) : View(context) {
             top = max(statusBarHeight() + 4f * density, item.bounds.top - badgeH - 4f * density)
         }
         if (top < 0) top = 4f * density
+
+        // Simple vertical collision avoidance against badges already drawn:
+        // shift downward; if that would run off the bottom edge, shift upward
+        // above the colliding badge instead. Bounded so a dense screen can
+        // never spin the loop forever.
+        val candidate = RectF()
+        var attempts = 0
+        while (attempts < placedRects.size + 1) {
+            attempts++
+            candidate.set(left, top, left + badgeW, top + badgeH)
+            val colliding = placedRects.filter { RectF.intersects(it, candidate) }
+            if (colliding.isEmpty()) break
+            val nearBottom = top + badgeH > screenH - 8f * density
+            if (!nearBottom) {
+                top = colliding.maxOf { it.bottom } + 4f * density
+            } else {
+                top = colliding.minOf { it.top } - badgeH - 4f * density
+                if (top < statusBarHeight() + 4f * density) {
+                    top = placedRects.maxOf { it.bottom } + 4f * density
+                }
+            }
+            if (top + badgeH > screenH - 4f * density) break
+        }
 
         // Dim scrim behind the original text so the translation reads clearly.
         val scrim = Rect(item.bounds)
@@ -339,6 +372,7 @@ class PassthroughHighlightView(context: Context) : View(context) {
             canvas.drawText(line, textX, textY, labelPaint)
             textY += lineHeight
         }
+        placedRects.add(RectF(tempRectF))
     }
 
     // --------------------------------------------------------------------------

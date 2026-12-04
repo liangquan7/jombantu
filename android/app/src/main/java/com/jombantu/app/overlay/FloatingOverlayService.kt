@@ -266,6 +266,17 @@ class FloatingOverlayService : Service() {
                 or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
+        // Android 12+ blocks touches passing through overlays that obscure
+        // more than the system's maximumObscuringOpacityForTouch — stay just
+        // under that limit so taps still reach the app underneath.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val maxOpacity = (
+                getSystemService(Context.INPUT_SERVICE) as? android.hardware.input.InputManager
+                )?.maximumObscuringOpacityForTouch ?: 0.8f
+            params.alpha = (maxOpacity - 0.02f).coerceIn(0.5f, 0.78f)
+        } else {
+            params.alpha = 0.95f
+        }
         windowManager.addView(view, params)
         highlightView = view
     }

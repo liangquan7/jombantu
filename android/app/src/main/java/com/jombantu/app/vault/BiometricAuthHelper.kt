@@ -97,9 +97,12 @@ object BiometricAuthHelper {
             promptInfoBuilder
                 .setAllowedAuthenticators(allowedAuthenticators())
         } else {
+            // API 26-29: setAllowedAuthenticators + setDeviceCredentialAllowed
+            // together throw IllegalArgumentException on these versions. Per the
+            // AndroidX Biometric docs, setDeviceCredentialAllowed(true) alone
+            // enables BOTH biometrics and device PIN/pattern/password here.
             @Suppress("DEPRECATION")
             promptInfoBuilder
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
                 .setDeviceCredentialAllowed(true)
         }
 

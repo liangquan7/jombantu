@@ -38,7 +38,8 @@ class ElderAutofillService : AutofillService() {
 
     private data class DetectedFields(
         val usernameFields: List<AssistStructure.ViewNode>,
-        val passwordFields: List<AssistStructure.ViewNode>
+        val passwordFields: List<AssistStructure.ViewNode>,
+        val allTexts: List<String>
     ) {
         val hasUsername: Boolean get() = usernameFields.isNotEmpty()
         val hasPassword: Boolean get() = passwordFields.isNotEmpty()
@@ -47,20 +48,26 @@ class ElderAutofillService : AutofillService() {
     private fun detectFields(context: FillContext): DetectedFields {
         val username = mutableListOf<AssistStructure.ViewNode>()
         val password = mutableListOf<AssistStructure.ViewNode>()
+        val texts = mutableListOf<String>()
         val structure = context.structure
 
         for (i in 0 until structure.windowNodeCount) {
-            walk(structure.getWindowNodeAt(i).rootViewNode, username, password)
+            walk(structure.getWindowNodeAt(i).rootViewNode, username, password, texts)
         }
-        return DetectedFields(username, password)
+        return DetectedFields(username, password, texts)
     }
 
     private fun walk(
         node: AssistStructure.ViewNode?,
         username: MutableList<AssistStructure.ViewNode>,
-        password: MutableList<AssistStructure.ViewNode>
+        password: MutableList<AssistStructure.ViewNode>,
+        texts: MutableList<String>
     ) {
         node ?: return
+
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
+        node.hint?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
 
         val inputType = node.inputType
         val variation = inputType and InputType.TYPE_MASK_VARIATION
@@ -97,7 +104,32 @@ class ElderAutofillService : AutofillService() {
         }
 
         for (i in 0 until node.childCount) {
-            walk(node.getChildAt(i), username, password)
+            walk(node.getChildAt(i), username, password, texts)
+        }
+    }
+
+    /**
+     * True when the screen looks like a Sign-Up / Registration form (not a
+     * plain login): a newPassword hint, password + confirm-password fields,
+     * or registration keywords in labels/buttons (EN / BM / ZH).
+     */
+    private fun isLikelyRegistrationForm(
+        fields: DetectedFields,
+        allTexts: List<String>
+    ): Boolean {
+        if (fields.passwordFields.any { node ->
+                node.autofillHints?.contains(HINT_NEW_PASSWORD) == true
+            }
+        ) return true
+        if (fields.passwordFields.size >= 2) return true
+
+        val registrationKeywords = listOf(
+            "sign up", "signup", "create account", "register", "registration",
+            "daftar", "pendaftaran", "注册", "创建账号", "註冊", "創建賬號"
+        )
+        return allTexts.any { text ->
+            val lower = text.lowercase()
+            registrationKeywords.any { keyword -> lower.contains(keyword) }
         }
     }
 
@@ -158,9 +190,13 @@ class ElderAutofillService : AutofillService() {
             }
         }
 
-        // Always offer one-tap strong password generation & local encrypted save on password forms!
-        if (fields.hasPassword) {
-            val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.MEMORABLE)
+        // One-tap strong password generation & local encrypted save — only on
+        // registration/sign-up forms, or on a first-time login for an app with
+        // no saved credentials yet. RANDOM mode because the system types it.
+        val offerGenerate = isLikelyRegistrationForm(fields, fields.allTexts) ||
+            (fields.hasPassword && !vault.hasEntriesForPackage(targetPackage))
+        if (offerGenerate) {
+            val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
             builder.addDataset(
                 buildDataset(
                     fields = fields,
@@ -170,7 +206,10 @@ class ElderAutofillService : AutofillService() {
                 )
             )
             offered = true
+        }
 
+        // Offer to save whatever credentials the user submits on password forms.
+        if (fields.hasPassword) {
             val ids = fieldIds(fields)
             if (ids.isNotEmpty()) {
                 val saveTypes = if (fields.hasUsername) {

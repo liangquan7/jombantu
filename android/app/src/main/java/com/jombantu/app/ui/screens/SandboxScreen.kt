@@ -77,8 +77,7 @@ fun SandboxScreen(strings: AppStrings) {
     var guidanceActive by remember { mutableStateOf(false) }
     var completedSteps by remember { mutableStateOf(listOf<String>()) }
     var translationResult by remember { mutableStateOf<TranslationBatchResult?>(null) }
-    var vaultTestDone by remember { mutableStateOf(false) }
-    val vault = remember { com.jombantu.app.vault.KeystoreVaultRepository.get(context) }
+    var sandboxDemoPassword by remember { mutableStateOf<String?>(null) }
 
     val screens = selectedScenario.screens()
     val currentScreen = screens[screenIndex.coerceIn(0, screens.size - 1)]
@@ -94,6 +93,7 @@ fun SandboxScreen(strings: AppStrings) {
         guidanceActive = false
         completedSteps = emptyList()
         translationResult = null
+        sandboxDemoPassword = null
     }
 
     suspend fun requestNextGuidanceStep() {
@@ -330,45 +330,57 @@ fun SandboxScreen(strings: AppStrings) {
                 modifier = Modifier.weight(1f)
             )
         }
-        // Phase 3: full password generation -> hardware-encrypted vault round-trip
-        // using a safe dummy account, so judges can test without any real account.
+        // Phase 3: password-generation DEMO — fully isolated from the real
+        // hardware-encrypted vault. The sandbox NEVER unlocks or mutates the
+        // user's KeystoreVaultRepository; the generated demo credential lives
+        // only in this screen's local state.
         if (selectedScenario == SandboxScenario.SignUp) {
             Spacer(Modifier.height(8.dp))
             SeniorButton(
                 text = strings.sandboxTryVaultButton,
                 onClick = {
-                    // The sandbox test uses the dummy account only; unlock the
-                    // hardware vault first so first-time testers never hit a crash.
-                    if (!vault.isUnlocked) vault.unlock()
-                    val generated =
-                        com.jombantu.app.vault.PasswordGenerator.generate(
-                            com.jombantu.app.vault.PasswordGenerator.Mode.MEMORABLE
-                        )
-                    vault.saveOrUpdateEntry(
-                        appLabel = "Sandbox Demo Account",
-                        packageName = "com.jombantu.app.sandbox",
-                        username = "demo_ahmad@example.com",
-                        password = generated,
-                        notes = "Practice sandbox test entry"
+                    sandboxDemoPassword = com.jombantu.app.vault.PasswordGenerator.generate(
+                        com.jombantu.app.vault.PasswordGenerator.Mode.MEMORABLE
                     )
-                    com.jombantu.app.vault.ClipboardSafetyHelper.copyPassword(
-                        context,
-                        generated,
-                        strings.vaultCopiedToast
-                    )
-                    vaultTestDone = true
                 },
                 containerColor = MaterialTheme.colorScheme.tertiary,
                 contentColor = MaterialTheme.colorScheme.onTertiary
             )
-            if (vaultTestDone) {
+            sandboxDemoPassword?.let { demoPwd ->
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    text = strings.sandboxTryVaultDone,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold
-                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(
+                            text = demoPwd,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = strings.sandboxTryVaultDone,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        SeniorButton(
+                            text = strings.vaultCopyPassword,
+                            onClick = {
+                                com.jombantu.app.vault.ClipboardSafetyHelper.copyPassword(
+                                    context,
+                                    demoPwd,
+                                    strings.vaultCopiedToast
+                                )
+                            },
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        )
+                    }
+                }
             }
         }
         if (isBusy) {

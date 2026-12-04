@@ -8,11 +8,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import java.security.MessageDigest
 
 /**
  * Copies a password to the clipboard as a SENSITIVE clip (Android 13+ masks it
  * as dots in the keyboard/clipboard preview) and automatically clears the
  * clipboard 60 seconds later so passwords never linger.
+ *
+ * The auto-clear only wipes the clipboard when it still contains the exact
+ * password we copied (compared via SHA-256 — plaintext is never retained),
+ * so anything the user copied in the meantime is left untouched.
  */
 object ClipboardSafetyHelper {
 
@@ -20,6 +25,7 @@ object ClipboardSafetyHelper {
 
     private val handler = Handler(Looper.getMainLooper())
     private var pendingClear: Runnable? = null
+    private var lastCopiedHash: ByteArray? = null
 
     fun copyPassword(context: Context, password: String, toastMessage: String? = null) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -30,6 +36,7 @@ object ClipboardSafetyHelper {
                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }
         }
+        lastCopiedHash = sha256(password)
         clipboard.setPrimaryClip(clip)
 
         toastMessage?.let {
@@ -42,13 +49,25 @@ object ClipboardSafetyHelper {
     private fun scheduleAutoClear(clipboard: ClipboardManager) {
         pendingClear?.let { handler.removeCallbacks(it) }
         val clear = Runnable {
-            // Only clear if the clipboard still holds our password clip.
-            val current = clipboard.primaryClip
-            if (current != null && current.description.hasMimeType("text/plain")) {
-                clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            val expected = lastCopiedHash ?: return@Runnable
+            val currentText = clipboard.primaryClip
+                ?.takeIf { it.description.hasMimeType("text/plain") }
+                ?.getItemAt(0)?.text?.toString() ?: return@Runnable
+            // Only clear if the clipboard still holds OUR password (hash match),
+            // never something the user copied in the meantime.
+            if (MessageDigest.isEqual(expected, sha256(currentText))) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    clipboard.clearPrimaryClip()
+                } else {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+                lastCopiedHash = null
             }
         }
         pendingClear = clear
         handler.postDelayed(clear, CLEAR_DELAY_MS)
     }
+
+    private fun sha256(text: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
 }

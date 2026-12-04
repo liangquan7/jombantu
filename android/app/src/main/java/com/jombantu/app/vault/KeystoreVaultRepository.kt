@@ -198,10 +198,17 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         val currentList = if (isUnlocked) {
             _entries.value
         } else if (vaultFile.exists()) {
-            runCatching {
+            try {
                 val plain = decryptWithKey(getOrCreateMasterKey(), vaultFile.readBytes())
                 parseEntries(String(plain, Charsets.UTF_8))
-            }.getOrDefault(emptyList())
+            } catch (e: Exception) {
+                // NEVER silently replace an undecryptable vault — that would
+                // wipe every saved credential. Preserve the file, then abort.
+                backupCorruptedVaultFile()
+                throw IllegalStateException(
+                    "Vault file could not be decrypted; aborting save to prevent data loss", e
+                )
+            }
         } else {
             emptyList()
         }
@@ -217,14 +224,24 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         val updated = currentList + entry
         val plain = serializeEntries(updated).toByteArray(Charsets.UTF_8)
         val blob = encryptWithKey(getOrCreateMasterKey(), plain)
-        val tmp = File(context.filesDir, "$VAULT_FILE.tmp")
-        tmp.writeBytes(blob)
-        if (!tmp.renameTo(vaultFile)) {
-            vaultFile.delete()
-            tmp.renameTo(vaultFile)
-        }
+        writeAtomically(blob)
         if (isUnlocked) {
             _entries.value = updated
+        }
+    }
+
+    /**
+     * Copies an unreadable vault file to `vault_corrupted_backup_<ts>.bin`
+     * (once per timestamp) so the user can attempt recovery later.
+     */
+    private fun backupCorruptedVaultFile() {
+        if (!vaultFile.exists()) return
+        val backup = File(
+            context.filesDir,
+            "vault_corrupted_backup_${System.currentTimeMillis()}.bin"
+        )
+        if (!backup.exists()) {
+            runCatching { vaultFile.copyTo(backup, overwrite = false) }
         }
     }
 
@@ -240,7 +257,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
      */
     fun exportEncryptedBackup(passphrase: String): String {
         check(isUnlocked) { "Vault is locked" }
-        require(passphrase.length >= 4) { "Passphrase too short" }
+        require(passphrase.length >= 8) { "Passphrase must be at least 8 characters" }
 
         val plain = serializeEntries(_entries.value).toByteArray(Charsets.UTF_8)
         val salt = ByteArray(16).also { secureRandom.nextBytes(it) }
@@ -270,10 +287,15 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         val plain = decryptWithKey(derivedKey, blob)
         val imported = parseEntries(String(plain, Charsets.UTF_8))
 
+        // Deduplicate strictly: same id, OR same app package AND same username
+        // (so multiple accounts under one app are preserved on restore).
         val merged = _entries.value.filterNot { existing ->
             imported.any { importedEntry ->
                 importedEntry.id == existing.id ||
-                    importedEntry.packageName == existing.packageName
+                    (
+                        importedEntry.packageName.equals(existing.packageName, ignoreCase = true) &&
+                            importedEntry.username.equals(existing.username, ignoreCase = true)
+                        )
             }
         } + imported
         persist(merged)
@@ -299,13 +321,37 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     private fun persist(entries: List<VaultEntry>) {
         val plain = serializeEntries(entries).toByteArray(Charsets.UTF_8)
         val blob = encryptWithKey(getOrCreateMasterKey(), plain)
-        val tmp = File(context.filesDir, "$VAULT_FILE.tmp")
-        tmp.writeBytes(blob)
-        if (!tmp.renameTo(vaultFile)) {
-            vaultFile.delete()
-            tmp.renameTo(vaultFile)
-        }
+        writeAtomically(blob)
         _entries.value = entries
+    }
+
+    /**
+     * Atomic vault write: write `vault_encrypted.bin.tmp`, fsync, then rename
+     * over the real file. The existing vault file is never deleted first — a
+     * crash mid-write can therefore never destroy the only copy.
+     */
+    @Synchronized
+    private fun writeAtomically(blob: ByteArray) {
+        val tmp = File(context.filesDir, "$VAULT_FILE.tmp")
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(blob)
+            out.fd.sync()
+        }
+        try {
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                vaultFile.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
+            // Non-atomic filesystem: plain replace, still never deleting first.
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                vaultFile.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        }
     }
 
     private fun newId(): String =

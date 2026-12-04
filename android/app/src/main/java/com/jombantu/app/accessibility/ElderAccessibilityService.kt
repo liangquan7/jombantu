@@ -265,11 +265,35 @@ class ElderAccessibilityService : AccessibilityService() {
     }
 
     private fun refreshShieldStateIfNeeded() {
-        val pkg = lastEventPackageName
-            ?: rootInActiveWindow?.packageName?.toString()
+        // Always prefer the LIVE active window; the last event package may be
+        // stale if the user just switched apps (privacy race condition).
+        val pkg = rootInActiveWindow?.packageName?.toString()
+            ?: lastEventPackageName
         if (pkg != null && pkg != packageName && pkg !in NOISE_PACKAGES) {
             refreshShieldState(pkg)
         }
+    }
+
+    /**
+     * Strict live-window safety gate for screenshots: false when the live
+     * root is missing/unknown, belongs to us, is pure noise, is a banking app,
+     * or has a focused password field. Also pauses the shield when sensitive
+     * content is detected so all reading stops immediately.
+     */
+    private fun isCurrentWindowSafeToCapture(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val rootPkg = root.packageName?.toString()
+        if (rootPkg.isNullOrBlank()) return false
+        if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return false
+        if (isBankingPackage(rootPkg)) {
+            currentShieldState = PrivacyShieldState.PAUSED
+            return false
+        }
+        if (findFocusedPasswordNode() != null) {
+            currentShieldState = PrivacyShieldState.PAUSED
+            return false
+        }
+        return true
     }
 
     /**
@@ -285,15 +309,18 @@ class ElderAccessibilityService : AccessibilityService() {
         refreshShieldStateIfNeeded()
         if (currentShieldState == PrivacyShieldState.PAUSED) return null
 
-        val root = rootInActiveWindow
-        val rootPkg = root?.packageName?.toString()
-        if (root == null || rootPkg == null || rootPkg == packageName) return null
+        // Strict gate BEFORE hiding the overlay.
+        if (!isCurrentWindowSafeToCapture()) return null
 
         var base64: String? = null
         try {
             // Overlay views may only be touched on the main thread.
             withContext(Dispatchers.Main) { hideOverlayFirst() }
             delay(130)
+
+            // RE-CHECK immediately before the capture: the user may have
+            // switched to a banking/password window during the 130ms gap.
+            if (!isCurrentWindowSafeToCapture()) return null
 
             val hardwareBuffer = takeScreenshotOnCallbackExecutor()
             if (hardwareBuffer != null) {
