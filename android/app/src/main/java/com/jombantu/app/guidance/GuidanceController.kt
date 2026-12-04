@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -65,6 +66,8 @@ class GuidanceController(
     @Volatile private var earlyFinishVoiceRequested = false
     private var loopJob: Job? = null
     private var voiceCaptureJob: Job? = null
+    private var activePlanJob: Job? = null
+    private val sessionToken = java.util.concurrent.atomic.AtomicLong(0L)
 
     val isGuidanceActive: Boolean
         get() = activeGoal != null
@@ -82,6 +85,7 @@ class GuidanceController(
 
     /** Starts a guidance loop for [goal] (language-neutral English goal text). */
     fun startGuidance(goal: String) {
+        val myToken = sessionToken.incrementAndGet()
         scope.launch {
             stateMutex.withLock {
                 activeGoal = goal
@@ -89,8 +93,11 @@ class GuidanceController(
                 stepCount = 0
                 lastScreenSignature = null
                 visionFailed = false
+                activePlanJob?.cancel()
+                activePlanJob = null
             }
             overlay.clearBanner()
+            if (myToken != sessionToken.get()) return@launch
             val strings = currentStrings()
             speak(strings.guidanceStarted)
             beginEventLoop()
@@ -129,7 +136,7 @@ class GuidanceController(
                 val remainSec = ((6000L - elapsed + 999L) / 1000L).coerceAtLeast(1L)
                 overlay.showBanner(
                     BannerKind.INSTRUCTION,
-                    "🎤 ${strings.guidanceListeningForGoal} (${remainSec}s · 点悬浮球可立即发送)"
+                    "🎤 ${strings.guidanceListeningForGoal} (${remainSec}s · ${strings.guidanceTapBubbleToSend})"
                 )
                 delay(250)
             }
@@ -146,6 +153,7 @@ class GuidanceController(
 
     /** Explains the current screen directly without entering step-by-step guidance or saying "Done". */
     fun explainCurrentScreen() {
+        val myToken = sessionToken.incrementAndGet()
         voiceCaptureJob?.cancel()
         voiceCaptureJob = null
         scope.launch {
@@ -156,6 +164,8 @@ class GuidanceController(
                 lastScreenSignature = null
                 loopJob?.cancel()
                 loopJob = null
+                activePlanJob?.cancel()
+                activePlanJob = null
             }
             voiceHelper.stopSpeaking()
             overlay.clearHighlight()
@@ -181,6 +191,7 @@ class GuidanceController(
 
             val snapshot = service.captureScreenSnapshot()
             if (snapshot == null) {
+                if (myToken != sessionToken.get()) return@launch
                 if (service.currentShieldState == PrivacyShieldState.PAUSED) {
                     overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
                     speak(strings.privacyPaused)
@@ -203,6 +214,7 @@ class GuidanceController(
                     else apiClient.explainScreen(snapshot.nodes, language)
                 }
 
+                if (myToken != sessionToken.get()) return@launch
                 if (scamWarning != null) {
                     val warnText = "${strings.scamWarningTitle} $scamWarning"
                     overlay.showBanner(BannerKind.SCAM, warnText)
@@ -216,6 +228,7 @@ class GuidanceController(
                 }
             } catch (e: Exception) {
                 android.util.Log.e("JomBantuGuidance", "explainCurrentScreen failed", e)
+                if (myToken != sessionToken.get()) return@launch
                 overlay.clearBanner()
                 speak(strings.errorGeneric)
             }
@@ -224,21 +237,28 @@ class GuidanceController(
 
     /** Synchronously cancels any active guidance loop without wiping a newly shown banner. */
     fun cancelActiveGuidanceOnly() {
+        sessionToken.incrementAndGet()
         voiceCaptureJob?.cancel()
         voiceCaptureJob = null
         earlyFinishVoiceRequested = false
         activeGoal = null
         loopJob?.cancel()
         loopJob = null
+        activePlanJob?.cancel()
+        activePlanJob = null
         voiceHelper.cancelRecording()
         overlay.clearHighlight()
     }
 
     /** Clears all guidance visuals and stops the active loop. */
     fun stopGuidance(showNotice: Boolean = true) {
+        val myToken = sessionToken.incrementAndGet()
         voiceCaptureJob?.cancel()
         voiceCaptureJob = null
         earlyFinishVoiceRequested = false
+        loopJob?.cancel()
+        activePlanJob?.cancel()
+        activeGoal = null
         scope.launch {
             stateMutex.withLock {
                 activeGoal = null
@@ -247,19 +267,23 @@ class GuidanceController(
                 lastScreenSignature = null
                 loopJob?.cancel()
                 loopJob = null
+                activePlanJob?.cancel()
+                activePlanJob = null
             }
             voiceHelper.cancelRecording()
             overlay.clearHighlight()
             overlay.clearBanner()
-            if (showNotice) {
+            if (showNotice && myToken == sessionToken.get()) {
                 speak(currentStrings().guidanceStopped)
             }
         }
     }
 
     fun shutdown() {
+        sessionToken.incrementAndGet()
         loopJob?.cancel()
         voiceCaptureJob?.cancel()
+        activePlanJob?.cancel()
         voiceHelper.cancelRecording()
         scope.cancel()
     }
@@ -326,6 +350,8 @@ class GuidanceController(
     // ------------------------------------------------------------------
 
     private suspend fun pumpOnce(force: Boolean) {
+        val myToken = sessionToken.get()
+        activePlanJob = currentCoroutineContext()[Job]
         val goal = activeGoal ?: return
         val service = ElderAccessibilityService.instance ?: run {
             speak(currentStrings().guidanceNeedsAccessibility)
@@ -388,9 +414,11 @@ class GuidanceController(
                 result = planWithVision(goal, language, service)
             }
 
-            handleStepResult(goal, result, snapshot, usedVision)
+            if (myToken != sessionToken.get()) return
+            handleStepResult(goal, result, snapshot, usedVision, myToken)
         } catch (e: Exception) {
             android.util.Log.e("JomBantuGuidance", "pumpOnce failed", e)
+            if (myToken != sessionToken.get()) return
             speak(currentStrings().errorGeneric)
         }
     }
@@ -422,7 +450,8 @@ class GuidanceController(
         goal: String,
         result: GuidanceStepResult?,
         snapshot: com.jombantu.app.accessibility.ScreenSnapshot,
-        usedVision: Boolean
+        usedVision: Boolean,
+        myToken: Long
     ) {
         val strings = currentStrings()
 
@@ -461,12 +490,49 @@ class GuidanceController(
         // CONTINUE: resolve the target rect (node id or vision box) and highlight.
         val screenW = appContext.resources.displayMetrics.widthPixels
         val screenH = appContext.resources.displayMetrics.heightPixels
-        val targetRect: Rect? = when {
+        var targetRect: Rect? = when {
             usedVision -> result.normalizedBox?.let { box ->
                 normalizedToRect(box, screenW, screenH)
             }
             else -> result.targetNodeId?.let { id ->
-                snapshot.nodes.firstOrNull { it.id == id }?.bounds
+                val node = snapshot.nodes.firstOrNull { it.id == id }
+                if (node != null && !node.clickable && !node.editable) {
+                    // The model picked a static label — never highlight a
+                    // non-interactive node. Prefer a clickable/editable node
+                    // whose text overlaps or whose bounds contain this label.
+                    val fallbackNode = snapshot.nodes.firstOrNull { candidate ->
+                        (candidate.clickable || candidate.editable) && (
+                            (candidate.visibleText.isNotBlank() &&
+                                node.visibleText.isNotBlank() &&
+                                candidate.visibleText == node.visibleText) ||
+                                Rect.intersects(candidate.bounds, node.bounds) ||
+                                candidate.bounds.contains(node.bounds)
+                            )
+                    }
+                    fallbackNode?.bounds
+                } else {
+                    node?.bounds
+                }
+            }
+        }
+
+        if (targetRect == null && !usedVision && result.targetNodeId != null && !visionFailed) {
+            // Unresolvable non-interactive target: one vision check may still
+            // pinpoint the real tappable element before giving up on the box.
+            val service = ElderAccessibilityService.instance
+            if (service != null) {
+                val visionResult = planWithVision(goal, LanguageManager.language.value, service)
+                if (myToken != sessionToken.get()) return
+                if (visionResult != null && visionResult.normalizedBox != null) {
+                    targetRect = normalizedToRect(visionResult.normalizedBox!!, screenW, screenH)
+                    overlay.showHighlight(targetRect, visionResult.shortLabel.ifBlank { result.shortLabel })
+                    if (visionResult.spokenInstruction.isNotBlank()) {
+                        completedSteps.add(visionResult.spokenInstruction)
+                        stepCount++
+                        speak(visionResult.spokenInstruction)
+                        return
+                    }
+                }
             }
         }
 

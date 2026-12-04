@@ -18,11 +18,11 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * One-tap screen translation: extracts the visible UI tree via the accessibility
- * service, batch-translates it with the ILMU flash model (per-text LRU caching
- * happens inside IlmuApiClient), renders badges on the passthrough overlay and
- * speaks the result — including an immediate anti-scam alert when indicators
- * are detected. Static screens are skipped by the signature cache so identical
- * screens never burn tokens twice.
+ * service, batch-translates it with the ILMU flash model and renders badges on
+ * the passthrough overlay, then speaks the result — including an immediate
+ * anti-scam alert when indicators are detected. Per-node LRU translation
+ * caching (keyed by text + target language) happens inside IlmuApiClient, so
+ * repeated identical screen texts never burn tokens twice.
  */
 class ScreenTranslator(
     context: Context,
@@ -42,8 +42,6 @@ class ScreenTranslator(
     private val voiceHelper = VoiceHelper.get(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val translationMutex = Mutex()
-
-    private var lastSignature: String? = null
 
     fun translateCurrentScreen() {
         scope.launch {
@@ -125,7 +123,6 @@ class ScreenTranslator(
     fun clearTranslation() {
         scope.launch {
             translationMutex.withLock {
-                lastSignature = null
                 bridge.clearTranslations()
                 bridge.clearBanner()
             }

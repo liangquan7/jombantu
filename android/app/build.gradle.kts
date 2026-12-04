@@ -12,6 +12,20 @@ val localProperties = Properties().apply {
     }
 }
 
+// Safety guard: a release APK must never embed a dev API key — release builds
+// are expected to run against the hosted proxy URL with a blank key.
+gradle.taskGraph.whenReady {
+    val isReleaseBuild = allTasks.any {
+        it.name.contains("release", ignoreCase = true) ||
+            (it.name == "assemble" && project.hasProperty("release"))
+    }
+    if (isReleaseBuild && !localProperties.getProperty("ILMU_API_KEY").isNullOrBlank()) {
+        throw GradleException(
+            "Do not embed ILMU_API_KEY in release APKs; leave it blank and use the hosted proxy URL."
+        )
+    }
+}
+
 android {
     namespace = "com.jombantu.app"
     compileSdk {

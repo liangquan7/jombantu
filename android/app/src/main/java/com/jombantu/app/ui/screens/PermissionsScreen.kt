@@ -153,9 +153,9 @@ fun PermissionsScreen(strings: AppStrings) {
                 )
             },
             extraGuideLines = listOf(
-                "1. Apps → JomBantu",
-                "2. Tap ⋮ (top right) → Allow restricted settings",
-                "3. Come back here, then continue to Step 4"
+                strings.restrictedGuideLine1,
+                strings.restrictedGuideLine2,
+                strings.restrictedGuideLine3
             )
         )
 

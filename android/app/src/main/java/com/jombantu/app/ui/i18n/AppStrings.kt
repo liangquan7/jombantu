@@ -123,6 +123,7 @@ data class AppStrings(
     // --- Guidance flow ---
     val guidanceStarted: String,
     val guidanceListeningForGoal: String,
+    val guidanceTapBubbleToSend: String,
     val guidanceVoiceNotHeard: String,
     val guidanceStopped: String,
     val guidanceLimitReached: String,
@@ -191,7 +192,11 @@ data class AppStrings(
     val sandboxTryVaultDone: String,
     // --- Phase 3: Permissions Step 5 ---
     val stepAutofill: String,
-    val stepAutofillDesc: String
+    val stepAutofillDesc: String,
+    // --- Restricted Settings manual guide ---
+    val restrictedGuideLine1: String,
+    val restrictedGuideLine2: String,
+    val restrictedGuideLine3: String
 )
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {
@@ -263,6 +268,7 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bubbleClose = "✕ 关闭悬浮球",
         guidanceStarted = "好的，我来一步步教您。请看红色方框。",
         guidanceListeningForGoal = "请说出您想做什么，我在听。",
+        guidanceTapBubbleToSend = "点悬浮球可立即发送",
         guidanceVoiceNotHeard = "我没有听清楚，请再试一次。",
         guidanceStopped = "已停止指导。",
         guidanceLimitReached = "我们已经试了很多步，先休息一下吧。",
@@ -326,7 +332,10 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         sandboxTryVaultButton = "✨ 体验自动生成强密码（测试演示）",
         sandboxTryVaultDone = "仅供沙盒演示 —— 您的真实密码箱仍受生物识别/PIN 保护",
         stepAutofill = "第 5 步：密码自动填充服务",
-        stepAutofillDesc = "让 JomBantu 在登录页自动填入已保存的密码"
+        stepAutofillDesc = "让 JomBantu 在登录页自动填入已保存的密码",
+        restrictedGuideLine1 = "1. 打开「应用」→ 找到 JomBantu",
+        restrictedGuideLine2 = "2. 点右上角 ⋮ → 选择「允许受限设置」",
+        restrictedGuideLine3 = "3. 返回这里，继续第 4 步（用 USB/ADB 安装的无需此步，可直接跳到第 4 步）"
     )
 
     AppLanguage.BM -> AppStrings(
@@ -397,6 +406,7 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bubbleClose = "✕ Tutup Buih",
         guidanceStarted = "Baik, saya pandu anda langkah demi langkah. Ikut kotak merah.",
         guidanceListeningForGoal = "Cakap apa yang anda mahu buat, saya sedang dengar.",
+        guidanceTapBubbleToSend = "tekan buih untuk hantar terus",
         guidanceVoiceNotHeard = "Saya tak dengar jelas, cuba lagi ya.",
         guidanceStopped = "Panduan dihentikan.",
         guidanceLimitReached = "Kita dah cuba banyak langkah, rehat dulu ya.",
@@ -460,7 +470,10 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         sandboxTryVaultButton = "✨ Cuba jana kata laluan kukuh (demo sahaja)",
         sandboxTryVaultDone = "Demo sandbox sahaja — Peti Kunci sebenar anda kekal dilindungi Biometrik/PIN",
         stepAutofill = "Langkah 5: Perkhidmatan Auto-Isi Kata Laluan",
-        stepAutofillDesc = "Benarkan JomBantu mengisi kata laluan tersimpan pada halaman log masuk"
+        stepAutofillDesc = "Benarkan JomBantu mengisi kata laluan tersimpan pada halaman log masuk",
+        restrictedGuideLine1 = "1. Buka \"Apl\" → cari JomBantu",
+        restrictedGuideLine2 = "2. Tekan ⋮ (kanan atas) → \"Benarkan tetapan terhad\"",
+        restrictedGuideLine3 = "3. Kembali ke sini, kemudian teruskan ke Langkah 4 (pasangan USB/ADB boleh terus ke Langkah 4)"
     )
 
     AppLanguage.EN -> AppStrings(
@@ -531,6 +544,7 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bubbleClose = "✕ Close Bubble",
         guidanceStarted = "Alright, I will guide you step by step. Follow the red box.",
         guidanceListeningForGoal = "Tell me what you want to do, I am listening.",
+        guidanceTapBubbleToSend = "tap the bubble to send right away",
         guidanceVoiceNotHeard = "I did not catch that clearly, please try again.",
         guidanceStopped = "Guidance stopped.",
         guidanceLimitReached = "We have tried many steps, let's take a rest.",
@@ -594,6 +608,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         sandboxTryVaultButton = "✨ Try auto-generating a strong password (demo)",
         sandboxTryVaultDone = "Sandbox demo only — your real Password Vault remains locked by Biometric/PIN",
         stepAutofill = "Step 5: Password Autofill Service",
-        stepAutofillDesc = "Let JomBantu fill in your saved passwords on login screens"
+        stepAutofillDesc = "Let JomBantu fill in your saved passwords on login screens",
+        restrictedGuideLine1 = "1. Open Apps → find JomBantu",
+        restrictedGuideLine2 = "2. Tap ⋮ (top right) → \"Allow restricted settings\"",
+        restrictedGuideLine3 = "3. Come back here, then continue to Step 4 (USB/ADB installs can skip straight to Step 4)"
     )
 }

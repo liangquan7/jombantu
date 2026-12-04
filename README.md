@@ -26,24 +26,24 @@ Millions of middle-aged and elderly Malaysians use smartphones daily yet struggl
 ### A. Real-Time Step-by-Step Voice + Pulsing Red-Box Guidance
 - **Floating Helper Bubble ("帮我 / Bantu / Help")** stays accessible over any app (`SYSTEM_ALERT_WINDOW`).
 - Seniors state their goal by voice (`ilmu-asr-v4.2`) or tap a preset task (e.g., *"Post on Facebook"*).
-- **Dual-Window Touch-Passthrough Overlay**: Highlights the exact button to tap with a pulsing red rounded box + directional arrow (`FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`) so the senior's tap passes **straight through** to the underlying app!
-- **Event-Driven Progression**: Automatically detects window/click transitions (debounced `1200ms` with screen-signature deduplication) and guides the user step-by-step until completion.
+- **Dual-Window Touch-Passthrough Overlay**: Highlights the exact button to tap with a pulsing red rounded box + directional arrow (`FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`, respecting Android 12+ `maximumObscuringOpacityForTouch` opacity rules) so the senior's tap passes **straight through** to the underlying app!
+- **Event-Driven Progression**: Automatically detects window/click transitions (debounced `1200ms` with session-token cancellation and clickable-target validation) and guides the user step-by-step until completion.
 
 ### B. One-Tap In-Place Screen Translation + Scam & TAC Guard
-- Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via `ilmu-glm-5.3-flash` with an on-device LRU cache so static screens never burn duplicate tokens.
-- Renders high-contrast emerald translation badges directly over the corresponding UI bounds and speaks a summary via `ilmu-tts-v2.1` (with instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
+- Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via `ilmu-glm-5.3-flash` with an on-device per-node LRU cache so repeated texts never burn duplicate tokens.
+- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (with vertical collision avoidance and rotation-safe layout) and speaks the translated content via `ilmu-tts-v2.1` (12s fast timeout with instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
 - **Scam & TAC Guard**: Automatically flags suspicious TAC/OTP requests, `.apk` sideload links, fake cash prizes, or "account suspended" threats with a bright red banner and spoken warning.
 
 ### C. Malaysian Banking & Password Privacy Shield ("Eyes Closed" Mode)
 - Automatically detects Malaysian financial apps (**Maybank MAE, Touch 'n Go eWallet, CIMB Octo, Public Bank, Hong Leong Connect, RHB, AmBank, Bank Islam**, etc.) and any focused password input (`isPassword == true`).
-- Immediately clears overlays, refuses all UI-tree or screenshot reads, and announces by voice that JomBantu has paused screen viewing to protect the user's privacy.
+- Double-checks live active window state both before hiding overlays and immediately prior to API 30+ screenshot capture to prevent mid-transition privacy races; refuses all reads and announces by voice when Privacy Shield is active.
 
 ### D. 100% Offline Hardware-Encrypted Password Assistant (Zero Cloud)
 - **Dual-Mode Account Registration Support**:
-  1. **Official Android `AutofillService` (`ElderAutofillService`)**: Detects sign-up and login forms across apps/browsers and offers one-tap strong memorable Malaysian passphrases (e.g., `Aman-Kopi-8492!`) stored locally on save.
+  1. **Official Android `AutofillService` (`ElderAutofillService`)**: Distinguishes sign-up/registration forms from standard logins and offers one-tap 16-char unambiguous random passwords (~95.6 bits entropy) or 3-word Malaysian passphrases (128-word list + 4 digits + 2 symbols, ~44.7 bits entropy, e.g., `Aman-Kopi-Bunga-8492!@`) stored locally on save.
   2. **Floating Bubble Quick Vault Action**: One tap from the floating bubble generates, saves, or looks up credentials for the current foreground app.
-- **Zero-Cloud Security**: Encrypted exclusively in `filesDir/vault_encrypted.bin` using an **Android Keystore `AES-256-GCM` hardware-backed master key** (zero network code in `vault/`).
-- **Biometric + Local PIN Unlock**: Protected by `BiometricPrompt` (fingerprint/face/device credential) with a salted `PBKDF2-HMAC-SHA256` 4-digit PIN fallback for devices without enrolled biometrics, sensitive clipboard masking on Android 13+ with **60-second auto-clear**, and **Offline Encrypted Recovery Codes** (`JOMBANTU-BACKUP-V1:...`) so seniors never lose passwords when changing phones.
+- **Zero-Cloud Security**: Encrypted exclusively in `filesDir/vault_encrypted.bin` using an **Android Keystore `AES-256-GCM` hardware-backed master key** with `android:allowBackup="false"`, atomic `fsync` writes, and zero network code in `vault/`.
+- **Biometric + Local PIN Unlock**: Protected by `BiometricPrompt` (fingerprint/face/device credential) with a salted `PBKDF2-HMAC-SHA256` 4-digit PIN fallback, Android 13+ sensitive clipboard masking with **hash-verified 60-second auto-clear**, and **Offline Encrypted Recovery Codes** (`JOMBANTU-BACKUP-V1:...`, minimum 8-char passphrase with one-tap generator) so seniors never lose passwords when changing phones.
 
 ### E. Built-In Practice Sandbox + Browser Live Phone Simulator
 - **In-App Practice Sandbox** inside the Android APK lets seniors (and judges testing without enabling system-wide Accessibility permissions) safely practice Facebook posting, BM/EN notice translation, scam detection, and local password generation with real ILMU API calls.

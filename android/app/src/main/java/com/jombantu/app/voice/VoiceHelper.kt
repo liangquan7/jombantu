@@ -45,6 +45,7 @@ class VoiceHelper private constructor(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var recordingFile: File? = null
     private var isRecording = AtomicBoolean(false)
+    private val speakGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     private var player: MediaPlayer? = null
 
@@ -180,12 +181,15 @@ class VoiceHelper private constructor(private val context: Context) {
     suspend fun speak(text: String, language: AppLanguage) {
         if (text.isBlank()) return
         stopSpeaking()
+        val myGeneration = speakGeneration.incrementAndGet()
         try {
             val audio = withContext(Dispatchers.IO) {
                 apiClient.synthesizeSpeech(text)
             }
+            if (myGeneration != speakGeneration.get()) return
             playIlmuAudio(audio, text, language)
         } catch (e: Exception) {
+            if (myGeneration != speakGeneration.get()) return
             speakWithAndroidTts(text, language)
         }
     }
@@ -250,6 +254,7 @@ class VoiceHelper private constructor(private val context: Context) {
     }
 
     fun stopSpeaking() {
+        speakGeneration.incrementAndGet()
         try {
             player?.let { p ->
                 if (p.isPlaying) p.stop()

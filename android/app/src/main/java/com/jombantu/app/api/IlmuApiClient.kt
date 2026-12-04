@@ -60,6 +60,14 @@ class IlmuApiClient private constructor(context: Context) {
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    // TTS must fail fast so VoiceHelper can fall back to offline Android TTS
+    // within seconds instead of hanging for the full 90s read timeout.
+    private val ttsHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
     private val translationCache = LruCache<String, String>(200)
 
     private val apiBaseUrl: String
@@ -106,7 +114,7 @@ class IlmuApiClient private constructor(context: Context) {
         return execute(request)
     }
 
-    private fun postJsonBytes(path: String, jsonBody: String): ByteArray {
+    private fun postJsonBytes(path: String, jsonBody: String, client: OkHttpClient = httpClient): ByteArray {
         val token = bearerToken()
         val request = Request.Builder()
             .url("$apiBaseUrl$path")
@@ -114,7 +122,7 @@ class IlmuApiClient private constructor(context: Context) {
             .header("Content-Type", "application/json")
             .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        httpClient.newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             val bytes = response.body?.bytes() ?: ByteArray(0)
             if (!response.isSuccessful) {
                 val preview = bytes.toString(Charsets.UTF_8).take(300)
@@ -567,7 +575,7 @@ class IlmuApiClient private constructor(context: Context) {
             .put("input", text)
             .put("voice", TTS_VOICE)
             .toString()
-        val bytes = postJsonBytes("/audio/speech", body)
+        val bytes = postJsonBytes("/audio/speech", body, ttsHttpClient)
         if (looksLikeJsonError(bytes)) {
             throw IOException("ILMU TTS returned an error payload instead of audio/mpeg")
         }

@@ -38,6 +38,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,12 +61,15 @@ import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.ui.i18n.stringsFor
 import com.jombantu.app.ui.components.SeniorButton
 import com.jombantu.app.voice.VoiceHelper
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 data class ChatMessage(
     val isUser: Boolean,
     val text: String
 )
+
+private const val MAX_RECORDING_MS = 30_000L
 
 @Composable
 fun HomeScreen(strings: AppStrings) {
@@ -102,6 +106,11 @@ fun HomeScreen(strings: AppStrings) {
             override fun onSpeechFinished() { isSpeaking = false }
             override fun onSpeechFailed() { isSpeaking = false }
         })
+    }
+
+    // Release the microphone the moment the user leaves the Home tab.
+    DisposableEffect(Unit) {
+        onDispose { voiceHelper.cancelRecording() }
     }
 
     // Live floating-helper state (service lifecycle) + accessibility connection.
@@ -149,6 +158,20 @@ fun HomeScreen(strings: AppStrings) {
                 isThinking = false
             }
         }
+    }
+
+    // Hard 30-second cap on any recording so the mic can never stay stuck open.
+    LaunchedEffect(isListening) {
+        if (!isListening) return@LaunchedEffect
+        val startedAt = System.currentTimeMillis()
+        while (System.currentTimeMillis() - startedAt < MAX_RECORDING_MS) {
+            if (!isListening) return@LaunchedEffect
+            delay(500)
+        }
+        if (!isListening) return@LaunchedEffect
+        val spoken = voiceHelper.stopRecordingAndTranscribe()
+        isListening = false
+        spoken?.let { sendMessage(it) }
     }
 
     Column(
