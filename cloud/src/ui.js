@@ -359,7 +359,7 @@ function applyLang(){
   $('shieldTitle').textContent=t('shieldOn');
   $('shieldMsg').textContent=t('shieldMsg');
   updateHelpTip();
-  if(chatHistory.length===0){$('chatLog').innerHTML='';addMsg('sys',t('sysHello'));}
+  if(chatHistory.length===0){$('chatLog').textContent='';addMsg('sys',t('sysHello'));}
 }
 function setMode(m){
   MODE=m;
@@ -460,7 +460,7 @@ function drawRedBox(el,label){
     if(fbStepIdx===2){$('fbModal').classList.remove('on');$('pubText').textContent=$('fbTextarea').value||'Hello! 👋';$('publishedPost').style.display='block';}
     nextStep();
   };
-  bar.style.display='block'; bar.innerHTML=label;
+  bar.style.display='block'; bar.textContent=label;
 }
 function hideRedBox(){$('redbox').style.display='none';$('stepbar').style.display='none';}
 function finishGuidance(){
@@ -592,7 +592,7 @@ function deriveKey(pass,salt){
 }
 function vaultGenerate(){
   var pass=$('vaultPass').value.trim();
-  if(!pass){$('vaultOut').classList.add('on');$('vaultOut').innerHTML='⚠️ Please enter a passphrase first.';return;}
+  if(!pass){$('vaultOut').classList.add('on');$('vaultOut').textContent='⚠️ Please enter a passphrase first.';return;}
   var plain=genPassword();
   var salt=crypto.getRandomValues(new Uint8Array(16));
   var iv=crypto.getRandomValues(new Uint8Array(12));
@@ -601,8 +601,8 @@ function vaultGenerate(){
     .then(function(ct){
       vaultCipher={salt:b64(salt),iv:b64(iv),ct:b64(ct)}; vaultPass=plain;
       $('vaultOut').classList.add('on');
-      $('vaultOut').innerHTML='Plain password (just generated): <b class="ok">'+plain+'</b><br>'+
-        'AES-256-GCM ciphertext (only this ever leaves memory):<br>'+vaultCipher.ct;
+      $('vaultOut').textContent='Plain password (just generated): '+plain+
+        ' | AES-256-GCM ciphertext (only this ever leaves memory): '+vaultCipher.ct;
       $('vaultReveal').disabled=false; $('vaultCopy').disabled=false;
     })
     .catch(function(err){$('vaultOut').classList.add('on');$('vaultOut').textContent='⚠️ '+err;});
@@ -614,7 +614,7 @@ function vaultReveal(){
     .then(function(pt){
       var plain=new TextDecoder().decode(pt);
       $('vaultOut').classList.add('on');
-      $('vaultOut').innerHTML='🔓 Decrypted locally with your passphrase: <b class="ok">'+plain+'</b> — never sent anywhere.';
+      $('vaultOut').textContent='🔓 Decrypted locally with your passphrase: '+plain+' — never sent anywhere.';
     })
     .catch(function(){$('vaultOut').classList.add('on');$('vaultOut').textContent='⚠️ Wrong passphrase — cannot decrypt (this is the point of encryption!).';});
 }
@@ -628,16 +628,16 @@ function vaultCopy(){
 /* ---------- health check ---------- */
 function healthCheck(){
   var MODELS=['ilmu-glm-5.3','ilmu-glm-5.3-flash','ilmu-mini-v3.3','ilmu-vision-v1.3','ilmu-asr-v4.2','ilmu-tts-v2.1'];
-  var box=$('modelBadges'); box.innerHTML='';
+  var box=$('modelBadges'); while(box.firstChild)box.removeChild(box.firstChild);
   MODELS.forEach(function(m){var s=document.createElement('span');s.className='badge';s.textContent=m;s.dataset.model=m;box.appendChild(s);});
   fetch('/api/health').then(function(r){return r.ok?r.json():null;}).then(function(j){
     if(j&&j.ok){
-      $('healthPill').innerHTML='✅ ILMU proxy live';
+      $('healthPill').textContent='✅ ILMU proxy live';
       document.querySelectorAll('#modelBadges .badge').forEach(function(b){
         if(j.models.indexOf(b.dataset.model)>=0||b.dataset.model==='ilmu-mini-v3.3')b.classList.add('live');
       });
-    }else{$('healthPill').innerHTML='⚠️ Proxy unreachable';}
-  }).catch(function(){$('healthPill').innerHTML='⚠️ Proxy unreachable';});
+    }else{$('healthPill').textContent='⚠️ Proxy unreachable';}
+  }).catch(function(){$('healthPill').textContent='⚠️ Proxy unreachable';});
 }
 
 /* ---------- wire up ---------- */

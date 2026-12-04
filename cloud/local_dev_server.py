@@ -7,7 +7,11 @@ http://localhost:8787 in one second without deploying anything.
 
 API key resolution (never printed to stdout):
   1. ILMU_API_KEY environment variable
-  2. ~/.claude/settings.json -> env.ILMU_API_KEY
+  2. ../android/local.properties -> ILMU_API_KEY=...
+  3. ~/.claude/settings.json -> env.ILMU_API_KEY, or ANTHROPIC_AUTH_TOKEN /
+     ANTHROPIC_API_KEY only when env.ANTHROPIC_BASE_URL points at
+     api.ilmu.ai AND the token does not look like a real Anthropic key
+     (sk-ant-...), so a real Claude key can never leak to api.ilmu.ai.
 The key is only ever forwarded to https://api.ilmu.ai as an Authorization
 header -- it is never embedded in served pages or logged.
 
@@ -46,8 +50,12 @@ PROXY_ROUTES = {
     "/v1/audio/speech",
 }
 
-RATE_LIMIT_MAX = 45
+RATE_LIMIT_MAX = 30
 RATE_LIMIT_WINDOW_S = 60.0
+
+MAX_JSON_BODY_BYTES = 1_500_000  # 1.5 MB
+MAX_AUDIO_BODY_BYTES = 5_000_000  # 5 MB
+MAX_TOKENS_CAP = 2048
 
 _rate_lock = threading.Lock()
 _rate_buckets = {}  # ip -> [timestamps]
@@ -73,10 +81,18 @@ def load_api_key():
         with open(settings, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         env_block = data.get("env") or {}
-        for k in ("ILMU_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
-            val = env_block.get(k)
-            if val:
-                return val.strip()
+        val = env_block.get("ILMU_API_KEY")
+        if val:
+            return val.strip()
+        # Only forward ANTHROPIC_* credentials when they are explicitly bound
+        # to ILMU AND clearly not a real Anthropic Claude key (sk-ant-...),
+        # so a genuine Claude key can never be sent to api.ilmu.ai.
+        base_url = str(env_block.get("ANTHROPIC_BASE_URL", ""))
+        if "api.ilmu.ai" in base_url:
+            for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+                val = env_block.get(k)
+                if val and not val.strip().startswith("sk-ant-"):
+                    return val.strip()
     except (OSError, ValueError):
         pass
     return None
@@ -156,11 +172,27 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[dev] %s - %s\n" % (self.address_string(), fmt % args))
 
     # ---- helpers -----------------------------------------------------
+    def _cors_headers(self):
+        # Local dev server: only same-origin (browser portal) and localhost.
+        origin = self.headers.get("Origin")
+        allow = ""
+        if origin:
+            try:
+                from urllib.parse import urlparse
+                host = urlparse(origin).hostname or ""
+                if origin.startswith("http://") and host in ("localhost", "127.0.0.1"):
+                    allow = origin
+            except ValueError:
+                pass
+        return allow  # "" -> omit ACAO (same-origin pages don't need it)
+
     def _send(self, status, content, content_type, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allow = self._cors_headers()
+        if allow:
+            self.send_header("Access-Control-Allow-Origin", allow)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         for k, v in (extra or {}).items():
@@ -177,7 +209,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes ------------------------------------------------------
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allow = self._cors_headers()
+        if allow:
+            self.send_header("Access-Control-Allow-Origin", allow)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Max-Age", "86400")
@@ -204,26 +238,40 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if rate_limited(self.address_string()):
-            self._error(429, "Rate limit reached (45 requests/minute). Please wait a moment and try again.")
+            self._error(429, "Rate limit reached (30 requests/minute). Please wait a moment and try again.")
             return
 
         if not API_KEY:
-            self._error(500, "No ILMU_API_KEY found (env var or ~/.claude/settings.json).")
+            self._error(500, "No ILMU_API_KEY found (env var, android/local.properties, or ~/.claude/settings.json).")
             return
 
         content_type = self.headers.get("Content-Type", "application/json")
+        is_multipart = path == "/v1/audio/transcriptions" and "multipart/form-data" in content_type.lower()
+        max_body = MAX_AUDIO_BODY_BYTES if is_multipart else MAX_JSON_BODY_BYTES
+
+        # Reject oversized payloads via Content-Length before reading the body...
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        body = self.rfile.read(length) if length > 0 else b""
+        if length > max_body:
+            self._error(413, "Payload too large: limit is %d bytes for this endpoint." % max_body)
+            return
 
-        if path == "/v1/audio/transcriptions" and "multipart/form-data" in content_type.lower():
+        body = self.rfile.read(length) if length > 0 else b""
+        # ...and again on the actual body size (Content-Length can be wrong).
+        if len(body) > max_body:
+            self._error(413, "Payload too large: limit is %d bytes for this endpoint." % max_body)
+            return
+
+        if is_multipart:
             model = extract_model_multipart(body, content_type)
+            parsed_json = None
         else:
-            model = None
+            parsed_json = None
             try:
-                model = json.loads(body.decode("utf-8")).get("model")
+                parsed_json = json.loads(body.decode("utf-8"))
+                model = parsed_json.get("model")
             except (ValueError, UnicodeDecodeError, AttributeError):
                 self._error(400, "Request body is not valid JSON.")
                 return
@@ -234,6 +282,12 @@ class Handler(BaseHTTPRequestHandler):
         if model not in ALLOWED_MODELS:
             self._error(400, 'Model "%s" is not allowed. Allowed models: %s.' % (model, ", ".join(sorted(ALLOWED_MODELS))))
             return
+
+        if not is_multipart and parsed_json is not None:
+            # Cap completion size so a single request can't burn excessive tokens.
+            if not isinstance(parsed_json.get("max_tokens"), int) or parsed_json["max_tokens"] > MAX_TOKENS_CAP:
+                parsed_json["max_tokens"] = MAX_TOKENS_CAP
+            body = json.dumps(parsed_json).encode("utf-8")
 
         # Respect a client-supplied sk-... key (BYOK); otherwise use dev key.
         auth = self.headers.get("Authorization", "")

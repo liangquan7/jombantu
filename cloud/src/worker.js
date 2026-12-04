@@ -23,10 +23,17 @@ const PROXY_ROUTES = new Set([
   "/v1/audio/speech",
 ]);
 
-// Per-IP sliding-window rate limiting (in-memory, per isolate).
-// Sufficient to protect hackathon credits from casual abuse; Workers isolates
-// are recycled regularly which also resets state.
-const RATE_LIMIT_MAX = 45;
+// Defense-in-depth against credit abuse (Worker isolates are ephemeral, so all
+// of this state is per-isolate — that's fine for a hackathon proxy):
+//  1. Per-IP sliding-window rate limit (below).
+//  2. Strict Origin check for browser CORS — only our own portal, the deployed
+//     workers.dev host, and localhost dev servers may call /v1/*; requests
+//     with no Origin (Android OkHttp, curl, uptime checks) pass normally,
+//     and disallowed browser origins get 403 on /v1/* POSTs.
+//  3. Hard payload size caps (JSON 1.5 MB / audio 5 MB) before reading or
+//     forwarding anything upstream.
+//  4. max_tokens clamp (2048) so one request can't burn huge completion tokens.
+const RATE_LIMIT_MAX = 30;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const rateBuckets = new Map(); // ip -> array of timestamps
 
@@ -56,17 +63,41 @@ function clientIp(request) {
   );
 }
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type",
-  "Access-Control-Max-Age": "86400",
-};
+const PROXY_ORIGIN = "https://jombantu-ilmu.jombantu-cloud.workers.dev";
+
+// Browser CORS: allow only our own origin, the deployed workers.dev host, and
+// localhost dev servers. Non-browser clients (no Origin header: Android OkHttp,
+// curl, uptime checks) are never blocked by this check.
+function originAllowed(request) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return true;
+  if (origin === new URL(request.url).origin) return true;
+  if (origin === PROXY_ORIGIN) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1")) return true;
+  } catch {
+    // malformed Origin falls through to disallowed
+  }
+  return false;
+}
+
+function corsHeadersFor(request) {
+  const origin = request.headers.get("Origin");
+  const allow = originAllowed(request) && origin;
+  return {
+    ...(origin ? { "Access-Control-Allow-Origin": allow ? origin : PROXY_ORIGIN } : {}),
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    ...(origin && allow ? { Vary: "Origin" } : {}),
+  };
+}
 
 function json(status, body, extraHeaders = {}) {
   return new Response(typeof body === "string" ? body : JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS, ...extraHeaders },
+    headers: { "Content-Type": "application/json; charset=utf-8", ...extraHeaders },
   });
 }
 
@@ -92,25 +123,46 @@ function extractModelFromMultipart(buffer, contentType) {
   return null;
 }
 
+const MAX_JSON_BODY_BYTES = 1_500_000; // 1.5 MB
+const MAX_AUDIO_BODY_BYTES = 5_000_000; // 5 MB
+const MAX_TOKENS_CAP = 2048;
+
 async function handleProxy(request, env, path) {
   const ip = clientIp(request);
   if (rateLimited(ip)) {
-    return errorJson(429, "Rate limit reached (45 requests/minute). Please wait a moment and try again.");
+    return errorJson(429, "Rate limit reached (30 requests/minute). Please wait a moment and try again.");
+  }
+
+  const contentType = request.headers.get("Content-Type") || "application/json";
+  const isMultipartTranscription =
+    path === "/v1/audio/transcriptions" && contentType.includes("multipart/form-data");
+  const maxBodyBytes = isMultipartTranscription ? MAX_AUDIO_BODY_BYTES : MAX_JSON_BODY_BYTES;
+
+  // Reject oversized payloads via Content-Length before reading the body...
+  const declaredLength = Number(request.headers.get("Content-Length") || "0");
+  if (declaredLength > maxBodyBytes) {
+    return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
   }
 
   let upstreamBody;
-  let contentType = request.headers.get("Content-Type") || "application/json";
   let model = null;
+  let parsedJson = null;
 
-  if (path === "/v1/audio/transcriptions" && contentType.includes("multipart/form-data")) {
+  if (isMultipartTranscription) {
     upstreamBody = await request.arrayBuffer();
+    // ...and again on the actual body size (Content-Length can be missing/wrong).
+    if (upstreamBody.byteLength > maxBodyBytes) {
+      return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
+    }
     model = extractModelFromMultipart(upstreamBody, contentType);
   } else {
     const raw = await request.text();
-    upstreamBody = raw;
+    if (new TextEncoder().encode(raw).length > maxBodyBytes) {
+      return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
+    }
     try {
-      const parsed = JSON.parse(raw);
-      model = parsed?.model ?? null;
+      parsedJson = JSON.parse(raw);
+      model = parsedJson?.model ?? null;
     } catch {
       return errorJson(400, "Request body is not valid JSON.");
     }
@@ -122,6 +174,16 @@ async function handleProxy(request, env, path) {
       400,
       `Model "${model}" is not allowed. Allowed models: ${[...ALLOWED_MODELS].join(", ")}.`
     );
+  }
+
+  if (path === "/v1/chat/completions") {
+    // Cap completion size so a single request can't burn excessive tokens.
+    if (typeof parsedJson.max_tokens !== "number" || parsedJson.max_tokens > MAX_TOKENS_CAP) {
+      parsedJson.max_tokens = MAX_TOKENS_CAP;
+    }
+    upstreamBody = JSON.stringify(parsedJson);
+  } else if (!isMultipartTranscription) {
+    upstreamBody = JSON.stringify(parsedJson);
   }
 
   // If the client supplies its own sk-... key, respect it (BYOK); otherwise
@@ -150,7 +212,7 @@ async function handleProxy(request, env, path) {
 
   // Stream the upstream response through (works for JSON, audio/mpeg, etc.).
   const responseHeaders = new Headers(upstreamResponse.headers);
-  for (const [key, value] of Object.entries(CORS_HEADERS)) {
+  for (const [key, value] of Object.entries(corsHeadersFor(request))) {
     responseHeaders.set(key, value);
   }
   responseHeaders.delete("content-encoding"); // avoid encoding mismatch when streaming
@@ -166,7 +228,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: corsHeadersFor(request) });
     }
 
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
@@ -190,6 +252,10 @@ export default {
     }
 
     if (request.method === "POST" && PROXY_ROUTES.has(path)) {
+      // Third-party websites must not burn our ILMU credits from browsers.
+      if (!originAllowed(request)) {
+        return errorJson(403, "Forbidden: this origin is not allowed to call the JomBantu proxy.");
+      }
       if (!env.ILMU_API_KEY) {
         return errorJson(500, "Server misconfiguration: ILMU_API_KEY secret is not set.");
       }
