@@ -45,7 +45,7 @@ ROUTE_MODELS = {
 }
 PROXY_ROUTES = set(ROUTE_MODELS)
 
-RATE_LIMIT_MAX = 30
+RATE_LIMIT_MAX = 100
 RATE_LIMIT_WINDOW_S = 60.0
 
 MAX_JSON_BODY_BYTES = 450_000  # 450 KB — plenty for a 720px JPEG + prompt
@@ -54,6 +54,9 @@ MAX_TOKENS_CAP = 2048
 MAX_TTS_INPUT_CHARS = 600
 
 CHAT_FIELD_ALLOWLIST = ("model", "messages", "temperature", "max_tokens")
+TTS_FIELD_ALLOWLIST = ("model", "input", "voice", "response_format", "speed")
+TTS_VOICES = {"alloy", "echo", "fable", "onyx", "nova", "shimmer"}
+TTS_VOICE_DEFAULT = "alloy"
 
 _rate_lock = threading.Lock()
 _rate_buckets = {}  # ip -> [timestamps]
@@ -133,6 +136,19 @@ def rate_limited(ip):
 MULTIPART_BOUNDARY = "----jombantuboundary"
 
 
+AUDIO_EXT_ALLOWLIST = {".m4a", ".webm", ".ogg", ".wav", ".mp3"}
+
+
+def sanitize_audio_filename(raw):
+    """Keep the file's real (sanitized) extension so the rebuilt multipart
+    part matches the audio container, defaulting to .m4a."""
+    base = (raw or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    base = re.sub(r'[^A-Za-z0-9._-]', "", base) or "audio"
+    if "." in base and "." + base.rsplit(".", 1)[1].lower() in AUDIO_EXT_ALLOWLIST:
+        return base
+    return "audio.m4a"
+
+
 def parse_multipart(body, content_type):
     """Parse multipart/form-data into {name: bytes} (text fields plus the
     'file' field). Returns None when the body is malformed."""
@@ -161,6 +177,11 @@ def parse_multipart(body, content_type):
         value = segments[1]
         if name == "model":
             fields["model"] = value.decode("utf-8", "latin1").strip()
+        elif name == "file":
+            file_match = re.search(rb'filename\s*=\s*"([^"]*)"', part, re.I)
+            if file_match:
+                fields["filename"] = file_match.group(1).decode("utf-8", "latin1")
+            fields[name] = value
         else:
             fields[name] = value
     return fields
@@ -171,7 +192,9 @@ def build_multipart(parts):
     for name, value in parts:
         out.append(("--" + MULTIPART_BOUNDARY).encode("utf-8"))
         if name == "file":
-            out.append(b'Content-Disposition: form-data; name="file"; filename="audio"\r\nContent-Type: application/octet-stream\r\n\r\n')
+            filename = value[1] if isinstance(value, tuple) else "audio.m4a"
+            out.append(('Content-Disposition: form-data; name="file"; filename="%s"\r\nContent-Type: application/octet-stream\r\n\r\n' % filename).encode("utf-8"))
+            value = value[0] if isinstance(value, tuple) else value
         else:
             out.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % name).encode("utf-8"))
         out.append(value if isinstance(value, bytes) else value.encode("utf-8"))
@@ -191,9 +214,11 @@ class Handler(BaseHTTPRequestHandler):
     HEALTH_CACHE_S = 60.0
 
     def _upstream_healthy(self):
+        # Read/write the cache on the class (shared across handler instances)
+        # so ephemeral per-request Handlers reuse the cached upstream status.
         now = time.time()
-        if now - self._health_cache["at"] < self.HEALTH_CACHE_S:
-            return self._health_cache["ok"]
+        if now - type(self)._health_cache["at"] < self.HEALTH_CACHE_S:
+            return type(self)._health_cache["ok"]
         ok = False
         try:
             req = urllib.request.Request(ILMU_ORIGIN + "/v1/models")
@@ -202,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
                 ok = 200 <= resp.status < 300
         except Exception:
             ok = False
-        self._health_cache = {"at": now, "ok": ok}
+        type(self)._health_cache = {"at": now, "ok": ok}
         return ok
 
     def _cors_headers(self):
@@ -276,8 +301,11 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not found: POST %s" % path)
             return
 
+        # Rate limit first; the daily quota is only counted right before a
+        # valid request is forwarded upstream (rejected 429/400/413 requests
+        # never consume it) — mirroring worker.js.
         if rate_limited(self.address_string()):
-            self._error(429, "Rate limit reached (30 requests/minute). Please wait a moment and try again.")
+            self._error(429, "Rate limit reached (100 requests/minute). Please wait a moment and try again.")
             return
 
         if not API_KEY:
@@ -322,7 +350,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(audio) > MAX_AUDIO_BODY_BYTES:
                 self._error(413, "Audio file too large: limit is %d bytes." % MAX_AUDIO_BODY_BYTES)
                 return
-            body = build_multipart([("model", "ilmu-asr-v4.2"), ("file", audio)])
+            filename = sanitize_audio_filename(parsed.get("filename"))
+            body = build_multipart([("model", "ilmu-asr-v4.2"), ("file", (audio, filename))])
             parsed_json = None
         else:
             parsed_json = None
@@ -354,6 +383,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(text) > MAX_TTS_INPUT_CHARS:
                     self._error(413, "input too long: limit is %d characters." % MAX_TTS_INPUT_CHARS)
                     return
+                # Strict TTS field allowlist + voice validation, mirroring worker.js.
+                voice = parsed_json.get("voice")
+                parsed_json = {
+                    k: parsed_json[k] for k in TTS_FIELD_ALLOWLIST if k in parsed_json
+                }
+                parsed_json["input"] = text
+                parsed_json["voice"] = voice if voice in TTS_VOICES else TTS_VOICE_DEFAULT
             body = json.dumps(parsed_json).encode("utf-8")
 
         # Respect a client-supplied sk-... key (BYOK); otherwise use dev key.

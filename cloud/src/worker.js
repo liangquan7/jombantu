@@ -25,7 +25,8 @@ const PROXY_ROUTES = new Set(Object.keys(ROUTE_MODELS));
 
 // Defense-in-depth against credit abuse (Worker isolates are ephemeral, so all
 // of this state is per-isolate — that's fine for a hackathon proxy):
-//  1. Per-IP sliding-window rate limit (30/min, below).
+//  1. Per-IP sliding-window rate limit (100/min, below — generous enough
+//     for judges behind Malaysian CGNAT / shared conference Wi-Fi).
 //  2. Daily in-isolate circuit breaker (4000 requests/UTC day) so a runaway
 //     loop across many IPs still cannot drain hackathon credits.
 //  3. Strict Origin check for browser CORS — only our own portal, the deployed
@@ -34,9 +35,10 @@ const PROXY_ROUTES = new Set(Object.keys(ROUTE_MODELS));
 //     and disallowed browser origins get 403 on /v1/* POSTs.
 //  4. Hard payload size caps (JSON 450 KB / audio 5 MB) before reading or
 //     forwarding anything upstream.
-//  5. Strict chat-completion field allowlist + max_tokens clamp (2048) so one
-//     request can't burn huge completion tokens or smuggle arbitrary fields.
-const RATE_LIMIT_MAX = 30;
+//  5. Strict chat-completion + TTS field allowlists and a max_tokens clamp
+//     (2048) so one request can't burn huge completion tokens or smuggle
+//     arbitrary fields.
+const RATE_LIMIT_MAX = 100;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const rateBuckets = new Map(); // ip -> array of timestamps
 
@@ -117,27 +119,31 @@ function json(status, body, extraHeaders = {}) {
   });
 }
 
-function errorJson(status, message) {
-  return json(status, { error: { message, type: "proxy_error", code: status } });
+function errorJson(status, message, extraHeaders = {}) {
+  return json(status, { error: { message, type: "proxy_error", code: status } }, extraHeaders);
 }
 
 const MAX_JSON_BODY_BYTES = 450_000; // 450 KB — plenty for a 720px JPEG + prompt
 const MAX_AUDIO_BODY_BYTES = 5_000_000; // 5 MB
 const MAX_TOKENS_CAP = 2048;
 const MAX_TTS_INPUT_CHARS = 600;
+const TTS_VOICES = new Set(["alloy", "echo", "fable", "onyx", "nova", "shimmer"]);
 
 async function handleProxy(request, env, path) {
+  const ip = clientIp(request);
+  if (rateLimited(ip)) {
+    return errorJson(
+      429,
+      "Rate limit reached (100 requests/minute). Please wait a moment and try again.",
+      corsHeadersFor(request)
+    );
+  }
   if (dailyLimitReached()) {
     return errorJson(
       429,
-      "Daily request limit reached for this proxy. Please try again tomorrow (UTC)."
+      "Daily request limit reached for this proxy. Please try again tomorrow (UTC).",
+      corsHeadersFor(request)
     );
-  }
-  dailyCount++;
-
-  const ip = clientIp(request);
-  if (rateLimited(ip)) {
-    return errorJson(429, "Rate limit reached (30 requests/minute). Please wait a moment and try again.");
   }
 
   const allowedModels = ROUTE_MODELS[path];
@@ -163,23 +169,24 @@ async function handleProxy(request, env, path) {
     try {
       formData = await request.formData();
     } catch {
-      return errorJson(400, "Request body is not valid multipart/form-data.");
+      return errorJson(400, "Request body is not valid multipart/form-data.", corsHeadersFor(request));
     }
     const modelField = formData.get("model");
     model = typeof modelField === "string" ? modelField : null;
-    if (!model) return errorJson(400, "Missing required field: model.");
+    if (!model) return errorJson(400, "Missing required field: model.", corsHeadersFor(request));
     if (model !== "ilmu-asr-v4.2") {
       return errorJson(
         400,
-        'Model "ilmu-asr-v4.2" is the only model allowed on /v1/audio/transcriptions.'
+        'Model "ilmu-asr-v4.2" is the only model allowed on /v1/audio/transcriptions.',
+        corsHeadersFor(request)
       );
     }
     const file = formData.get("file");
     if (!file || typeof file === "string") {
-      return errorJson(400, "Missing required field: file.");
+      return errorJson(400, "Missing required field: file.", corsHeadersFor(request));
     }
     if (file.size > MAX_AUDIO_BODY_BYTES) {
-      return errorJson(413, `Audio file too large: limit is ${MAX_AUDIO_BODY_BYTES} bytes.`);
+      return errorJson(413, `Audio file too large: limit is ${MAX_AUDIO_BODY_BYTES} bytes.`, corsHeadersFor(request));
     }
     const cleanForm = new FormData();
     cleanForm.append("model", "ilmu-asr-v4.2");
@@ -188,20 +195,21 @@ async function handleProxy(request, env, path) {
   } else {
     const raw = await request.text();
     if (new TextEncoder().encode(raw).length > maxBodyBytes) {
-      return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`);
+      return errorJson(413, `Payload too large: limit is ${maxBodyBytes} bytes for this endpoint.`, corsHeadersFor(request));
     }
     let parsedJson;
     try {
       parsedJson = JSON.parse(raw);
     } catch {
-      return errorJson(400, "Request body is not valid JSON.");
+      return errorJson(400, "Request body is not valid JSON.", corsHeadersFor(request));
     }
     model = typeof parsedJson?.model === "string" ? parsedJson.model : null;
-    if (!model) return errorJson(400, "Missing required field: model.");
+    if (!model) return errorJson(400, "Missing required field: model.", corsHeadersFor(request));
     if (!allowedModels.has(model)) {
       return errorJson(
         400,
-        `Model "${model}" is not allowed on ${path}. Allowed models: ${[...allowedModels].join(", ")}.`
+        `Model "${model}" is not allowed on ${path}. Allowed models: ${[...allowedModels].join(", ")}.`,
+        corsHeadersFor(request)
       );
     }
 
@@ -218,13 +226,27 @@ async function handleProxy(request, env, path) {
       // TTS input cap keeps one request from synthesizing a whole novel.
       const input = String(parsedJson.input ?? "");
       if (input.length > MAX_TTS_INPUT_CHARS) {
-        return errorJson(413, `input too long: limit is ${MAX_TTS_INPUT_CHARS} characters.`);
+        return errorJson(413, `input too long: limit is ${MAX_TTS_INPUT_CHARS} characters.`, corsHeadersFor(request));
       }
-      upstreamBody = JSON.stringify(parsedJson);
+      // Strict TTS field allowlist + voice validation, mirroring the chat
+      // allowlist: nothing but model/input/voice/response_format/speed may
+      // reach upstream, and unknown voices fall back to a safe default.
+      const voice = TTS_VOICES.has(parsedJson.voice) ? parsedJson.voice : "alloy";
+      upstreamBody = JSON.stringify({
+        model: parsedJson.model,
+        input,
+        voice,
+        response_format: typeof parsedJson.response_format === "string" ? parsedJson.response_format : undefined,
+        speed: Number.isFinite(Number(parsedJson.speed)) ? Number(parsedJson.speed) : undefined,
+      });
     } else {
       upstreamBody = JSON.stringify(parsedJson);
     }
   }
+
+  // Only now — after every rejection path — does this request count against
+  // the daily quota, so rejected 429/400/413/403 requests never consume it.
+  dailyCount++;
 
   // If the client supplies its own sk-... key, respect it (BYOK); otherwise
   // inject the Worker Secret so the browser/APK never sees our key.
@@ -251,7 +273,7 @@ async function handleProxy(request, env, path) {
   try {
     upstreamResponse = await fetch(upstreamRequest);
   } catch (err) {
-    return errorJson(502, `Upstream ILMU request failed: ${err.message}`);
+    return errorJson(502, `Upstream ILMU request failed: ${err.message}`, corsHeadersFor(request));
   }
 
   // Stream the upstream response through (works for JSON, audio/mpeg, etc.).
@@ -259,7 +281,9 @@ async function handleProxy(request, env, path) {
   for (const [key, value] of Object.entries(corsHeadersFor(request))) {
     responseHeaders.set(key, value);
   }
-  responseHeaders.delete("content-encoding"); // avoid encoding mismatch when streaming
+  // Avoid encoding/length mismatches when re-streaming the decoded body.
+  responseHeaders.delete("content-encoding");
+  responseHeaders.delete("content-length");
   return new Response(upstreamResponse.body, {
     status: upstreamResponse.status,
     headers: responseHeaders,
@@ -322,7 +346,13 @@ export default {
 
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
       return new Response(PORTAL_HTML, {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=300" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "DENY",
+          "Referrer-Policy": "no-referrer",
+        },
       });
     }
 
@@ -333,14 +363,18 @@ export default {
     if (request.method === "POST" && PROXY_ROUTES.has(path)) {
       // Third-party websites must not burn our ILMU credits from browsers.
       if (!originAllowed(request)) {
-        return errorJson(403, "Forbidden: this origin is not allowed to call the JomBantu proxy.");
+        return errorJson(
+          403,
+          "Forbidden: this origin is not allowed to call the JomBantu proxy.",
+          corsHeadersFor(request)
+        );
       }
       if (!env.ILMU_API_KEY) {
-        return errorJson(500, "Server misconfiguration: ILMU_API_KEY secret is not set.");
+        return errorJson(500, "Server misconfiguration: ILMU_API_KEY secret is not set.", corsHeadersFor(request));
       }
       return handleProxy(request, env, path);
     }
 
-    return errorJson(404, `Not found: ${request.method} ${path}`);
+    return errorJson(404, `Not found: ${request.method} ${path}`, corsHeadersFor(request));
   },
 };

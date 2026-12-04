@@ -4,6 +4,7 @@
 import { PORTAL_HTML } from "./src/ui.js";
 import worker from "./src/worker.js";
 import fs from "node:fs";
+import vm from "node:vm";
 
 const checks = [];
 function check(name, ok) {
@@ -18,6 +19,11 @@ check("portal has APK CTA", PORTAL_HTML.includes("Download Android APK (v1.0)"))
 check("portal has 4 modes", ["page-fb", "page-notice", "page-bank", "page-chat"].every((m) => PORTAL_HTML.includes(m)));
 check("portal references proxy routes", ["/v1/chat/completions", "/v1/audio/transcriptions", "/v1/audio/speech", "/api/health"].every((r) => PORTAL_HTML.includes(r)));
 check("portal has language switcher", PORTAL_HTML.includes('data-lang="zh"') && PORTAL_HTML.includes('data-lang="bm"') && PORTAL_HTML.includes('data-lang="en"'));
+check("portal auto-detects browser language", PORTAL_HTML.includes("navigator.language"));
+check("portal install guide step 2 installs APK first with adb fallback", PORTAL_HTML.includes("adb install JomBantu-v1.0.apk") && PORTAL_HTML.includes("Allow from this source"));
+check("portal install guide step 3 points to Setup tab, Android 13+ restricted-settings tip AFTER install", PORTAL_HTML.includes("Setup") && PORTAL_HTML.indexOf("Allow restricted settings") > PORTAL_HTML.indexOf("adb install JomBantu-v1.0.apk"));
+check("portal vault labelled as Browser Demo Preview (Android Keystore note)", PORTAL_HTML.includes("Browser Demo Preview") && PORTAL_HTML.includes("Android Keystore AES-256-GCM"));
+check("portal vault drops misleading only-this-ever-leaves-memory claim", !PORTAL_HTML.includes("only this ever leaves memory"));
 
 // ---- security regression checks ----
 const workerSrc = fs.readFileSync(new URL("./src/worker.js", import.meta.url), "utf-8");
@@ -42,8 +48,19 @@ check("worker clamps max_tokens to 2048", workerSrc.includes("MAX_TOKENS_CAP = 2
 check("worker enforces TTS 600-char input cap", workerSrc.includes("MAX_TTS_INPUT_CHARS = 600") && /input too long/.test(workerSrc));
 check("python mirrors 450 KB JSON cap", pySrc.includes("MAX_JSON_BODY_BYTES = 450_000"));
 check("python mirrors audio cap and TTS input cap", pySrc.includes("MAX_AUDIO_BODY_BYTES = 5_000_000") && pySrc.includes("MAX_TTS_INPUT_CHARS = 600"));
+check("python mirrors 100/min rate limit with rate-check-first ordering", /RATE_LIMIT_MAX\s*=\s*100/.test(pySrc) && pySrc.includes("100 requests/minute") && pySrc.indexOf("rate_limited(self.address_string())") < pySrc.indexOf("if not API_KEY:"));
+check("python health cache writes to class attribute (shared across handlers)", /type\(self\)\._health_cache\s*=\s*\{"at": now, "ok": ok\}/.test(pySrc) && !/self\._health_cache\s*=/.test(pySrc));
+check("python mirrors TTS field allowlist + voice validation", pySrc.includes('TTS_FIELD_ALLOWLIST = ("model", "input", "voice", "response_format", "speed")') && pySrc.includes("TTS_VOICES"));
+check("python preserves sanitized audio filename in multipart rebuild", pySrc.includes("sanitize_audio_filename") && pySrc.includes("AUDIO_EXT_ALLOWLIST") && !pySrc.includes('filename="audio"'));
 check("worker daily circuit breaker (4000/UTC day)", workerSrc.includes("DAILY_MAX_REQUESTS = 4000") && workerSrc.includes("dailyLimitReached"));
-check("worker rate limit is tight (30/min)", /RATE_LIMIT_MAX\s*=\s*30/.test(workerSrc));
+check("worker rate limit is CGNAT-friendly (100/min)", /RATE_LIMIT_MAX\s*=\s*100/.test(workerSrc) && workerSrc.includes("100 requests/minute"));
+check("worker rate-limit check fires before daily-limit check", workerSrc.indexOf("rateLimited(ip)") < workerSrc.indexOf("dailyLimitReached()"));
+check("worker daily quota only counted after validation passes (single increment)", workerSrc.indexOf("dailyCount++;") > workerSrc.indexOf("dailyLimitReached()") && (workerSrc.match(/dailyCount\+\+;/g) || []).length === 1 && workerSrc.indexOf("dailyCount++;") > workerSrc.indexOf("is not allowed on"));
+check("worker TTS field allowlist (model/input/voice/response_format/speed)", workerSrc.includes("TTS_VOICES") && /response_format:\s*typeof parsedJson\.response_format/.test(workerSrc) && /speed:\s*Number\.isFinite\(Number\(parsedJson\.speed\)\)/.test(workerSrc));
+check("worker errorJson carries CORS headers on error responses", /errorJson\(status, message, extraHeaders = \{\}\)/.test(workerSrc) && /errorJson\(\s*429,\s*"Rate limit reached \(100 requests\/minute\)[\s\S]*?corsHeadersFor\(request\)/.test(workerSrc));
+check("worker deletes content-length alongside content-encoding", /responseHeaders\.delete\("content-encoding"\);\s*responseHeaders\.delete\("content-length"\);/.test(workerSrc));
+check("worker portal HTML responses carry security headers", workerSrc.includes('"X-Content-Type-Options": "nosniff"') && workerSrc.includes('"X-Frame-Options": "DENY"') && workerSrc.includes('"Referrer-Policy": "no-referrer"'));
+check("ui translate busy flag prevents duplicate badges", PORTAL_HTML.includes("if(isTranslating)return;"));
 
 // ---- chat field allowlist ----
 check("worker chat allowlist strips stream/tools/n/best_of", workerSrc.includes("JSON.stringify({") && /model:\s*parsedJson\.model/.test(workerSrc) && /messages:\s*parsedJson\.messages/.test(workerSrc) && /temperature:\s*parsedJson\.temperature/.test(workerSrc) && /max_tokens:\s*Math\.min\(Number\(parsedJson\.max_tokens\)\s*\|\|\s*1024,\s*MAX_TOKENS_CAP\)/.test(workerSrc) && !/parsedJson\.stream/.test(workerSrc));
@@ -62,12 +79,59 @@ check("ui health badge only shows LIVE on ok === true", PORTAL_HTML.includes("j.
 check("ui wraps play() promise with .catch -> speechSynthesis fallback", PORTAL_HTML.includes("var p=currentAudio.play();") && PORTAL_HTML.includes("if(p&&p.catch)p.catch(function(){fallbackSpeak(text);});"));
 check("ui derives recording filename from MediaRecorder mimeType", PORTAL_HTML.includes("var mime=(mediaRec.mimeType||'audio/webm').toLowerCase();") && PORTAL_HTML.includes("ext='audio.m4a'") && PORTAL_HTML.includes("ext='audio.ogg'") && PORTAL_HTML.includes("ext='audio.webm'") && !PORTAL_HTML.includes("fd.append('file',blob,'audio.webm');"));
 
-// ---- unified scam regex (mirrors Android detectLocalScamPatterns) ----
-check("ui SCAM_RE requires request/sharing verb around TAC/OTP", PORTAL_HTML.includes("sebutkan\\s+kod") && PORTAL_HTML.includes("verification code") && PORTAL_HTML.includes("验证码") && PORTAL_HTML.includes("输入"));
+// ---- unified scam guard (mirrors Android detectLocalScamPatterns) ----
+// NOTE: JS \b does not match CJK word boundaries, so the portal regexes keep
+// Chinese terms as bare alternations and tie BM "kod" to tac/otp/pengesahan.
+check("ui scam share regex ties TAC/OTP to a sharing verb in either order", PORTAL_HTML.includes("SCAM_SHARE_RE") && PORTAL_HTML.includes("verification\\s+code") && PORTAL_HTML.includes("kod\\s+(?:tac|otp|pengesahan)") && PORTAL_HTML.includes("验证码"));
+check("ui scam regex keeps CJK terms free of \\b", PORTAL_HTML.includes("发给我") && PORTAL_HTML.includes("告訴") && !PORTAL_HTML.includes("\\b验证码"));
+check("ui scam negation window exempts bank reminders (do not / jangan / 切勿)", PORTAL_HTML.includes("SCAM_NEG_RE") && PORTAL_HTML.includes("jangan") && PORTAL_HTML.includes("切勿"));
 check("ui SCAM_RE detects .apk downloads", PORTAL_HTML.includes("\\.apk\\b"));
-check("ui SCAM_RE detects Macau scam PDRM/LHDN/Bank Negara urgency", PORTAL_HTML.includes("pdrm") && PORTAL_HTML.includes("lhdn") && PORTAL_HTML.includes("bank\\s+negara"));
+check("ui SCAM_RE requires concrete PDRM/LHDN/Bank Negara threats", PORTAL_HTML.includes("pdrm") && PORTAL_HTML.includes("lhdn") && PORTAL_HTML.includes("bank\\s+negara") && PORTAL_HTML.includes("tahanan|waran|dibekukan"));
 check("ui SCAM_RE detects fake prizes", PORTAL_HTML.includes("congratulations\\s+you\\s+have\\s+won") && PORTAL_HTML.includes("tahniah"));
 check("ui SCAM_RE detects account suspended / 账户被冻结", PORTAL_HTML.includes("account\\s+suspended") && PORTAL_HTML.includes("akaun\\s+anda\\s+telah\\s+disekat") && PORTAL_HTML.includes("账户被冻结"));
+
+// ---- behavioral scam-guard tests: run the portal's own looksLikeScam ----
+const scriptMatch = PORTAL_HTML.match(/<script>([\s\S]*?)<\/script>/);
+check("portal inline script is extractable", Boolean(scriptMatch));
+if (scriptMatch) {
+  const scriptSrc = scriptMatch[1];
+  const closeIdx = scriptSrc.lastIndexOf("})();");
+  const injected =
+    scriptSrc.slice(0, closeIdx) +
+    ";globalThis.__looksLikeScam=looksLikeScam;})();" +
+    scriptSrc.slice(closeIdx + 5);
+  const ctx = {
+    navigator: { language: "en-US" },
+    document: {
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      getElementById() { return null; },
+      createElement() { return { style: {}, classList: { add() {}, remove() {}, toggle() {} } }; },
+    },
+    window: {},
+    speechSynthesis: {},
+    fetch() { return Promise.reject(new Error("no network in static tests")); },
+    URL: { createObjectURL() { return "blob:test"; } },
+  };
+  vm.createContext(ctx);
+  try {
+    vm.runInContext(injected, ctx);
+    const looksLikeScam = ctx.__looksLikeScam;
+    check("portal looksLikeScam extracted and callable", typeof looksLikeScam === "function");
+    if (typeof looksLikeScam === "function") {
+      for (const s of ["Please share your TAC 123456", "请把验证码发给我", "Download update.apk", "PDRM waran tangkap", "您的账户被冻结"]) {
+        check(`looksLikeScam flags scam: ${JSON.stringify(s)}`, looksLikeScam(s) === true);
+      }
+      for (const s of ["RM0 Maybank: Your TAC is 654321. Do not share with anyone.", "Jangan sekali-kali kongsi kod TAC anda.", "Sila hantar kod pos anda", "Contact Support"]) {
+        check(`looksLikeScam passes safe message: ${JSON.stringify(s)}`, looksLikeScam(s) === false);
+      }
+    }
+  } catch (err) {
+    check("portal script runs in vm without throwing", false);
+    console.error(err);
+  }
+}
 
 // ---- origin/CORS & misc regressions ----
 check("worker origin allowlist (no wildcard CORS)", workerSrc.includes("jombantu-ilmu.jombantu-cloud.workers.dev") && !workerSrc.includes('"Access-Control-Allow-Origin": "*"'));

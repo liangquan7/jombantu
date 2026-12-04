@@ -157,9 +157,9 @@ export const PORTAL_HTML = `<!DOCTYPE html>
 
       <details class="guide" open>
         <summary>📲 3-Step Android Install &amp; Accessibility Guide</summary>
-        <div class="step"><div class="stepnum">1</div><div><b>Download the APK</b><p>Tap <i>Download Android APK (v1.0)</i> above on your Android phone. If Chrome warns about the file, choose <i>Keep / Download anyway</i>.</p></div></div>
-        <div class="step"><div class="stepnum">2</div><div><b>Install &amp; Allow Restricted Settings</b><p>Open the downloaded <code>JomBantu-v1.0.apk</code> → tap <i>Settings</i> → enable <i>Allow from this source</i>. <b>Android 13+ tip:</b> if Install is blocked, go to <i>App Info → ⋮ (top-right) → Allow restricted settings</i> first, then install.</p></div></div>
-        <div class="step"><div class="stepnum">3</div><div><b>Open JomBantu &amp; Grant Permissions</b><p>Follow the in-app 3-step wizard: <i>Accessibility</i> (for screen reading), <i>Display over other apps</i> (for the red-box overlay), then pick your language — 中文 / BM / English. Practice safely in the built-in Sandbox before enabling anything!</p></div></div>
+        <div class="step"><div class="stepnum">1</div><div><b>Download <code>JomBantu-v1.0.apk</code></b><p>Tap <i>Download Android APK (v1.0)</i> above on your Android phone. If Chrome warns about the file, choose <i>Keep / Download anyway</i>.</p></div></div>
+        <div class="step"><div class="stepnum">2</div><div><b>Install the APK first</b><p>Open the downloaded <code>JomBantu-v1.0.apk</code> and tap <i>Settings → Allow from this source</i> when prompted. On Malaysian phones where Play Protect's Enhanced Fraud Protection blocks sideloading, installing via USB with <code>adb install JomBantu-v1.0.apk</code> works immediately without sideload blocks.</p></div></div>
+        <div class="step"><div class="stepnum">3</div><div><b>Open JomBantu → Setup tab</b><p>Follow the in-app <b>Setup</b> tab to grant <i>Microphone</i>, <i>Display over other apps</i> (red-box overlay), <i>Accessibility</i> (screen reading) and optional <i>Autofill</i>. <b>Android 13+ tip:</b> after installing, if Accessibility shows "Restricted setting", tap <i>App Info → ⋮ (top-right) → Allow restricted settings</i>, then return to enable Accessibility.</p></div></div>
       </details>
 
       <div class="features">
@@ -257,8 +257,8 @@ export const PORTAL_HTML = `<!DOCTYPE html>
                 <button id="sendBtn" title="Send">➤</button>
               </div>
               <div class="vault">
-                <h4>🔒 Offline Password Vault (WebCrypto demo)</h4>
-                <p class="sub">Same idea as the Android app, but in your browser: a password is generated and encrypted with <b>AES-256-GCM</b> right here — it never leaves this page.</p>
+                <h4>🔒 Offline Password Vault — Browser Demo Preview</h4>
+                <p class="sub">Browser demo preview — the Android APK uses a 128-word list + Android Keystore AES-256-GCM (hardware-backed, never leaves the device). Here, a password is generated and encrypted with <b>AES-256-GCM</b> in your browser.</p>
                 <div class="row"><input id="vaultPass" type="text" placeholder="Passphrase (e.g. my-grandson-2026)"><button id="vaultGen">Generate + Encrypt</button></div>
                 <div class="out" id="vaultOut"></div>
                 <div class="row"><button class="warn" id="vaultReveal" disabled>Decrypt &amp; Reveal</button><button id="vaultCopy" disabled>Copy</button></div>
@@ -293,7 +293,14 @@ export const PORTAL_HTML = `<!DOCTYPE html>
 <script>
 (function(){
 'use strict';
-var LANG='zh', MODE='fb';
+var LANG=(function(){ // match the visitor's browser language by default
+  try{
+    var l=(navigator.language||'en').toLowerCase();
+    if(l.indexOf('zh')===0)return 'zh';
+    if(l.indexOf('ms')===0||l.indexOf('id')===0)return 'bm';
+  }catch(e){}
+  return 'en';
+})(), MODE='fb';
 var fbSteps=null, fbStepIdx=-1, chatHistory=[], vaultCipher=null, vaultPass=null, currentAudio=null;
 
 var I18N={
@@ -486,12 +493,26 @@ function clearTranslations(){
   $('scamBanner').classList.remove('on');
 }
 // Unified with the Android app's scam patterns (IlmuApiClient.kt
-// detectLocalScamPatterns): TAC/OTP must be tied to a request/sharing verb,
-// plus .apk links, Macau-scam PDRM/LHDN/Bank Negara urgent threats, fake
-// prizes and account-suspended / 账户被冻结 threats.
-var SCAM_RE=/(?:\\b(?:tac|otp|verification code|验证码)\\b[^.]{0,40}\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal|输入|告诉|提供)\\b|\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal|输入|告诉|提供)\\b[^.]{0,40}\\b(?:tac|otp|verification code|验证码)\\b|sebutkan\\s+kod|sila\\s+berikan\\s+kod|\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}\\b(?:urgent|segera|sekarang|24\\s*jam|terakhir|akhir|立即|马上)\\b|tahniah!?\\s+anda|congratulations\\s+you\\s+have\\s+won|anda\\s+telah\\s+menang|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended)/i;
-function looksLikeScam(text){return SCAM_RE.test(text||'');}
+// detectLocalScamPatterns). NOTE: JS \\b does NOT match between CJK and
+// non-CJK characters, so Chinese terms are plain alternations with no \\b.
+// Regex literals (not new RegExp(string)) avoid double-escaping \\b inside the template.
+var SCAM_SHARE_RE=/(?:(?:\\b(?:tac|otp|verification\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码)[^.]{0,40}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)|(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)[^.]{0,40}(?:\\b(?:tac|otp|verification\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码))/i;
+// .apk links, Macau-scam PDRM/LHDN/Bank Negara concrete threats, fake prizes
+// and account-suspended / 账户被冻结 threats.
+var SCAM_RE=/\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}(?:\\b(?:arrest|warrant|freeze|frozen|transfer|tahanan|waran|dibekukan)\\b|冻结|通缉|转账)|tahniah!?\\s+anda|congratulations\\s+you\\s+have\\s+won|anda\\s+telah\\s+menang|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended/i;
+// A negation shortly before the sharing verb ("Do not share", "Jangan
+// kongsi", "切勿告诉") marks a legitimate bank reminder, not a scam.
+var SCAM_NEG_RE=/(?:do\\s+not|don['’]t|never|jangan|切勿|不要|请勿)[\\s\\S]{0,28}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)/i;
+function looksLikeScam(text){
+  text=String(text||'');
+  if(SCAM_RE.test(text))return true;
+  if(!SCAM_SHARE_RE.test(text))return false;
+  return !SCAM_NEG_RE.test(text);
+}
+var isTranslating=false;
 function translateScreen(){
+  if(isTranslating)return; // rapid re-clicks must not duplicate badges
+  isTranslating=true;
   clearTranslations();
   var lines=[].slice.call(document.querySelectorAll('#page-notice .ln'));
   $('noticeStatus').textContent='⏳ '+t('translating');
@@ -511,7 +532,8 @@ function translateScreen(){
       });
       $('noticeStatus').textContent='✅ '+t('translateDone');
     })
-    .catch(function(err){$('noticeStatus').textContent='⚠️ Translation failed: '+err.message;});
+    .catch(function(err){$('noticeStatus').textContent='⚠️ Translation failed: '+err.message;})
+    .then(function(){isTranslating=false;});
   scamGuard();
 }
 function scamGuard(){
@@ -622,7 +644,7 @@ function vaultGenerate(){
       vaultCipher={salt:b64(salt),iv:b64(iv),ct:b64(ct)}; vaultPass=plain;
       $('vaultOut').classList.add('on');
       $('vaultOut').textContent='Plain password (just generated): '+plain+
-        ' | AES-256-GCM ciphertext (only this ever leaves memory): '+vaultCipher.ct;
+        ' | AES-256-GCM ciphertext: '+vaultCipher.ct;
       $('vaultReveal').disabled=false; $('vaultCopy').disabled=false;
     })
     .catch(function(err){$('vaultOut').classList.add('on');$('vaultOut').textContent='⚠️ '+err;});
