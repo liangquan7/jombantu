@@ -218,7 +218,16 @@ data class AppStrings(
     val bankingAssistDialogTitle: String,
     val bankingAssistDialogBody: String,
     val bankingAssistConfirm: String,
-    val bankingAssistCancel: String
+    val bankingAssistCancel: String,
+    // --- Voice picker (Setup) ---
+    val voicePickerTitle: String,
+    val voicePickerDesc: String,
+    val voiceGentleFemale: String,
+    val voiceBrightFemale: String,
+    val voiceWarmFemale: String,
+    val voiceCalmMale: String,
+    val voicePreviewButton: String,
+    val voicePreviewSample: String
 )
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {
@@ -377,7 +386,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bankingAssistDialogTitle = "开启金融/电子钱包脱敏指导？",
         bankingAssistDialogBody = "开启后，JomBantu 可在 Touch 'n Go、银行等应用里帮您找按钮和翻译菜单，但始终强制执行 4 项安全底线：\n\n1. 自动隐藏余额(RM)、手机号、邮箱、身份证、验证码与长账号，仅上传按钮文字。\n2. 您在输入框打的字绝不上传。\n3. 金融应用内永远禁止截图。\n4. 遇到密码框、6位 PIN 或 Secure2u 确认页仍 100% 立即暂停。\n\n您随时可在此关闭。",
         bankingAssistConfirm = "同意并开启",
-        bankingAssistCancel = "保持严格屏蔽"
+        bankingAssistCancel = "保持严格屏蔽",
+        voicePickerTitle = "语音声音选择",
+        voicePickerDesc = "选择朗读和指导时使用的声音，默认已设为温柔女声",
+        voiceGentleFemale = "温柔女声",
+        voiceBrightFemale = "清甜女声",
+        voiceWarmFemale = "亲切女声",
+        voiceCalmMale = "沉稳男声",
+        voicePreviewButton = "🔊 试听当前声音",
+        voicePreviewSample = "您好，我是贴心助手，我会一步一步陪您轻松操作手机。"
     )
 
     AppLanguage.BM -> AppStrings(
@@ -535,7 +552,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bankingAssistDialogTitle = "Aktifkan Bantuan Terlindung e-Dompet?",
         bankingAssistDialogBody = "JomBantu boleh membantu mencari butang dalam Touch 'n Go atau aplikasi bank dengan 4 perlindungan wajib:\n\n1. Baki (RM), nombor telefon, e-mel, IC, TAC & nombor akaun ditapis automatik pada peranti.\n2. Teks yang anda taip tidak pernah dihantar.\n3. Tiada tangkapan skrin dibenarkan dalam aplikasi kewangan.\n4. Skrin kata laluan, PIN 6 digit & Secure2u kekal 100% disekat.\n\nAnda boleh matikan bila-bila masa.",
         bankingAssistConfirm = "Setuju & Aktifkan",
-        bankingAssistCancel = "Kekal Sekatan Ketat"
+        bankingAssistCancel = "Kekal Sekatan Ketat",
+        voicePickerTitle = "Pilihan Suara Pembantu",
+        voicePickerDesc = "Pilih suara untuk panduan dan bacaan skrin (lalai: wanita lembut)",
+        voiceGentleFemale = "Wanita Lembut",
+        voiceBrightFemale = "Wanita Cerah",
+        voiceWarmFemale = "Wanita Mesra",
+        voiceCalmMale = "Lelaki Tenang",
+        voicePreviewButton = "🔊 Uji Suara",
+        voicePreviewSample = "Helo, saya JomBantu. Saya sedia membantu anda langkah demi langkah."
     )
 
     AppLanguage.EN -> AppStrings(
@@ -693,6 +718,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         bankingAssistDialogTitle = "Enable Redacted Banking Assist?",
         bankingAssistDialogBody = "JomBantu can guide you through buttons in Touch 'n Go and banking apps with 4 permanent guardrails:\n\n1. Balances (RM), phone numbers, emails, NRIC, TAC & account numbers are masked on-device.\n2. Typed input fields are never uploaded.\n3. Zero screenshots are ever taken in financial apps.\n4. Password fields, 6-digit PIN & Secure2u screens remain 100% blocked.\n\nYou can turn this off anytime.",
         bankingAssistConfirm = "Agree & Enable",
-        bankingAssistCancel = "Keep Strict Block"
+        bankingAssistCancel = "Keep Strict Block",
+        voicePickerTitle = "Assistant Voice",
+        voicePickerDesc = "Choose the voice used for guidance and read-aloud (default: gentle female)",
+        voiceGentleFemale = "Gentle Female",
+        voiceBrightFemale = "Bright Female",
+        voiceWarmFemale = "Warm Female",
+        voiceCalmMale = "Calm Male",
+        voicePreviewButton = "🔊 Preview Voice",
+        voicePreviewSample = "Hello, I am JomBantu. I am here to guide you step by step."
     )
 }

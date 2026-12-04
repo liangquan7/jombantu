@@ -144,6 +144,17 @@ class GuidanceController(
         voiceHelper.cancelRecording()
         earlyFinishVoiceRequested = false
 
+        // Kill any running guidance session BEFORE recording so an old red
+        // highlight box can never pop back up mid-recording of a new command.
+        sessionToken.incrementAndGet()
+        loopJob?.cancel()
+        loopJob = null
+        activePlanJob?.cancel()
+        activePlanJob = null
+        activeGoal = null
+        lastHighlightRect = null
+        lastHighlightLabel = null
+
         val strings = currentStrings()
         voiceHelper.stopSpeaking()
         overlay.clearHighlight()
@@ -161,9 +172,11 @@ class GuidanceController(
             }
             // Give seniors up to 15 seconds to speak comfortably, with gentle auto-stop
             // after 2.2s of silence once speech is detected (or tap red bubble anytime).
+            // 600 detects real speech (quieter voices); 1000 ends the recording.
             val maxRecordMs = 15_000L
             val silenceStopMs = 2_200L
-            val speechAmpThreshold = 1200
+            val speechAmpThreshold = 1000
+            val peakAmpThreshold = 600
             val startedAt = System.currentTimeMillis()
             var speechDetected = false
             var lastSpeechAt = startedAt
@@ -173,8 +186,10 @@ class GuidanceController(
                 if (elapsed >= maxRecordMs) break
 
                 val amp = voiceHelper.currentMaxAmplitude()
-                if (amp >= speechAmpThreshold) {
+                if (amp >= peakAmpThreshold) {
                     speechDetected = true
+                }
+                if (amp >= speechAmpThreshold) {
                     lastSpeechAt = now
                 }
                 if (speechDetected && elapsed >= 2200L && (now - lastSpeechAt) >= silenceStopMs) {
@@ -189,19 +204,44 @@ class GuidanceController(
                 )
                 delay(250)
             }
+            if (!speechDetected) {
+                // User never spoke: skip uploading silent audio to ASR entirely.
+                voiceHelper.cancelRecording()
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
+                val noVoiceText = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "未检测到您的声音，请点击悬浮球后再说出完整指令（例如：帮我缴电费、翻译页面）"
+                    AppLanguage.BM -> "Tiada suara dikesan. Tekan butang lagi dan sebut arahan penuh anda (contoh: bantu saya bayar bil)."
+                    AppLanguage.EN -> "No voice detected. Tap the bubble again and say your full request (e.g., help me pay my bill)."
+                }
+                overlay.showBanner(BannerKind.INSTRUCTION, noVoiceText)
+                speak(noVoiceText)
+                return@launch
+            }
             overlay.updateBubbleState(BubbleVisualState.THINKING)
             overlay.showBanner(BannerKind.INSTRUCTION, "⏳ ${strings.assistantThinking}", isLoading = true)
             val spoken = voiceHelper.stopRecordingAndTranscribe()
             if (spoken.isNullOrBlank()) {
                 overlay.updateBubbleState(BubbleVisualState.IDLE)
-                overlay.clearBanner()
+                overlay.showBanner(BannerKind.INSTRUCTION, strings.guidanceVoiceNotHeard)
                 speak(strings.guidanceVoiceNotHeard)
-            } else {
-                // Reassuring immediate feedback: the senior knows they were heard
-                // before the model starts looking at the screen.
-                overlay.showBanner(BannerKind.INSTRUCTION, heardFeedback(spoken), isLoading = true)
-                startGuidance(spoken)
+                return@launch
             }
+            if (VoiceHelper.isLikelySilenceOrIncomplete(spoken)) {
+                // ASR hallucination / bare greeting: never launch a bogus session.
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
+                val incompleteText = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "未收到完整指令（刚才听到：「$spoken」）。请再说一次您想做什么，例如「帮我缴电费」或「翻译屏幕」。"
+                    AppLanguage.BM -> "Arahan belum lengkap (didengar: \"$spoken\"). Sila sebut semula apa yang anda mahu buat, contohnya \"bantu saya bayar bil\"."
+                    AppLanguage.EN -> "That doesn't sound like a complete instruction (heard: \"$spoken\"). Please say what you'd like to do, e.g. \"help me pay my bill\"."
+                }
+                overlay.showBanner(BannerKind.INSTRUCTION, incompleteText)
+                speak(incompleteText)
+                return@launch
+            }
+            // Reassuring immediate feedback: the senior knows they were heard
+            // before the model starts looking at the screen.
+            overlay.showBanner(BannerKind.INSTRUCTION, heardFeedback(spoken), isLoading = true)
+            startGuidance(spoken)
         }
     }
 

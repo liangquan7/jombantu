@@ -631,13 +631,18 @@ class FloatingOverlayService : Service() {
         topCardText = text
         topCardHasContent = true
 
-        (card.background as? GradientDrawable)?.setColor(
-            when (kind) {
-                BannerKind.PRIVACY -> 0xF51E3A8A.toInt()
-                BannerKind.SCAM -> 0xF5B91C1C.toInt()
-                else -> 0xF50D5C56.toInt()
-            }
-        )
+        (card.background as? GradientDrawable)?.apply {
+            // ~80% opacity: white text stays crisp while screen content faintly
+            // shows through; the 1.5dp translucent edge keeps the card readable.
+            setColor(
+                when (kind) {
+                    BannerKind.PRIVACY -> 0xCC1E3A8A.toInt()
+                    BannerKind.SCAM -> 0xCCB91C1C.toInt()
+                    else -> 0xCC0D5C56.toInt()
+                }
+            )
+            setStroke((1.5f * density).toInt(), 0x55FFFFFF)
+        }
         topCardTextView?.text = text
         topCardActionBar?.visibility =
             if (isLoading) View.GONE else View.VISIBLE

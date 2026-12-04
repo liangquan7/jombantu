@@ -33,6 +33,21 @@ class VoiceHelper private constructor(private val context: Context) {
         private const val TTS_CACHE_MAX_PHRASE_LEN = 60
         private const val TTS_CACHE_MAX_FILES = 25
 
+        // Whisper/ASR silence hallucinations (normalized: lowercase, punctuation
+        // and spaces stripped) that must never launch a guidance session.
+        private val SILENCE_HALLUCINATIONS = setOf(
+            "谢谢观看", "感谢观看", "谢谢收看", "感谢收看", "请不吝点赞", "欢迎订阅", "订阅频道",
+            "字幕由", "字幕", "thankyou", "thanks", "thankyouforwatching", "thanksforwatching",
+            "subtitles", "terimakasih", "terimakasihkeranamenonton", "you", "bye", "goodbye",
+            "okay", "ok", "music", "applause"
+        )
+
+        // Pure greetings / fillers / interjections with no actionable task.
+        private val FILLERS = setOf(
+            "嗯", "啊", "哦", "呃", "喂", "哈", "哈哈", "你好", "您好", "嗨",
+            "hello", "hi", "hey", "halo", "helo", "test", "testing", "测试"
+        )
+
         @Volatile
         private var instance: VoiceHelper? = null
 
@@ -40,6 +55,24 @@ class VoiceHelper private constructor(private val context: Context) {
             instance ?: synchronized(this) {
                 instance ?: VoiceHelper(context.applicationContext).also { instance = it }
             }
+
+        private fun normalizeForSilenceMatch(text: String): String =
+            text.lowercase().filter { it.isLetterOrDigit() }
+
+        /**
+         * True when a transcript must NOT start a guidance session: blank, a
+         * known ASR silence hallucination, a bare greeting/filler, or too short
+         * to carry a real command. Valid short commands ("翻译", "pay TNB bill",
+         * "帮我缴电费", "bayar bil") return false.
+         */
+        fun isLikelySilenceOrIncomplete(text: String): Boolean {
+            val normalized = normalizeForSilenceMatch(text)
+            if (normalized.isEmpty()) return true
+            if (normalized in SILENCE_HALLUCINATIONS) return true
+            if (normalized in FILLERS) return true
+            val hasCjk = normalized.any { it.code in 0x4E00..0x9FFF }
+            return if (hasCjk) normalized.length < 2 else normalized.length < 4
+        }
     }
 
     interface SpeechListener {
@@ -104,6 +137,37 @@ class VoiceHelper private constructor(private val context: Context) {
 
     fun prepareForLanguage(language: AppLanguage) {
         applyTtsLanguage()
+    }
+
+    /**
+     * When the offline fallback speaks, try to honor the gender implied by the
+     * selected ILMU voice id ("onyx" is male, everything else is female) by
+     * picking a matching-locale Android TTS voice whose name hints at the right
+     * gender. Falls back to the plain locale voice when nothing matches.
+     */
+    private fun applyPreferredAndroidTtsVoice() {
+        val tts = androidTts ?: return
+        runCatching {
+            val voiceId = selectedTtsVoiceId()
+            val preferFemale = voiceId != "onyx"
+            val targetLocale = ttsLocaleFor(LanguageManager.language.value)
+            val voices = tts.voices ?: return
+            val localeMatch = voices.filter { it.locale.language == targetLocale.language }
+            val candidates = localeMatch.ifEmpty { voices }
+            val femaleHints = listOf("female", "woman", "f1", "f2", "zhi_female", "zh_female")
+            val maleHints = listOf("male", "man", "m1", "m2", "zhi_male", "zh_male")
+            val wanted = if (preferFemale) femaleHints else maleHints
+            val pick = candidates.firstOrNull { v ->
+                val name = v.name.lowercase()
+                wanted.any { name.contains(it) }
+            }
+            if (pick != null) {
+                val result = tts.setVoice(pick)
+                if (result == TextToSpeech.SUCCESS) return
+            }
+            // Clean fallback: restore the plain locale voice.
+            applyTtsLanguage()
+        }
     }
 
     fun isCurrentlyRecording(): Boolean = isRecording.get()
@@ -275,10 +339,16 @@ class VoiceHelper private constructor(private val context: Context) {
 
     private fun ttsCacheDir(): File = File(context.cacheDir, "tts_cache").apply { mkdirs() }
 
-    /** SHA-256 of "<language>:<text>" — stable cache key per phrase+language. */
+    /** Currently selected ILMU voice, so a Settings voice switch busts the MP3 cache. */
+    private fun selectedTtsVoiceId(): String =
+        context.getSharedPreferences("jombantu_prefs", Context.MODE_PRIVATE)
+            .getString("tts_voice_id", "nova") ?: "nova"
+
+    /** SHA-256 of "<voiceId>:<language>:<text>" — cache key per phrase+voice+language. */
     private fun ttsCacheKey(language: AppLanguage, text: String): String {
+        val voiceId = selectedTtsVoiceId()
         val digest = MessageDigest.getInstance("SHA-256")
-            .digest("${language.name}:$text".toByteArray(Charsets.UTF_8))
+            .digest("$voiceId:${language.name}:$text".toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
 
@@ -313,6 +383,7 @@ class VoiceHelper private constructor(private val context: Context) {
             return
         }
         applyTtsLanguage()
+        applyPreferredAndroidTtsVoice()
         val tts = androidTts ?: return
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {

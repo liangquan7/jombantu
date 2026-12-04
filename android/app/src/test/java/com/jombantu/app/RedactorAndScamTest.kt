@@ -3,6 +3,7 @@ package com.jombantu.app
 import com.jombantu.app.accessibility.Redactor
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.ui.i18n.AppLanguage
+import com.jombantu.app.voice.VoiceHelper
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -115,5 +116,24 @@ class RedactorAndScamTest {
                 AppLanguage.EN
             )
         )
+    }
+
+    @Test
+    fun voiceSilenceAndHallucinationFilterRejectsNoiseAndAcceptsRealTasks() {
+        // Noise: blank, ASR silence hallucinations, fillers, too-short input.
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete(""))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("   "))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("谢谢观看"))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("Thank you for watching."))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("嗯"))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("你好"))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("a"))
+        assertTrue(VoiceHelper.isLikelySilenceOrIncomplete("ok"))
+
+        // Real tasks must pass through and start guidance.
+        assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("帮我缴 TNB 电费"))
+        assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("翻译"))
+        assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("pay my electricity bill"))
+        assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("bantu saya bayar bil"))
     }
 }

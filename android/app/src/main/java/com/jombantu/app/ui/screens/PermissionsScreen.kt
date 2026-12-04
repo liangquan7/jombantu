@@ -7,6 +7,8 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -43,14 +45,21 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.compose.runtime.collectAsState
 import com.jombantu.app.accessibility.ElderAccessibilityService
+import com.jombantu.app.api.AssistantVoice
+import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.ui.i18n.AppStrings
+import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.ui.components.SeniorButton
+import com.jombantu.app.voice.VoiceHelper
+import kotlinx.coroutines.launch
 
 @Composable
 fun PermissionsScreen(strings: AppStrings) {
@@ -198,6 +207,8 @@ fun PermissionsScreen(strings: AppStrings) {
             }
         )
 
+        VoicePickerCard(strings = strings)
+
         PrivacyShieldSettingsCard(
             strings = strings,
             enabled = bankingAssistEnabled,
@@ -256,6 +267,99 @@ private fun isJomBantuTheAutofillProvider(context: android.content.Context): Boo
     val manager = context.getSystemService(android.view.autofill.AutofillManager::class.java)
         ?: return false
     return manager.hasEnabledAutofillServices()
+}
+
+@Composable
+private fun VoicePickerCard(strings: AppStrings) {
+    val context = LocalContext.current
+    var selectedVoiceId by remember { mutableStateOf(IlmuApiClient.getSelectedVoiceId(context)) }
+    val scope = rememberCoroutineScope()
+
+    // App-wide singleton (private constructor, factory only): never call shutdown()
+    // here — just stop any preview speech when leaving the screen.
+    val voiceHelper = remember { VoiceHelper.get(context) }
+    DisposableEffect(Unit) {
+        onDispose { voiceHelper.stopSpeaking() }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Mic,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+                Spacer(Modifier.padding(8.dp))
+                Text(
+                    strings.voicePickerTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(strings.voicePickerDesc, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(12.dp))
+
+            val options = listOf(
+                AssistantVoice.GENTLE_FEMALE to strings.voiceGentleFemale,
+                AssistantVoice.BRIGHT_FEMALE to strings.voiceBrightFemale,
+                AssistantVoice.WARM_FEMALE to strings.voiceWarmFemale,
+                AssistantVoice.CALM_MALE to strings.voiceCalmMale
+            )
+
+            options.chunked(2).forEach { rowOptions ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowOptions.forEach { (voice, label) ->
+                        val isSelected = voice.apiId == selectedVoiceId
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    IlmuApiClient.setSelectedVoiceId(context, voice.apiId)
+                                    selectedVoiceId = voice.apiId
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surface,
+                            border = if (isSelected) null
+                            else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            contentColor = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurface
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 14.dp, horizontal = 8.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            SeniorButton(
+                text = strings.voicePreviewButton,
+                onClick = {
+                    scope.launch {
+                        voiceHelper.speak(strings.voicePreviewSample, LanguageManager.language.value)
+                    }
+                },
+                containerColor = MaterialTheme.colorScheme.secondary,
+                contentColor = MaterialTheme.colorScheme.onSecondary
+            )
+        }
+    }
 }
 
 @Composable

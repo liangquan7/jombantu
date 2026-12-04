@@ -35,12 +35,21 @@ import java.util.concurrent.TimeUnit
  * Settings overrides (proxy URL / custom key) live in SharedPreferences and take priority
  * over BuildConfig values baked in from local.properties.
  */
+enum class AssistantVoice(val apiId: String, val isFemale: Boolean) {
+    GENTLE_FEMALE("nova", true),
+    BRIGHT_FEMALE("shimmer", true),
+    WARM_FEMALE("coral", true),
+    CALM_MALE("onyx", false)
+}
+
 class IlmuApiClient private constructor(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "jombantu_prefs"
+        private const val PREFS_APP_SETTINGS = "jombantu_prefs"
         private const val KEY_BASE_URL = "api_base_url"
         private const val KEY_API_KEY = "api_api_key"
+        private const val KEY_TTS_VOICE = "tts_voice_id"
 
         private const val MODEL_CHAT = "ilmu-glm-5.3"
         private const val MODEL_FLASH = "ilmu-glm-5.3-flash"
@@ -48,7 +57,7 @@ class IlmuApiClient private constructor(context: Context) {
         private const val MODEL_VISION = "ilmu-vision-v1.3"
         private const val MODEL_ASR = "ilmu-asr-v4.2"
         private const val MODEL_TTS = "ilmu-tts-v2.1"
-        private const val TTS_VOICE = "alloy"
+        private const val TTS_VOICE = "nova"
 
         private const val TAG = "IlmuApiClient"
 
@@ -59,6 +68,27 @@ class IlmuApiClient private constructor(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: IlmuApiClient(context.applicationContext).also { instance = it }
             }
+
+        fun getSelectedVoiceId(context: Context): String {
+            val stored = context.applicationContext
+                .getSharedPreferences(PREFS_APP_SETTINGS, Context.MODE_PRIVATE)
+                .getString(KEY_TTS_VOICE, TTS_VOICE)
+                ?: TTS_VOICE
+            val validIds = AssistantVoice.entries.map { it.apiId }
+            return if (stored in validIds) stored else TTS_VOICE
+        }
+
+        fun setSelectedVoiceId(context: Context, voiceId: String) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_APP_SETTINGS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_TTS_VOICE, voiceId)
+                .apply()
+        }
+
+        fun getSelectedVoice(context: Context): AssistantVoice =
+            AssistantVoice.entries.firstOrNull { it.apiId == getSelectedVoiceId(context) }
+                ?: AssistantVoice.GENTLE_FEMALE
 
         /**
          * Noise filter for screen translation: skips blank text, single
@@ -344,10 +374,13 @@ class IlmuApiClient private constructor(context: Context) {
     ): String = withContext(Dispatchers.IO) {
         bearerToken()
         val systemPrompt = """
-            You are JomBantu (贴心助手), a warm, patient and respectful phone assistant for
-            middle-aged and elderly Malaysians. You speak ${language.aiLanguageName} naturally
+            You are JomBantu (贴心助手), a warm, patient, polite smartphone assistant for
+            Malaysian users of all ages. You speak ${language.aiLanguageName} naturally
             and understand Manglish/Rojak. Keep answers SHORT (3 sentences or less), concrete,
-            and encouraging — like a kind grandchild guiding a beloved grandparent.
+            and encouraging.
+            Always address the user politely as '您' (Chinese), 'anda' (Malay), or 'you' (English).
+            NEVER call the user '阿公', '阿嬷', '爷爷', '奶奶', 'Uncle', 'Auntie', 'Pakcik', or 'Makcik',
+            and do NOT assume the user's age or family role.
             If the user asks how to DO something on their phone (post on Facebook, send WhatsApp,
             top up e-wallet and so on), acknowledge warmly and say you can guide them step by step
             on the screen when they use the Guide Me button. Never ask for passwords, TAC or OTP codes.
@@ -386,7 +419,8 @@ class IlmuApiClient private constructor(context: Context) {
         }
 
         val systemPrompt = """
-            You are the screen-guidance engine of an Android accessibility app for elderly users.
+            You are the screen-guidance engine of JomBantu (贴心助手), a warm, patient, polite
+            smartphone assistant for Malaysian users of all ages.
             You receive a numbered list of UI elements on the current screen and the user's goal.
             Reply with ONLY a JSON object, no prose, no markdown fences, in this exact schema:
             {
@@ -402,7 +436,12 @@ class IlmuApiClient private constructor(context: Context) {
             - If text nodes are insufficient to decide (icon-only screen), return NEED_VISION.
             - If a password field is focused or the screen belongs to a banking app, return PRIVACY_PAUSED.
             - Never invent node ids that are not in the list.
-            - spoken_instruction must be simple, patient, and respectful for a senior.
+            - spoken_instruction must be simple, patient, and respectful.
+            - Always address the user politely as '您' (Chinese), 'anda' (Malay), or 'you' (English).
+              NEVER call the user '阿公', '阿嬷', '爷爷', '奶奶', 'Uncle', 'Auntie', 'Pakcik', or 'Makcik',
+              and do NOT assume the user's age or family role.
+            - The user's goal comes from Malaysian voice recognition, so understand minor phonetic
+              typos naturally (e.g., 'dnp'/'D&B' means 'TNB' electricity bill, 'tng' means Touch 'n Go).
         """.trimIndent()
 
         val userPrompt = buildString {
@@ -464,7 +503,8 @@ class IlmuApiClient private constructor(context: Context) {
     ): GuidanceStepResult = withContext(Dispatchers.IO) {
         bearerToken()
         val systemPrompt = """
-            You are the visual screen-guidance engine of an Android app for elderly users.
+            You are the visual screen-guidance engine of JomBantu (贴心助手), a warm, patient,
+            polite smartphone assistant for Malaysian users of all ages.
             You receive a screenshot of the current phone screen and the user's goal.
             Reply with ONLY a JSON object, no prose, no markdown fences, in this exact schema:
             {
@@ -480,6 +520,11 @@ class IlmuApiClient private constructor(context: Context) {
             - If the goal appears completed, return status DONE with box null.
             - If the screen shows a password field or a banking app, return PRIVACY_PAUSED.
             - Never ask for sensitive data. Keep instructions simple and patient.
+            - Always address the user politely as '您' (Chinese), 'anda' (Malay), or 'you' (English).
+              NEVER call the user '阿公', '阿嬷', '爷爷', '奶奶', 'Uncle', 'Auntie', 'Pakcik', or 'Makcik',
+              and do NOT assume the user's age or family role.
+            - The user's goal comes from Malaysian voice recognition, so understand minor phonetic
+              typos naturally (e.g., 'dnp'/'D&B' means 'TNB' electricity bill, 'tng' means Touch 'n Go).
         """.trimIndent()
 
         val userContent = JSONObject()
@@ -587,7 +632,8 @@ class IlmuApiClient private constructor(context: Context) {
             }
 
             val systemPrompt = """
-                You are the batch screen translator of an Android app for elderly Malaysians.
+                You are the batch screen translator of JomBantu (贴心助手), a warm, patient, polite
+                smartphone assistant for Malaysian users of all ages.
                 Translate each text into $targetName. Reply with ONLY a JSON object, no markdown:
                 {"translations": [{"id": <same id>, "text": "<translation>"}]}
                 Keep translations natural and short. Preserve numbers, names and currency exactly.
@@ -664,7 +710,7 @@ class IlmuApiClient private constructor(context: Context) {
     }
 
     /**
-     * Explains what the current screen is showing in warm, simple language for an elderly user.
+     * Explains what the current screen is showing in warm, simple language.
      * Returns Pair(explanationText, optionalScamWarning).
      */
     suspend fun explainScreen(
@@ -674,12 +720,16 @@ class IlmuApiClient private constructor(context: Context) {
         bearerToken()
         val texts = nodes.mapNotNull { it.visibleText.takeIf { t -> t.isNotBlank() } }.distinct().take(60)
         val systemPrompt = """
-            You are JomBantu (贴心助手), a warm, patient phone companion for elderly Malaysians.
+            You are JomBantu (贴心助手), a warm, patient, polite smartphone assistant for
+            Malaysian users of all ages.
             Explain clearly in ${language.aiLanguageName} what the current phone screen is showing
             and what the main buttons or information mean.
             Keep it concise (2 to 4 short, easy-to-understand sentences, no markdown, no bullet symbols).
             Do NOT say "Done! You did it!" or act like a multi-step tutorial finished.
-            Just explain the screen directly like a helpful family member.
+            Just explain the screen directly.
+            Always address the user politely as '您' (Chinese), 'anda' (Malay), or 'you' (English).
+            NEVER call the user '阿公', '阿嬷', '爷爷', '奶奶', 'Uncle', 'Auntie', 'Pakcik', or 'Makcik',
+            and do NOT assume the user's age or family role.
         """.trimIndent()
         val userPrompt = "TEXT ON CURRENT SCREEN:\n" + texts.joinToString("\n")
         val body = chatRequestBody(MODEL_FLASH, listOf("system" to systemPrompt, "user" to userPrompt))
@@ -695,10 +745,14 @@ class IlmuApiClient private constructor(context: Context) {
     ): Pair<String, String?> = withContext(Dispatchers.IO) {
         bearerToken()
         val systemPrompt = """
-            You are JomBantu (贴心助手), a warm, patient phone companion for elderly Malaysians.
+            You are JomBantu (贴心助手), a warm, patient, polite smartphone assistant for
+            Malaysian users of all ages.
             Look at this phone screenshot and explain clearly in ${language.aiLanguageName}
             what is on the screen and what the main options mean in 2 to 4 short, simple sentences.
             No markdown or bullet points. Do NOT say "Done! You did it!".
+            Always address the user politely as '您' (Chinese), 'anda' (Malay), or 'you' (English).
+            NEVER call the user '阿公', '阿嬷', '爷爷', '奶奶', 'Uncle', 'Auntie', 'Pakcik', or 'Makcik',
+            and do NOT assume the user's age or family role.
         """.trimIndent()
         val userContent = JSONObject().put("type", "text").put("text", "Please explain this screen simply.")
         val imageContent = JSONObject()
@@ -752,12 +806,15 @@ class IlmuApiClient private constructor(context: Context) {
         JSONObject(raw).optString("text", "")
     }
 
-    suspend fun synthesizeSpeech(text: String): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun synthesizeSpeech(
+        text: String,
+        voice: String = getSelectedVoiceId(appContext)
+    ): ByteArray = withContext(Dispatchers.IO) {
         bearerToken()
         val body = JSONObject()
             .put("model", MODEL_TTS)
             .put("input", text)
-            .put("voice", TTS_VOICE)
+            .put("voice", voice)
             .toString()
         val bytes = postJsonBytes("/audio/speech", body, ttsHttpClient)
         if (looksLikeJsonError(bytes)) {
