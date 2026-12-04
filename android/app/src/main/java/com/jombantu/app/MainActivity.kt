@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jombantu.app.api.IlmuApiClient
+import com.jombantu.app.BuildConfig
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.ui.i18n.stringsFor
@@ -101,6 +102,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         vaultAutoLockHandler.removeCallbacks(vaultAutoLockRunnable)
+        // Pressing Back to exit must lock immediately — otherwise cancelling
+        // the 60s timer would leave the vault unlocked indefinitely.
+        if (isFinishing) {
+            KeystoreVaultRepository.get(applicationContext).lock()
+        }
         super.onDestroy()
     }
 
@@ -209,12 +215,16 @@ fun JomBantuApp(
                             LanguageManager.setLanguage(it)
                         }
                     )
-                    IconButton(onClick = { showSettingsDialog = true }) {
-                        Icon(
-                            Icons.Filled.Tune,
-                            contentDescription = strings.settings,
-                            tint = Color.White
-                        )
+                    // Debug builds only: seniors on Release builds must not be
+                    // tricked by scammers into repointing the API proxy URL.
+                    if (BuildConfig.DEBUG) {
+                        IconButton(onClick = { showSettingsDialog = true }) {
+                            Icon(
+                                Icons.Filled.Tune,
+                                contentDescription = strings.settings,
+                                tint = Color.White
+                            )
+                        }
                     }
                 }
             }
@@ -322,22 +332,31 @@ private fun FirstLaunchPrivacyConsentDialog() {
         AppLanguage.ZH -> Triple(
             "隐私保护说明",
             "欢迎使用贴心助手 JomBantu！\n\n" +
-                "1️⃣ 当您点击「帮助 / 翻译」时，屏幕上经过脱敏的文字（绝不包含密码、银行应用内容或您输入的文字框）会发送到 YTL ILMU 云端进行 AI 分析。\n" +
-                "2️⃣ 密码箱 100% 只保存在这台手机上，绝不上传任何服务器。",
+                "1️⃣ 屏幕文字：当您主动点击「帮助 / 翻译 / 讲解」时，经过脱敏的屏幕文字才会发送到 YTL ILMU 云端进行 AI 分析。绝不包含密码、您正在输入的文字框，以及预设拦截的银行 / 电子钱包应用；非银行应用的聊天文字也只会在您主动点击时才发送。\n" +
+                "2️⃣ 语音：当您点击语音按钮时，您的语音会暂时发送到 YTL ILMU 语音识别（ASR）进行转文字。\n" +
+                "3️⃣ 截图备用：仅当屏幕文字树无法读取时才会使用截图；银行 / 电子钱包应用一律不截图，且状态栏与顶部通知区域会被裁剪掉。\n" +
+                "4️⃣ 密码箱 100% 只保存在这台手机上，绝不上传任何服务器（朗读密码也仅用离线语音）。\n\n" +
+                "您可以随时在「设置」页查看或撤回此同意。",
             "我明白了，开始使用"
         )
         AppLanguage.BM -> Triple(
             "Penjelasan Privasi",
             "Selamat datang ke JomBantu!\n\n" +
-                "1️⃣ Apabila anda tekan butang Bantuan / Terjemah, teks skrin yang telah disunting (tidak sekali-kali kata laluan, aplikasi perbankan, atau medan taipan anda) dihantar ke awan YTL ILMU untuk analisis AI.\n" +
-                "2️⃣ Peti Kunci kata laluan 100% disimpan dalam telefon ini sahaja dan tidak dihantar ke mana-mana pelayan.",
+                "1️⃣ Teks skrin: Hanya apabila anda sendiri menekan butang Bantu / Terjemah / Terangkan, teks skrin yang telah disunting akan dihantar ke awan YTL ILMU untuk analisis AI. Tidak sekali-kali termasuk kata laluan, medan yang anda taip, atau aplikasi perbankan / e-dompet yang disekat secara lalai; teks sembang aplikasi bukan perbankan juga hanya dihantar apabila anda menekan butang tersebut.\n" +
+                "2️⃣ Suara: Apabila anda menekan butang suara, audio suara anda dihantar sementara ke ASR YTL ILMU untuk ditukar kepada teks.\n" +
+                "3️⃣ Tangkapan skrin (sandaran): Hanya digunakan jika pokok teks skrin tidak dapat dibaca; aplikasi perbankan / e-dompet tidak akan ditangkap, dan bar status serta kawasan notifikasi atas akan dipangkas keluar.\n" +
+                "4️⃣ Peti Kunci kata laluan 100% disimpan dalam telefon ini sahaja dan tidak dihantar ke mana-mana pelayan (baca laluan juga melalui suara luar talian sahaja).\n\n" +
+                "Anda boleh menyemak atau menarik balik persetujuan ini pada bila-bila masa di tab Tetapan.",
             "Saya faham, mula guna"
         )
         AppLanguage.EN -> Triple(
             "Privacy Notice",
             "Welcome to JomBantu!\n\n" +
-                "1️⃣ When you tap Help / Translate, redacted screen text (never passwords, banking apps, or anything you type) is sent to YTL ILMU Cloud for AI analysis.\n" +
-                "2️⃣ The Password Vault is 100% offline on this phone and never sent to any server.",
+                "1️⃣ Screen text: Only when you actively tap Help / Translate / Explain, redacted screen text is sent to YTL ILMU Cloud for AI analysis. It never includes passwords, fields you are typing into, or banking / e-wallet apps blocked by default; visible non-banking chat text is also only sent when you actively tap those buttons.\n" +
+                "2️⃣ Voice: When you tap the Voice button, your audio is temporarily sent to YTL ILMU ASR to be converted into text.\n" +
+                "3️⃣ Fallback screenshots: Used only when the screen text tree is unavailable; banking / e-wallet apps are never captured, and the status bar & top notification area are cropped out.\n" +
+                "4️⃣ The Password Vault is 100% offline on this phone and never sent to any server (password read-aloud also uses offline voice only).\n\n" +
+                "You can review or revoke this consent anytime in the Setup tab.",
             "I understand, let's start"
         )
     }

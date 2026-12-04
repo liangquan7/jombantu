@@ -154,8 +154,8 @@ npx wrangler deploy
 
 ## 6. Privacy, PDPA & Hackathon Compliance
 
-- **Zero Personal Data Collection**: JomBantu does not operate any user database or analytics tracker. Passwords never leave the device (`AndroidKeyStore` AES-256-GCM + offline-only `speakLocalOnly`). Editable input fields are never uploaded, and NRIC/TAC/account numbers are redacted on-device before any cloud call.
-- **Informed Real User Consent**: First-launch trilingual privacy consent dialog in-app, plus explicit prior explanation and consent with dummy credentials during real-user demos.
+- **Data Minimization & Zero Accounts**: JomBantu itself creates no user accounts, runs no analytics trackers, and stores no user database on any server. Passwords stay 100% on-device (`AndroidKeyStore` TEE AES-256-GCM + offline-only `speakLocalOnly`). When you actively tap Guide, Translate, Explain, or Voice, redacted screen text, optional voice audio (ASR), and non-banking fallback screenshots (with the top status/notification band masked out) are routed transiently via Cloudflare Workers to YTL ILMU Cloud for inference; typed input fields are never uploaded.
+- **Informed Real User Consent**: First-launch trilingual privacy consent dialog covering all cloud pathways (with an in-app **Review / Revoke Consent** option in Setup), plus explicit prior explanation and dummy credentials during real-user demos.
 - **Built with ILMUcode**: Core Android and Cloud application modules were authored with **ILMUcode** (`ilmu-glm-5.3` / `ilmu-mini-v3.3` via Claude Code CLI).
 
 ### Credits & Third-Party Components

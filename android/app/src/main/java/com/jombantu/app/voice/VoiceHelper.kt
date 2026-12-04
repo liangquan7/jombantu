@@ -90,6 +90,9 @@ class VoiceHelper private constructor(private val context: Context) {
 
     private var player: MediaPlayer? = null
 
+    /** Active temp speech_*.mp3 file so interruptions can delete it immediately. */
+    private var currentTempAudioFile: File? = null
+
     private var androidTts: TextToSpeech? = null
     private val ttsReady = AtomicBoolean(false)
     private var pendingSpeakJob: (() -> Unit)? = null
@@ -128,9 +131,16 @@ class VoiceHelper private constructor(private val context: Context) {
     private fun applyTtsLanguage() {
         val tts = androidTts ?: return
         val locale = ttsLocaleFor(LanguageManager.language.value)
-        val result = tts.setLanguage(locale)
+        var result = tts.setLanguage(locale)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts.setLanguage(Locale.ENGLISH)
+            if (locale.language == "ms") {
+                // Indonesian is mutually intelligible with Malay and commonly
+                // available on devices where the ms-MY voice is not.
+                result = tts.setLanguage(Locale("id", "ID"))
+            }
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts.setLanguage(Locale.ENGLISH)
+            }
         }
         tts.setSpeechRate(0.85f)
     }
@@ -144,8 +154,12 @@ class VoiceHelper private constructor(private val context: Context) {
      * selected ILMU voice id ("onyx" is male, everything else is female) by
      * picking a matching-locale Android TTS voice whose name hints at the right
      * gender. Falls back to the plain locale voice when nothing matches.
+     *
+     * When [requireOffline] is true (secrets like spelled-out passwords), only
+     * voices with no network requirement are eligible, so the local-only
+     * read-aloud never silently picks a cloud-backed Android TTS voice.
      */
-    private fun applyPreferredAndroidTtsVoice() {
+    private fun applyPreferredAndroidTtsVoice(requireOffline: Boolean = false) {
         val tts = androidTts ?: return
         runCatching {
             val voiceId = selectedTtsVoiceId()
@@ -153,7 +167,15 @@ class VoiceHelper private constructor(private val context: Context) {
             val targetLocale = ttsLocaleFor(LanguageManager.language.value)
             val voices = tts.voices ?: return
             val localeMatch = voices.filter { it.locale.language == targetLocale.language }
-            val candidates = localeMatch.ifEmpty { voices }
+            var candidates = localeMatch.ifEmpty { voices }
+            if (requireOffline) {
+                val offlineOnly = candidates.filter { !it.isNetworkConnectionRequired }
+                // Never fall back to network voices when offline is required;
+                // if none qualifies, the plain locale voice set by
+                // applyTtsLanguage() stays in effect.
+                if (offlineOnly.isEmpty()) return
+                candidates = offlineOnly
+            }
             val femaleHints = listOf("female", "woman", "f1", "f2", "zhi_female", "zh_female")
             val maleHints = listOf("male", "man", "m1", "m2", "zhi_male", "zh_male")
             val wanted = if (preferFemale) femaleHints else maleHints
@@ -288,11 +310,12 @@ class VoiceHelper private constructor(private val context: Context) {
     fun speakLocalOnly(text: String, language: AppLanguage) {
         if (text.isBlank()) return
         stopSpeaking()
-        speakWithAndroidTts(text, language)
+        speakWithAndroidTts(text, language, requireOffline = true)
     }
 
     private suspend fun playIlmuAudio(audio: ByteArray, fallbackText: String, language: AppLanguage) {
         val file = File.createTempFile("speech_", ".mp3", context.cacheDir)
+        currentTempAudioFile = file
         try {
             withContext(Dispatchers.IO) { file.writeBytes(audio) }
             withContext(Dispatchers.Main) {
@@ -312,12 +335,14 @@ class VoiceHelper private constructor(private val context: Context) {
                 newPlayer.setOnCompletionListener {
                     it.release()
                     if (player === newPlayer) player = null
+                    if (currentTempAudioFile === file) currentTempAudioFile = null
                     file.delete()
                     listener?.onSpeechFinished()
                 }
                 newPlayer.setOnErrorListener { mp, _, _ ->
                     mp.release()
                     if (player === newPlayer) player = null
+                    if (currentTempAudioFile === file) currentTempAudioFile = null
                     file.delete()
                     speakWithAndroidTts(fallbackText, language)
                     listener?.onSpeechFailed()
@@ -328,6 +353,7 @@ class VoiceHelper private constructor(private val context: Context) {
         } catch (e: Exception) {
             runCatching { player?.release() }
             player = null
+            if (currentTempAudioFile === file) currentTempAudioFile = null
             file.delete()
             speakWithAndroidTts(fallbackText, language)
         }
@@ -377,13 +403,13 @@ class VoiceHelper private constructor(private val context: Context) {
         }
     }
 
-    private fun speakWithAndroidTts(text: String, language: AppLanguage) {
+    private fun speakWithAndroidTts(text: String, language: AppLanguage, requireOffline: Boolean = false) {
         if (!ttsReady.get()) {
-            pendingSpeakJob = { speakWithAndroidTts(text, language) }
+            pendingSpeakJob = { speakWithAndroidTts(text, language, requireOffline) }
             return
         }
         applyTtsLanguage()
-        applyPreferredAndroidTtsVoice()
+        applyPreferredAndroidTtsVoice(requireOffline)
         val tts = androidTts ?: return
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
@@ -412,6 +438,10 @@ class VoiceHelper private constructor(private val context: Context) {
         } catch (e: Exception) {
         }
         player = null
+        currentTempAudioFile?.let { file ->
+            currentTempAudioFile = null
+            runCatching { file.delete() }
+        }
         androidTts?.stop()
     }
 

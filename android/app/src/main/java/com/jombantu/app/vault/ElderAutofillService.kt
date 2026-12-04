@@ -303,6 +303,7 @@ class ElderAutofillService : AutofillService() {
         }
 
         var username: String? = null
+        var usernameScore = -1
         var password: String? = null
         val targetPackage = structure.activityComponent?.packageName
             ?: applicationContext.packageName
@@ -313,7 +314,16 @@ class ElderAutofillService : AutofillService() {
                 val value = node.autofillValue?.textValue?.toString()
                 if (!value.isNullOrBlank()) {
                     if (isPasswordNode(node)) password = value
-                    else if (username == null) username = value
+                    else {
+                        // Prefer nodes that actually look like the username
+                        // (hint/id) so "Full Name" doesn't win over an email
+                        // field; first-seen order breaks score ties.
+                        val score = usernameLikelihood(node)
+                        if (score > usernameScore) {
+                            usernameScore = score
+                            username = value
+                        }
+                    }
                 }
             }
         }
@@ -354,6 +364,11 @@ class ElderAutofillService : AutofillService() {
         if (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
             hints?.contains(HINT_NEW_PASSWORD) == true
         ) return true
+        val isPasswordHtml = node.htmlInfo?.attributes?.any { pair ->
+            pair.first.equals("type", ignoreCase = true) &&
+                pair.second.equals("password", ignoreCase = true)
+        } ?: false
+        if (isPasswordHtml) return true
         val variation = node.inputType and InputType.TYPE_MASK_VARIATION
         val klass = node.inputType and InputType.TYPE_MASK_CLASS
         return (klass == InputType.TYPE_CLASS_TEXT && (
@@ -361,5 +376,28 @@ class ElderAutofillService : AutofillService() {
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             )) || looksLikePasswordById(node.idEntry)
+    }
+
+    /**
+     * Heuristic username score: nodes whose autofill hints or id look like
+     * username/email/phone rank higher than a generic text field such as a
+     * "Full Name" input, so registration forms save the right username.
+     */
+    private fun usernameLikelihood(node: AssistStructure.ViewNode): Int {
+        val hints = node.autofillHints
+        if (hints != null) {
+            if (hints.contains(View.AUTOFILL_HINT_USERNAME) || hints.contains(HINT_NEW_USERNAME)) return 3
+            if (hints.contains(View.AUTOFILL_HINT_EMAIL_ADDRESS)) return 2
+            if (hints.contains(View.AUTOFILL_HINT_PHONE)) return 2
+        }
+        val idEntry = node.idEntry?.lowercase() ?: return 0
+        return when {
+            idEntry.contains("username") || idEntry.contains("userid") ||
+                idEntry.contains("user_id") || idEntry.contains("account") ||
+                idEntry.contains("login") -> 3
+            idEntry.contains("email") -> 2
+            idEntry.contains("phone") -> 2
+            else -> 0
+        }
     }
 }

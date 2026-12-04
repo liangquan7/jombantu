@@ -211,6 +211,13 @@ class FloatingOverlayService : Service() {
                 clearTranslationOverlay()
             }
         }
+        // Navigating to a new page (tap/window switch) also invalidates old
+        // translation badges, so they never linger onto the next screen.
+        serviceScope.launch {
+            ElderAccessibilityService.interactionEvents.drop(1).collect {
+                clearTranslationOverlay()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -472,8 +479,15 @@ class FloatingOverlayService : Service() {
         val bubbleWidth = bubble.width.takeIf { it > 0 } ?: params.width
         val midpoint = params.x + bubbleWidth / 2
         params.x = if (midpoint < screenW / 2) 0 else screenW - bubbleWidth
+        // Clamp y as well so rotation (shorter new height) never leaves the
+        // bubble pinned off-screen below the visible area.
+        val maxY = (realScreenHeightPx() - bubbleHeightPx(bubble, params)).coerceAtLeast(0)
+        params.y = params.y.coerceIn(0, maxY)
         runCatching { windowManager.updateViewLayout(bubble, params) }
     }
+
+    private fun bubbleHeightPx(bubble: View, params: WindowManager.LayoutParams): Int =
+        bubble.height.takeIf { it > 0 } ?: params.height
 
     private fun onBubbleTapped(bubbleParams: WindowManager.LayoutParams) {
         if (guidanceController.isRecordingVoiceGoal) {
@@ -847,7 +861,7 @@ class FloatingOverlayService : Service() {
             },
             TileAction("🔐", tileLabelVault(lang), 0xFF4F46E5.toInt()) {
                 collapsePanel()
-                onQuickPasswordAction(ElderAccessibilityService.instance?.lastEventPackageName)
+                onQuickPasswordAction(ElderAccessibilityService.instance?.currentForegroundPackage())
             }
         )
 

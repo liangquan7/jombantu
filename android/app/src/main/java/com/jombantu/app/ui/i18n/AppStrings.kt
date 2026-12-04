@@ -43,8 +43,15 @@ object LanguageManager {
         prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val stored = prefs?.getString(KEY_LANGUAGE, null)
-        _language.value = stored?.let { AppLanguage.fromCode(it) } ?: AppLanguage.ZH
+        _language.value = stored?.let { AppLanguage.fromCode(it) } ?: defaultFromSystemLocale()
     }
+
+    private fun defaultFromSystemLocale(): AppLanguage =
+        when (java.util.Locale.getDefault().language.lowercase()) {
+            "zh" -> AppLanguage.ZH
+            "ms", "in", "id" -> AppLanguage.BM
+            else -> AppLanguage.EN
+        }
 
     fun setLanguage(language: AppLanguage) {
         _language.value = language

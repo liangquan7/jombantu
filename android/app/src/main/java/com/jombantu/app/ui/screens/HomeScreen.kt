@@ -35,15 +35,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SupportAgent
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,8 +76,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.jombantu.app.accessibility.ElderAccessibilityService
 import com.jombantu.app.overlay.FloatingOverlayService
+import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.AppStrings
 import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.voice.VoiceHelper
@@ -125,8 +129,10 @@ fun HomeScreen(strings: AppStrings) {
     }
 
     var isListening by remember { mutableStateOf(false) }
+    var isTranscribing by remember { mutableStateOf(false) }
     var isThinking by remember { mutableStateOf(false) }
     var isSpeaking by remember { mutableStateOf(false) }
+    var peakAmplitude by remember { mutableStateOf(0) }
     var textInput by remember { mutableStateOf("") }
     var recordingSeconds by remember { mutableIntStateOf(0) }
     val chatLog = remember { mutableStateListOf<ChatMessage>() }
@@ -147,7 +153,7 @@ fun HomeScreen(strings: AppStrings) {
 
     val quickTasks: List<Pair<String, ImageVector>> = listOf(
         strings.quickTaskFacebook to Icons.Filled.Share,
-        strings.quickTaskTnbBill to Icons.Filled.ReceiptLong,
+        strings.quickTaskTnbBill to Icons.AutoMirrored.Filled.ReceiptLong,
         strings.quickTaskScamCheck to Icons.Filled.Security,
         strings.quickTaskWhatsapp to Icons.AutoMirrored.Filled.Chat
     )
@@ -168,7 +174,23 @@ fun HomeScreen(strings: AppStrings) {
     // Live floating-helper state (service lifecycle) + accessibility connection.
     val overlayRunning by FloatingOverlayService.runningState.collectAsState()
     val accessibilityConnected by ElderAccessibilityService.isConnected.collectAsState()
-    val overlayPermissionGranted = Settings.canDrawOverlays(context)
+    var overlayPermissionGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+
+    // Refresh permission states the moment we return from system Settings, so
+    // the user can tap "Start" immediately without switching tabs.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                overlayPermissionGranted = Settings.canDrawOverlays(context)
+                hasMicPermission = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun toggleFloatingHelper() {
         if (overlayRunning) {
@@ -218,6 +240,32 @@ fun HomeScreen(strings: AppStrings) {
         }
     }
 
+    // Gentle trilingual prompt when no usable speech was captured.
+    val noVoiceMessage = when (LanguageManager.language.value) {
+        AppLanguage.ZH -> "没有听到声音 — 请再点一下麦克风，靠近一点慢慢说。"
+        AppLanguage.BM -> "Tiada suara dikesan — tekan mikrofon sekali lagi dan cakap dengan jelas."
+        AppLanguage.EN -> "No voice detected — tap the mic and speak clearly."
+    }
+
+    fun stopAndProcessRecording() {
+        scope.launch {
+            isListening = false
+            if (peakAmplitude < 500) {
+                voiceHelper.cancelRecording()
+                chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage))
+                return@launch
+            }
+            isTranscribing = true
+            val spoken = voiceHelper.stopRecordingAndTranscribe()
+            isTranscribing = false
+            if (spoken.isNullOrBlank() || VoiceHelper.isLikelySilenceOrIncomplete(spoken)) {
+                chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage))
+            } else {
+                sendMessage(spoken)
+            }
+        }
+    }
+
     // Hard 30-second cap on any recording so the mic can never stay stuck open.
     LaunchedEffect(isListening) {
         if (!isListening) return@LaunchedEffect
@@ -227,9 +275,17 @@ fun HomeScreen(strings: AppStrings) {
             delay(500)
         }
         if (!isListening) return@LaunchedEffect
-        val spoken = voiceHelper.stopRecordingAndTranscribe()
-        isListening = false
-        spoken?.let { sendMessage(it) }
+        stopAndProcessRecording()
+    }
+
+    // Sample the mic's peak amplitude while recording so silence can be
+    // detected before wasting an ASR call (or hallucinating speech).
+    LaunchedEffect(isListening) {
+        if (!isListening) return@LaunchedEffect
+        while (isListening) {
+            peakAmplitude = maxOf(peakAmplitude, voiceHelper.currentMaxAmplitude())
+            delay(200)
+        }
     }
 
     // Live elapsed-seconds counter shown while recording.
@@ -537,6 +593,32 @@ fun HomeScreen(strings: AppStrings) {
                     .imePadding()
                     .padding(12.dp)
             ) {
+                if (isTranscribing) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.size(10.dp))
+                            Text(
+                                text = strings.assistantThinking,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
                 if (isListening) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -576,17 +658,15 @@ fun HomeScreen(strings: AppStrings) {
                     Button(
                         onClick = {
                             if (isListening) {
-                                scope.launch {
-                                    val spoken = voiceHelper.stopRecordingAndTranscribe()
-                                    isListening = false
-                                    spoken?.let { sendMessage(it) }
-                                }
+                                stopAndProcessRecording()
                             } else if (hasMicPermission) {
+                                peakAmplitude = 0
                                 isListening = voiceHelper.startRecording() != null
                             } else {
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         },
+                        enabled = !isTranscribing,
                         shape = CircleShape,
                         modifier = Modifier
                             .size(60.dp)
@@ -691,7 +771,7 @@ private fun ChatBubble(
                     modifier = Modifier.padding(end = 6.dp, bottom = 6.dp)
                 ) {
                     Icon(
-                        imageVector = if (isSpeaking) Icons.Filled.Stop else Icons.Filled.VolumeUp,
+                        imageVector = if (isSpeaking) Icons.Filled.Stop else Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = "Listen",
                         tint = MaterialTheme.colorScheme.primary
                     )

@@ -4,6 +4,9 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.hardware.HardwareBuffer
 import android.os.Build
@@ -15,6 +18,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.jombantu.app.model.UiNodeItem
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
+import kotlin.math.max
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -58,6 +63,10 @@ class ElderAccessibilityService : AccessibilityService() {
         /** Emits System.currentTimeMillis() on every TYPE_VIEW_SCROLLED. */
         val scrollEvents: StateFlow<Long> = _scrollEvents
 
+        private val _interactionEvents = MutableStateFlow(0L)
+        /** Emits System.currentTimeMillis() on TYPE_WINDOW_STATE_CHANGED / TYPE_VIEW_CLICKED. */
+        val interactionEvents: StateFlow<Long> = _interactionEvents
+
         private const val MAX_NODES = 80
         private const val MIN_NODE_SIZE = 12
 
@@ -81,11 +90,19 @@ class ElderAccessibilityService : AccessibilityService() {
         private val BANKING_KEYWORDS = listOf(
             "bank", "ewallet", "maybank", "cimb", "pbebank",
             "rhb", "ambank", "hongleong", "bankislam", "tngdigital",
-            "duitnow", "boost"
+            "duitnow", "boost", "hlb", "uob", "ocbc", "bsn",
+            "alliance", "bigpay", "grabpay", "affin", "publicbank",
+            "gx", "aeonbank"
         )
 
         /** Screens belonging to these are pure noise for reading purposes. */
         private val NOISE_PACKAGES = setOf("com.android.systemui")
+
+        /** Common IME/keyboard package markers — never the real foreground app. */
+        private val IME_KEYWORDS = listOf(
+            "inputmethod", "gboard", "swiftkey", "sogou",
+            "baidu.input", "latinime", "keyboard"
+        )
 
         /**
          * Screen-text markers of banking/PIN entry, so the Privacy Shield also
@@ -210,6 +227,11 @@ class ElderAccessibilityService : AccessibilityService() {
             }
             else -> { /* TYPE_WINDOW_CONTENT_CHANGED etc. stay non-interactions */ }
         }
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+        ) {
+            _interactionEvents.value = System.currentTimeMillis()
+        }
         if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             lastClickedBounds = event.source?.let { node ->
                 Rect().also { node.getBoundsInScreen(it) }
@@ -232,6 +254,22 @@ class ElderAccessibilityService : AccessibilityService() {
                 refreshShieldState(pkg)
             }
         }
+    }
+
+    /**
+     * Best-effort foreground app package for overlay actions (e.g., the vault
+     * quick-save tile). Prefers the live active window; falls back to the last
+     * event package. Our own package, system noise, and IME keyboards are
+     * filtered out so a keyboard never gets saved as "the app".
+     */
+    fun currentForegroundPackage(): String? {
+        val pkg = rootInActiveWindow?.packageName?.toString()
+            ?: lastEventPackageName
+            ?: return null
+        if (pkg.isBlank() || pkg == packageName || pkg in NOISE_PACKAGES) return null
+        val lower = pkg.lowercase()
+        if (IME_KEYWORDS.any { lower.contains(it) }) return null
+        return pkg
     }
 
     /**
@@ -492,6 +530,8 @@ class ElderAccessibilityService : AccessibilityService() {
                     hardwareBuffer.close()
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             base64 = null
         }
@@ -524,6 +564,19 @@ class ElderAccessibilityService : AccessibilityService() {
             Bitmap.createScaledBitmap(source, maxWidth, scaledHeight, true)
         } else {
             source
+        }
+        // Redact the top status/notification band with an OPAQUE dark bar.
+        // Painting (not cropping) keeps the bitmap dimensions unchanged, so
+        // normalized Vision bounding-box y coordinates stay perfectly aligned
+        // with real screen coordinates, while incoming bank TAC heads-up
+        // notifications and status bar contents are fully hidden.
+        val bandHeight = max(120, (bitmap.height * 0.10f).toInt())
+        if (bandHeight > 0 && bitmap.height > bandHeight) {
+            val canvas = Canvas(bitmap)
+            canvas.drawRect(
+                0f, 0f, bitmap.width.toFloat(), bandHeight.toFloat(),
+                Paint().apply { color = Color.rgb(16, 16, 16) }
+            )
         }
         val bytes = ByteArrayOutputStream().use { stream ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 60, stream)

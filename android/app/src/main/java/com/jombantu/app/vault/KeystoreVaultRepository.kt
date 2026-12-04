@@ -67,9 +67,10 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     private val _entries = MutableStateFlow<List<VaultEntry>>(emptyList())
     val entries: StateFlow<List<VaultEntry>> = _entries
 
-    @Volatile
-    var isUnlocked: Boolean = false
-        private set
+    private val _isUnlockedState = MutableStateFlow(false)
+    val isUnlockedState: StateFlow<Boolean> = _isUnlockedState
+
+    val isUnlocked: Boolean get() = _isUnlockedState.value
 
     // ------------------------------------------------------------------
     // AndroidKeyStore AES-256-GCM master key
@@ -126,14 +127,14 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     fun unlock(): Boolean {
         if (isUnlocked) return true
         if (!vaultFile.exists()) {
-            isUnlocked = true
+            _isUnlockedState.value = true
             _entries.value = emptyList()
             return true
         }
         return try {
             val plain = decryptWithKey(getOrCreateMasterKey(), vaultFile.readBytes())
             _entries.value = parseEntries(String(plain, Charsets.UTF_8))
-            isUnlocked = true
+            _isUnlockedState.value = true
             true
         } catch (e: Exception) {
             false
@@ -141,7 +142,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     }
 
     fun lock() {
-        isUnlocked = false
+        _isUnlockedState.value = false
         _entries.value = emptyList()
     }
 
@@ -151,19 +152,28 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         username: String,
         password: String,
         notes: String = "",
-        existingId: String? = null
+        existingId: String? = null,
+        replaceExisting: Boolean = false
     ): VaultEntry {
         check(isUnlocked) { "Vault is locked" }
         val current = _entries.value
+        // Deduplicate: an explicit id wins; otherwise an entry with the same
+        // package + username (case-insensitive) is updated in place instead of
+        // duplicated. With replaceExisting, the first entry for the package is
+        // replaced even when the username differs.
+        val target = current.firstOrNull { it.id == existingId }
+            ?: current.firstOrNull {
+                it.packageName.equals(packageName, ignoreCase = true) &&
+                    (replaceExisting || it.username.equals(username, ignoreCase = true))
+            }
         val entry = VaultEntry(
-            id = existingId ?: newId(),
-            appLabel = appLabel,
+            id = target?.id ?: existingId ?: newId(),
+            appLabel = target?.appLabel?.takeIf { it.isNotBlank() } ?: appLabel,
             packageName = packageName,
             username = username,
             password = password,
-            notes = notes,
-            createdAt = current.firstOrNull { it.id == existingId }?.createdAt
-                ?: System.currentTimeMillis()
+            notes = if (target?.notes.isNullOrBlank()) notes else target!!.notes,
+            createdAt = target?.createdAt ?: System.currentTimeMillis()
         )
         val updated = current.filterNot { it.id == entry.id } + entry
         persist(updated)
@@ -332,21 +342,19 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     }
 
     /**
-     * Recovery path for an undecryptable vault: backs up the corrupted file to
-     * `vault.corrupt.<timestamp>.bak`, deletes the active vault file, and
-     * unlocks with an empty vault. Returns true on success.
+     * Recovery path for an undecryptable vault: copies the corrupted file to a
+     * single `vault_corrupted.bak` (overwritten, so backups never accumulate
+     * endlessly), deletes the active vault file, and unlocks with an empty
+     * vault. Returns true on success.
      */
     fun resetVaultWithBackup(): Boolean {
         if (vaultFile.exists()) {
-            val backup = File(
-                context.filesDir,
-                "vault.corrupt.${System.currentTimeMillis()}.bak"
-            )
-            runCatching { vaultFile.copyTo(backup, overwrite = false) }
+            val backup = File(context.filesDir, "vault_corrupted.bak")
+            runCatching { vaultFile.copyTo(backup, overwrite = true) }
             if (!vaultFile.delete()) return false
         }
         _entries.value = emptyList()
-        isUnlocked = true
+        _isUnlockedState.value = true
         return true
     }
 

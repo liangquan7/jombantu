@@ -172,11 +172,11 @@ class GuidanceController(
             }
             // Give seniors up to 15 seconds to speak comfortably, with gentle auto-stop
             // after 2.2s of silence once speech is detected (or tap red bubble anytime).
-            // 600 detects real speech (quieter voices); 1000 ends the recording.
+            // 600 detects real speech AND refreshes the silence timer, so
+            // soft-spoken seniors (amplitude 600-1000) are never cut off early.
             val maxRecordMs = 15_000L
             val silenceStopMs = 2_200L
-            val speechAmpThreshold = 1000
-            val peakAmpThreshold = 600
+            val speechAmpThreshold = 600
             val startedAt = System.currentTimeMillis()
             var speechDetected = false
             var lastSpeechAt = startedAt
@@ -186,10 +186,8 @@ class GuidanceController(
                 if (elapsed >= maxRecordMs) break
 
                 val amp = voiceHelper.currentMaxAmplitude()
-                if (amp >= peakAmpThreshold) {
-                    speechDetected = true
-                }
                 if (amp >= speechAmpThreshold) {
+                    speechDetected = true
                     lastSpeechAt = now
                 }
                 if (speechDetected && elapsed >= 2200L && (now - lastSpeechAt) >= silenceStopMs) {
@@ -536,6 +534,9 @@ class GuidanceController(
             return
         }
         lastScreenSignature = snapshot.screenSignature
+        // New screen: reset the transient Vision failure latch so one throttled
+        // or momentary Vision error never disables Vision for the whole goal.
+        visionFailed = false
 
         val language: AppLanguage = LanguageManager.language.value
         val meaningfulLabels = snapshot.nodes.count { it.visibleText.isNotBlank() }

@@ -116,6 +116,34 @@ class RedactorAndScamTest {
                 AppLanguage.EN
             )
         )
+        assertNull(
+            "Negated BM bank reminder must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Jangan sekali-kali kongsi kod TAC anda dengan sesiapa."),
+                AppLanguage.BM
+            )
+        )
+        assertNull(
+            "Negated EN bank reminder must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Don’t ever share your OTP with anyone."),
+                AppLanguage.EN
+            )
+        )
+        assertNull(
+            "Postal code request must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Sila hantar kod pos anda"),
+                AppLanguage.BM
+            )
+        )
+        assertNull(
+            "Ordinary Bank Negara news must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Bank Negara mengumumkan kadar faedah segera"),
+                AppLanguage.BM
+            )
+        )
     }
 
     @Test

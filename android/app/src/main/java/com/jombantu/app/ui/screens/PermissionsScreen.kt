@@ -90,6 +90,13 @@ fun PermissionsScreen(strings: AppStrings) {
         mutableStateOf(ElderAccessibilityService.isBankingAssistAllowed(context))
     }
     var showBankingAssistDialog by remember { mutableStateOf(false) }
+    var showPrivacyConsentDialog by remember { mutableStateOf(false) }
+
+    val privacyConsentReviewLabel = when (LanguageManager.language.value) {
+        com.jombantu.app.ui.i18n.AppLanguage.ZH -> "查看 / 撤回隐私同意"
+        com.jombantu.app.ui.i18n.AppLanguage.BM -> "Semak / Tarik Balik Persetujuan Privasi"
+        com.jombantu.app.ui.i18n.AppLanguage.EN -> "Review / Revoke Privacy Consent"
+    }
 
     // Re-check live states whenever we come back from a system Settings page.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -239,6 +246,78 @@ fun PermissionsScreen(strings: AppStrings) {
                 dismissButton = {
                     TextButton(onClick = { showBankingAssistDialog = false }) {
                         Text(strings.bankingAssistCancel)
+                    }
+                }
+            )
+        }
+
+        // Secondary, low-prominence entry point for revisiting the first-launch
+        // privacy consent — required for meaningful consent review/withdrawal.
+        TextButton(
+            onClick = { showPrivacyConsentDialog = true },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = privacyConsentReviewLabel,
+                style = MaterialTheme.typography.labelLarge,
+                textAlign = TextAlign.Center
+            )
+        }
+
+        if (showPrivacyConsentDialog) {
+            val (dialogTitle, dialogBody, revokeLabel, closeLabel, revokedToastText) = when (LanguageManager.language.value) {
+                com.jombantu.app.ui.i18n.AppLanguage.ZH -> listOf(
+                    "隐私同意概要",
+                    "• 屏幕文字脱敏后才送 AI 翻译（银行/电子钱包默认暂停）\n" +
+                        "• 语音经 ASR 转文字后才处理\n" +
+                        "• 仅在非金融应用且视觉模型需要时才截图\n" +
+                        "• 密码保险箱 100% 本机硬件加密，绝不联网",
+                    "撤回同意",
+                    "关闭",
+                    "已撤回隐私同意，金融指导已关闭"
+                )
+                com.jombantu.app.ui.i18n.AppLanguage.BM -> listOf(
+                    "Ringkasan Persetujuan Privasi",
+                    "• Teks skrin ditapis sebelum dihantar untuk terjemahan AI (bank/e-dompet dijeda secara lalai)\n" +
+                        "• Suara diproses melalui ASR kepada teks dahulu\n" +
+                        "• Tangkapan skrin hanya dalam aplikasi bukan kewangan, bila model penglihatan diperlukan\n" +
+                        "• Peti Kunci kata laluan 100% disulit dalam telefon, tiada internet",
+                    "Tarik Balik Persetujuan",
+                    "Tutup",
+                    "Persetujuan ditarik balik, bantuan kewangan dilumpuhkan"
+                )
+                else -> listOf(
+                    "Privacy Consent Summary",
+                    "• Screen text is redacted before AI translation (banking/e-wallet paused by default)\n" +
+                        "• Voice is processed via ASR to text first\n" +
+                        "• Screenshots only in non-financial apps when the vision fallback is needed\n" +
+                        "• Password Vault is 100% hardware-encrypted on this phone, never online",
+                    "Revoke Consent",
+                    "Close",
+                    "Privacy consent revoked, banking assist disabled"
+                )
+            }
+            AlertDialog(
+                onDismissRequest = { showPrivacyConsentDialog = false },
+                title = { Text(dialogTitle, fontWeight = FontWeight.Bold) },
+                text = { Text(dialogBody, style = MaterialTheme.typography.bodyMedium) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
+                            .edit().putBoolean("privacy_consent_accepted", false).apply()
+                        ElderAccessibilityService.setBankingAssistAllowed(context, false)
+                        bankingAssistEnabled = false
+                        showPrivacyConsentDialog = false
+                        android.widget.Toast.makeText(
+                            context, revokedToastText, android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }) {
+                        Text(revokeLabel, color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPrivacyConsentDialog = false }) {
+                        Text(closeLabel)
                     }
                 }
             )

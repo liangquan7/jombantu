@@ -85,12 +85,49 @@ fun SandboxScreen(strings: AppStrings) {
     val screens = selectedScenario.screens()
     val currentScreen = screens[screenIndex.coerceIn(0, screens.size - 1)]
 
+    // Deterministic SAFE offline fallback target per screen. The old logic
+    // highlighted the first clickable node, which on the Notices screen was
+    // the scam prize link. Never highlight media buttons, Terms checkboxes,
+    // or scam bait: pick by intent instead.
+    fun safeFallbackTargetId(): Int? = when (selectedScenario) {
+        SandboxScenario.Facebook ->
+            currentScreen.nodes.firstOrNull {
+                it.visibleText.contains("what's on your mind", ignoreCase = true)
+            }?.id
+                ?: currentScreen.nodes.firstOrNull { it.editable }?.id
+                ?: currentScreen.nodes.firstOrNull {
+                    it.visibleText.equals("POST", ignoreCase = true) ||
+                        it.visibleText.equals("Done", ignoreCase = true)
+                }?.id
+        SandboxScenario.SignUp ->
+            // Name/email first; the password step is intercepted by the local
+            // Privacy Shield before any cloud call. NEVER the Terms checkbox.
+            currentScreen.nodes.firstOrNull { it.editable && !it.isPassword }?.id
+        SandboxScenario.Notices ->
+            // TNB bill: only the official "Bayar Sekarang" action is safe.
+            // If it is absent, highlight nothing — the prize/.apk bait links
+            // must NEVER be highlighted.
+            currentScreen.nodes.firstOrNull {
+                it.visibleText.contains("bayar sekarang", ignoreCase = true)
+            }?.id
+    }
+
+    // Offline Scam Guard: the red banner must fire even with zero network.
+    fun refreshOfflineScamWarning() {
+        val detected = com.jombantu.app.api.IlmuApiClient.detectLocalScamPatterns(
+            currentScreen.nodes.map { it.visibleText },
+            LanguageManager.language.value
+        )
+        if (detected != null) scamWarning = detected
+    }
+
     // Deterministic offline fallbacks so a failed cloud call never leaves the
     // sandbox dead during a demo.
     fun showFallbackStep() {
         offlineFallbackActive = true
         guidanceActive = true
-        highlightNodeId = currentScreen.nodes.firstOrNull { it.clickable }?.id
+        highlightNodeId = safeFallbackTargetId()
+        refreshOfflineScamWarning()
         spokenInstruction = when (selectedScenario) {
             SandboxScenario.Facebook ->
                 "Offline mode: tap the highlighted button — ${currentScreen.stepName}"
@@ -103,6 +140,7 @@ fun SandboxScreen(strings: AppStrings) {
 
     fun showFallbackTranslations() {
         offlineFallbackActive = true
+        refreshOfflineScamWarning()
         fallbackTranslations = currentScreen.nodes.mapNotNull { node ->
             when {
                 node.isPassword -> node.id to "Password"
