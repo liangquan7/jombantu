@@ -8,6 +8,7 @@ import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.model.GuidanceStatus
 import com.jombantu.app.model.GuidanceStepResult
 import com.jombantu.app.overlay.BannerKind
+import com.jombantu.app.overlay.BubbleVisualState
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
 import com.jombantu.app.voice.VoiceHelper
@@ -46,8 +47,10 @@ class GuidanceController(
     interface OverlayBridge {
         fun showHighlight(rect: Rect, label: String)
         fun clearHighlight()
-        fun showBanner(kind: BannerKind, text: String)
+        /** [isLoading] hides the action bar while a request is in flight. */
+        fun showBanner(kind: BannerKind, text: String, isLoading: Boolean = false)
         fun clearBanner()
+        fun updateBubbleState(state: BubbleVisualState)
         suspend fun hideOverlayForScreenshot()
         fun restoreOverlayAfterScreenshot()
     }
@@ -96,11 +99,25 @@ class GuidanceController(
                 activePlanJob?.cancel()
                 activePlanJob = null
             }
-            overlay.clearBanner()
+            // No clearBanner() here: the "Heard: ..." feedback card must survive
+            // until the first step result replaces it in place.
+            overlay.updateBubbleState(BubbleVisualState.THINKING)
             if (myToken != sessionToken.get()) return@launch
             val strings = currentStrings()
             speak(strings.guidanceStarted)
             beginEventLoop()
+            pumpOnce(force = true)
+        }
+    }
+
+    /**
+     * Manual next-step trigger from the interactive top card's "⏭ Next" button:
+     * forces an immediate fresh plan, bypassing the debounce/screen-signature
+     * cache so the senior never waits after tapping a button.
+     */
+    fun triggerNextStepManually() {
+        if (activeGoal == null) return
+        scope.launch {
             pumpOnce(force = true)
         }
     }
@@ -118,12 +135,14 @@ class GuidanceController(
         val strings = currentStrings()
         voiceHelper.stopSpeaking()
         overlay.clearHighlight()
-        overlay.showBanner(BannerKind.INSTRUCTION, "🎤 ${strings.guidanceListeningForGoal}")
+        overlay.updateBubbleState(BubbleVisualState.LISTENING)
+        overlay.showBanner(BannerKind.INSTRUCTION, "🎤 ${strings.guidanceListeningForGoal}", isLoading = true)
         voiceCaptureJob = scope.launch {
             // Brief 150ms settle after stopping TTS so audio focus releases cleanly
             delay(150)
             val file = voiceHelper.startRecording()
             if (file == null) {
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
                 overlay.clearBanner()
                 speak(strings.errorGeneric)
                 return@launch
@@ -136,20 +155,33 @@ class GuidanceController(
                 val remainSec = ((6000L - elapsed + 999L) / 1000L).coerceAtLeast(1L)
                 overlay.showBanner(
                     BannerKind.INSTRUCTION,
-                    "🎤 ${strings.guidanceListeningForGoal} (${remainSec}s · ${strings.guidanceTapBubbleToSend})"
+                    "🎤 ${strings.guidanceListeningForGoal} (${remainSec}s · ${strings.guidanceTapBubbleToSend})",
+                    isLoading = true
                 )
                 delay(250)
             }
-            overlay.showBanner(BannerKind.INSTRUCTION, "⏳ ${strings.assistantThinking}")
+            overlay.updateBubbleState(BubbleVisualState.THINKING)
+            overlay.showBanner(BannerKind.INSTRUCTION, "⏳ ${strings.assistantThinking}", isLoading = true)
             val spoken = voiceHelper.stopRecordingAndTranscribe()
             if (spoken.isNullOrBlank()) {
+                overlay.updateBubbleState(BubbleVisualState.IDLE)
                 overlay.clearBanner()
                 speak(strings.guidanceVoiceNotHeard)
             } else {
+                // Reassuring immediate feedback: the senior knows they were heard
+                // before the model starts looking at the screen.
+                overlay.showBanner(BannerKind.INSTRUCTION, heardFeedback(spoken), isLoading = true)
                 startGuidance(spoken)
             }
         }
     }
+
+    private fun heardFeedback(spoken: String): String =
+        when (LanguageManager.language.value) {
+            AppLanguage.ZH -> "已听懂：「$spoken」\n正在为您看屏幕找下一步…"
+            AppLanguage.BM -> "Difahami: \"$spoken\"\nSedang mencari langkah seterusnya…"
+            AppLanguage.EN -> "Heard: \"$spoken\"\nLooking at the screen for your next step…"
+        }
 
     /** Explains the current screen directly without entering step-by-step guidance or saying "Done". */
     fun explainCurrentScreen() {
@@ -187,7 +219,7 @@ class GuidanceController(
                 AppLanguage.BM -> "👀 Sedang meneliti halaman ini…"
                 AppLanguage.EN -> "👀 Reading this screen for you…"
             }
-            overlay.showBanner(BannerKind.INSTRUCTION, loadingText)
+            overlay.showBanner(BannerKind.INSTRUCTION, loadingText, isLoading = true)
 
             val snapshot = service.captureScreenSnapshot()
             if (snapshot == null) {
@@ -248,6 +280,7 @@ class GuidanceController(
         activePlanJob = null
         voiceHelper.cancelRecording()
         overlay.clearHighlight()
+        overlay.updateBubbleState(BubbleVisualState.IDLE)
     }
 
     /** Clears all guidance visuals and stops the active loop. */
@@ -273,6 +306,7 @@ class GuidanceController(
             voiceHelper.cancelRecording()
             overlay.clearHighlight()
             overlay.clearBanner()
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
             if (showNotice && myToken == sessionToken.get()) {
                 speak(currentStrings().guidanceStopped)
             }
@@ -537,6 +571,7 @@ class GuidanceController(
         }
 
         if (targetRect != null && !targetRect.isEmpty) {
+            overlay.updateBubbleState(BubbleVisualState.GUIDING)
             overlay.showHighlight(targetRect, result.shortLabel)
         } else {
             // No resolvable target — still speak the instruction so the senior
@@ -574,6 +609,7 @@ class GuidanceController(
             loopJob?.cancel()
             loopJob = null
         }
+        overlay.updateBubbleState(BubbleVisualState.IDLE)
         overlay.clearHighlight()
         val cleanMsg = message?.trim().orEmpty()
         val bannerText = when {

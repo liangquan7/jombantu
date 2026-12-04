@@ -32,7 +32,8 @@ class ScreenTranslator(
     interface OverlayBridge {
         fun showTranslations(items: List<TranslatedItem>)
         fun clearTranslations()
-        fun showBanner(kind: BannerKind, text: String)
+        /** [isLoading] hides the action bar while a request is in flight. */
+        fun showBanner(kind: BannerKind, text: String, isLoading: Boolean)
         fun clearBanner()
         fun speak(text: String)
     }
@@ -67,13 +68,13 @@ class ScreenTranslator(
             AppLanguage.BM -> "🌐 Sedang menterjemah skrin…"
             AppLanguage.EN -> "🌐 Translating this screen…"
         }
-        bridge.showBanner(BannerKind.INSTRUCTION, loadingText)
+        bridge.showBanner(BannerKind.INSTRUCTION, loadingText, isLoading = true)
 
         val snapshot = service.captureScreenSnapshot()
         if (snapshot == null) {
             when (service.currentShieldState) {
                 com.jombantu.app.accessibility.PrivacyShieldState.PAUSED -> {
-                    bridge.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
+                    bridge.showBanner(BannerKind.PRIVACY, strings.privacyPaused, false)
                     bridge.speak(strings.privacyPaused)
                 }
                 else -> {
@@ -90,34 +91,90 @@ class ScreenTranslator(
             bridge.speak(strings.translationNoContent)
             return
         }
+        val foreignNodes = translatable.filter { needsTranslation(it.visibleText, language) }
+        if (foreignNodes.isEmpty()) {
+            bridge.showTranslations(emptyList())
+            val nothingNeeded = when (language) {
+                AppLanguage.ZH -> "这个页面的文字已经是中文了，不需要翻译。"
+                AppLanguage.BM -> "Teks di halaman ini sudah difahami, tiada terjemahan diperlukan."
+                AppLanguage.EN -> "This screen's text is already in your language, no translation needed."
+            }
+            bridge.showBanner(BannerKind.INSTRUCTION, nothingNeeded, false)
+            bridge.speak(nothingNeeded)
+            return
+        }
 
         try {
-            val result = apiClient.translateNodes(snapshot.nodes, language)
+            val result = apiClient.translateNodes(foreignNodes, language)
             if (result.items.isEmpty()) {
                 bridge.clearBanner()
                 bridge.speak(strings.translationNoContent)
                 return
             }
-            bridge.showTranslations(result.items)
-            val translatedPreview = result.items
-                .map { it.translatedText.trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .take(4)
-                .joinToString("；")
-                .take(120)
+
+            // Noise-free badges: drop items that don't truly need translating,
+            // dedupe, then cap to the most informative 12 so the screen stays
+            // clean and legible.
+            val cleanItems = result.items
+                .filter { needsTranslation(it.originalText, language) }
+                .filterNot { it.translatedText.equals(it.originalText, ignoreCase = true) }
+                .distinctBy { it.originalText.trim().lowercase() }
+                .sortedByDescending { it.translatedText.length }
+                .take(MAX_OVERLAY_BADGES)
+                .sortedBy { it.nodeId }
+
+            if (cleanItems.isEmpty()) {
+                bridge.showTranslations(emptyList())
+                val nothingNeeded = when (language) {
+                    AppLanguage.ZH -> "这个页面的文字已经是中文了，不需要翻译。"
+                    AppLanguage.BM -> "Teks di halaman ini sudah difahami, tiada terjemahan diperlukan."
+                    AppLanguage.EN -> "This screen's text is already in your language, no translation needed."
+                }
+                bridge.showBanner(BannerKind.INSTRUCTION, nothingNeeded, false)
+                bridge.speak(nothingNeeded)
+                return
+            }
+
+            bridge.showTranslations(cleanItems)
+
+            // Interactive top card with the top translated lines so the senior
+            // can read them in large print, replay them, or close in one tap.
+            val summaryHeader = when (language) {
+                AppLanguage.ZH -> "🌐 已为您翻译"
+                AppLanguage.BM -> "🌐 Diterjemahkan untuk anda"
+                AppLanguage.EN -> "🌐 Translated for you"
+            }
+            val summaryLines = cleanItems
+                .take(SUMMARY_CARD_LINES)
+                .joinToString("\n") { "• ${it.translatedText.trim()}" }
+            val summaryText = "$summaryHeader\n$summaryLines"
+
             if (result.scamWarning != null) {
                 val warning = "${strings.scamWarningTitle} ${result.scamWarning}"
-                bridge.showBanner(BannerKind.SCAM, warning)
+                bridge.showBanner(BannerKind.SCAM, "$warning\n\n$summaryText", false)
                 bridge.speak(warning)
             } else {
-                bridge.clearBanner()
-                bridge.speak(translatedPreview.ifBlank { strings.translationDoneSpoken.format(result.items.size) })
+                bridge.showBanner(BannerKind.INSTRUCTION, summaryText, false)
+                val spokenPreview = cleanItems
+                    .take(4)
+                    .joinToString("；")
+                    .take(120)
+                bridge.speak(
+                    spokenPreview.ifBlank { strings.translationDoneSpoken.format(cleanItems.size) }
+                )
             }
         } catch (e: Exception) {
             bridge.clearBanner()
             bridge.speak(strings.translationFailed)
         }
+    }
+
+    companion object {
+        private const val MAX_OVERLAY_BADGES = 12
+        private const val SUMMARY_CARD_LINES = 6
+
+        fun needsTranslation(text: String, target: AppLanguage): Boolean =
+            IlmuApiClient.needsTranslation(text, target)
     }
 
     fun clearTranslation() {

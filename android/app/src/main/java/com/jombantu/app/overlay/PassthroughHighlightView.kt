@@ -24,9 +24,11 @@ enum class BannerKind {
 
 /**
  * Pure-View full-screen canvas (Window 1) that draws the pulsing red guidance box,
- * the short tap label, translation badges and the top banner. It is attached with
- * FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE, so every tap passes straight through to
- * the underlying app — the senior can tap the flashing box itself.
+ * the directional arrow, the short tap label pill and semi-transparent translation
+ * capsules. It is attached with FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE, so every
+ * tap passes straight through to the underlying app — the senior can tap the
+ * flashing box itself. Interactive banners live in the service's separate
+ * touchable top-card window, NOT here.
  */
 class PassthroughHighlightView(context: Context) : View(context) {
 
@@ -49,10 +51,6 @@ class PassthroughHighlightView(context: Context) : View(context) {
 
     // --- Translation badges -------------------------------------------------
     private val translationBadges = mutableListOf<TranslatedItem>()
-
-    // --- Top banner -----------------------------------------------------------
-    private var bannerKind = BannerKind.NONE
-    private var bannerText: String = ""
 
     // --- Pulse animation ----------------------------------------------------
     private val pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -89,15 +87,19 @@ class PassthroughHighlightView(context: Context) : View(context) {
     }
     private val translationBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#EE064E3B")
+        // Sleeker dark-teal capsule that stays readable without overwhelming
+        // the underlying app.
+        color = Color.parseColor("#DD0B4F4A")
     }
     private val labelPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textSize = 16f * density
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
-    private val bannerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
+    private val translationPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 14.5f * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
     private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -122,12 +124,6 @@ class PassthroughHighlightView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun showBanner(kind: BannerKind, text: String) {
-        bannerKind = kind
-        bannerText = text
-        if (kind != BannerKind.NONE) invalidate()
-    }
-
     fun clearHighlight() {
         highlight = null
         stopPulseIfNeeded()
@@ -139,20 +135,8 @@ class PassthroughHighlightView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun clearBanner() {
-        bannerKind = BannerKind.NONE
-        bannerText = ""
-        invalidate()
-    }
-
-    fun clearAll() {
-        clearHighlight()
-        clearTranslations()
-        clearBanner()
-    }
-
     val hasAnyContent: Boolean
-        get() = highlight != null || translationBadges.isNotEmpty() || bannerKind != BannerKind.NONE
+        get() = highlight != null || translationBadges.isNotEmpty()
 
     // --------------------------------------------------------------------------
     // Drawing
@@ -171,7 +155,7 @@ class PassthroughHighlightView(context: Context) : View(context) {
     }
 
     private fun stopPulseIfNeeded() {
-        if (pulseRunning && translationBadges.isEmpty()) {
+        if (pulseRunning) {
             pulseRunning = false
             pulseAnimator.cancel()
         }
@@ -179,13 +163,8 @@ class PassthroughHighlightView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        // Top banner (below status bar area so it is not clipped).
-        if (bannerKind != BannerKind.NONE && bannerText.isNotBlank()) {
-            drawBanner(canvas)
-        }
-
-        // Translation badges (with vertical collision avoidance so adjacent
-        // badges never stack on top of each other).
+        // Translation capsules (with vertical collision avoidance so adjacent
+        // capsules never stack on top of each other).
         val placedRects = mutableListOf<RectF>()
         translationBadges.forEach { item ->
             drawTranslationBadge(canvas, item, placedRects)
@@ -194,39 +173,6 @@ class PassthroughHighlightView(context: Context) : View(context) {
         // Pulsing guidance box + label + arrow.
         highlight?.let { h ->
             drawPulsingBox(canvas, h)
-        }
-    }
-
-    private fun drawBanner(canvas: Canvas) {
-        val top = statusBarHeight() + 4f * density
-        val horizontalMargin = 16f * density
-        val verticalPad = 12f * density
-        val horizontalPad = 18f * density
-
-        val singleLineMax = screenW - 2 * horizontalMargin - 2 * horizontalPad
-        val lines = wrapText(bannerText, labelPaint, singleLineMax)
-        val lineHeight = labelPaint.textSize * 1.3f
-        val bannerHeight = lines.size * lineHeight + 2 * verticalPad
-        val bannerWidth = min(
-            (screenW - 2 * horizontalMargin).toFloat(),
-            (lines.maxOf { measureTextWidth(it, labelPaint) } + 2 * horizontalPad).toFloat()
-        )
-
-        bannerBgPaint.color = when (bannerKind) {
-            BannerKind.SCAM -> Color.parseColor("#EED50000")
-            BannerKind.PRIVACY -> Color.parseColor("#EE1A237E")
-            else -> Color.parseColor("#EE064E3B")
-        }
-
-        val left = (screenW - bannerWidth) / 2f
-        tempRectF.set(left, top, left + bannerWidth, top + bannerHeight)
-        canvas.drawRoundRect(tempRectF, 14f * density, 14f * density, bannerBgPaint)
-
-        var textY = top + verticalPad + labelPaint.textSize
-        val textX = left + horizontalPad
-        lines.forEach { line ->
-            canvas.drawText(line, textX, textY, labelPaint)
-            textY += lineHeight
         }
     }
 
@@ -315,11 +261,11 @@ class PassthroughHighlightView(context: Context) : View(context) {
         if (item.translatedText == item.originalText) return
 
         val singleLineMax = screenW * 0.7f
-        val lines = wrapText(item.translatedText, labelPaint, singleLineMax)
-        val lineHeight = labelPaint.textSize * 1.25f
-        val textW = lines.maxOf { measureTextWidth(it, labelPaint) }
-        val badgeW = textW + 2 * 10f * density
-        val badgeH = lines.size * lineHeight + 2 * 6f * density
+        val lines = wrapText(item.translatedText, translationPaint, singleLineMax)
+        val lineHeight = translationPaint.textSize * 1.25f
+        val textW = lines.maxOf { measureTextWidth(it, translationPaint) }
+        val badgeW = textW + 2 * 12f * density
+        val badgeH = lines.size * lineHeight + 2 * 7f * density
 
         // Prefer placing the badge just below the node; clamp on-screen and
         // collision-shift downwards if it overlaps the node itself.
@@ -365,11 +311,11 @@ class PassthroughHighlightView(context: Context) : View(context) {
         }
 
         tempRectF.set(left, top, left + badgeW, top + badgeH)
-        canvas.drawRoundRect(tempRectF, 10f * density, 10f * density, translationBgPaint)
-        var textY = top + 6f * density + labelPaint.textSize
-        val textX = left + 10f * density
+        canvas.drawRoundRect(tempRectF, badgeH / 2f, badgeH / 2f, translationBgPaint)
+        var textY = top + 7f * density + translationPaint.textSize
+        val textX = left + 12f * density
         lines.forEach { line ->
-            canvas.drawText(line, textX, textY, labelPaint)
+            canvas.drawText(line, textX, textY, translationPaint)
             textY += lineHeight
         }
         placedRects.add(RectF(tempRectF))

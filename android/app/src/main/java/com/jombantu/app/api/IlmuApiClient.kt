@@ -49,6 +49,37 @@ class IlmuApiClient private constructor(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: IlmuApiClient(context.applicationContext).also { instance = it }
             }
+
+        /**
+         * Noise filter for screen translation: skips blank text, single
+         * characters, bare symbols, and pure numbers / percentages / clocks /
+         * dates / prices that carry no translatable words, plus already-Chinese
+         * text when the target language is ZH (so a Chinese UI never gets
+         * redundant badges or wasted tokens).
+         */
+        fun needsTranslation(text: String, target: AppLanguage): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty() || trimmed.length <= 1) return false
+
+            // Strips spaces, punctuation and currency symbols; what remains must
+            // contain real letters (Latin or CJK) to be worth translating.
+            val letters = trimmed.replace(
+                Regex("[\\s\\p{P}\\p{S}₹$€£¥]"),
+                ""
+            )
+            if (letters.isEmpty()) return false
+            if (letters.all { it.isDigit() }) return false
+
+            val cjkCount = letters.count { it.code in 0x4E00..0x9FFF }
+            val latinWord = Regex("[A-Za-z]{3,}").containsMatchIn(letters)
+
+            if (target == AppLanguage.ZH) {
+                // Mostly-Chinese text with no meaningful Latin words is already
+                // in the target language — no badge needed.
+                if (cjkCount * 2 >= letters.length && !latinWord) return false
+            }
+            return true
+        }
     }
 
     private val appContext = context.applicationContext
@@ -391,7 +422,9 @@ class IlmuApiClient private constructor(context: Context) {
         bearerToken()
         val targetName = language.aiLanguageName
 
-        val toTranslate = nodes.filter { it.visibleText.isNotBlank() }
+        // Filter noise BEFORE the API call: pure numbers/clocks/prices and text
+        // already in the target language never burn tokens.
+        val toTranslate = nodes.filter { needsTranslation(it.visibleText, language) }
         val items = mutableListOf<TranslatedItem>()
         var combinedScamWarning: String? = null
 

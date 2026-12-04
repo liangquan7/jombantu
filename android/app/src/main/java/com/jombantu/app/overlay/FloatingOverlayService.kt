@@ -23,7 +23,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.jombantu.app.MainActivity
@@ -45,8 +47,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Visual states driving the floating bubble's color and label. */
+enum class BubbleVisualState { IDLE, LISTENING, THINKING, GUIDING }
+
 /**
- * Foreground service hosting the DUAL-WINDOW overlay:
+ * Foreground service hosting the overlay windows:
  *
  *  Window 1 — [PassthroughHighlightView]: full-screen, FLAG_NOT_TOUCHABLE |
  *  FLAG_NOT_FOCUSABLE canvas. Taps inside the flashing red box go straight to
@@ -54,6 +59,11 @@ import kotlinx.coroutines.flow.StateFlow
  *
  *  Window 2 — [FloatingControlBubble]: compact draggable edge-snapping pill
  *  (FLAG_NOT_FOCUSABLE) that expands into the senior action panel on tap.
+ *
+ *  Window 3 — Interactive Top Card: a touchable TYPE_APPLICATION_OVERLAY card
+ *  below the status bar showing the live status / explanation / translation
+ *  summary, with Replay / Next / Close action buttons. Banners must be
+ *  interactive, so they can NOT live in the non-touchable Window 1.
  */
 class FloatingOverlayService : Service() {
 
@@ -63,6 +73,11 @@ class FloatingOverlayService : Service() {
 
         private const val ACTION_START = "com.jombantu.app.action.START_OVERLAY"
         private const val ACTION_STOP = "com.jombantu.app.action.STOP_OVERLAY"
+
+        private const val COLOR_EMERALD = 0xFF0D6E66.toInt()
+        private const val COLOR_EMERALD_SOFT = 0xFF34D399.toInt()
+        private const val COLOR_LISTENING_RED = 0xFFDC2626.toInt()
+        private const val COLOR_THINKING_AMBER = 0xFFD97706.toInt()
 
         @Volatile
         private var _isRunning = false
@@ -98,6 +113,20 @@ class FloatingOverlayService : Service() {
     private var bubbleView: View? = null
     private var expandedPanel: ViewGroup? = null
 
+    // Window 3 — interactive top result / guidance card.
+    private var topCardView: ViewGroup? = null
+    private var topCardContentView: ViewGroup? = null
+    private var topCardTextView: TextView? = null
+    private var topCardActionBar: LinearLayout? = null
+    private var topCardReplayBtn: TextView? = null
+    private var topCardNextBtn: TextView? = null
+    private var topCardCloseBtn: TextView? = null
+    private var topCardHasContent = false
+    private var topCardText: String = ""
+
+    @Volatile
+    private var bubbleState = BubbleVisualState.IDLE
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val voiceHelper: VoiceHelper by lazy { VoiceHelper.get(this) }
     private val guidanceController: GuidanceController by lazy {
@@ -116,21 +145,26 @@ class FloatingOverlayService : Service() {
         override fun clearHighlight() {
             highlightView?.clearHighlight()
         }
-        override fun showBanner(kind: BannerKind, text: String) {
-            highlightView?.showBanner(kind, text)
+        override fun showBanner(kind: BannerKind, text: String, isLoading: Boolean) {
+            showTopCard(kind, text, isLoading)
         }
         override fun clearBanner() {
-            highlightView?.clearBanner()
+            hideTopCard()
+        }
+        override fun updateBubbleState(state: BubbleVisualState) {
+            updateBubbleStatus(state)
         }
         override suspend fun hideOverlayForScreenshot() {
             highlightView?.visibility = View.GONE
             bubbleView?.visibility = View.GONE
             expandedPanel?.visibility = View.GONE
+            topCardView?.visibility = View.GONE
         }
         override fun restoreOverlayAfterScreenshot() {
             highlightView?.visibility = View.VISIBLE
             bubbleView?.visibility = View.VISIBLE
             expandedPanel?.visibility = View.VISIBLE
+            if (topCardHasContent) topCardView?.visibility = View.VISIBLE
         }
         override fun showTranslations(items: List<TranslatedItem>) {
             highlightView?.showTranslations(items)
@@ -159,6 +193,7 @@ class FloatingOverlayService : Service() {
         startInForeground()
         addHighlightWindow()
         addBubbleWindow()
+        addTopCardWindow()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -206,8 +241,7 @@ class FloatingOverlayService : Service() {
             } catch (e: Exception) {
                 android.util.Log.w("JomBantuOverlay", "Microphone FGS fallback to specialUse", e)
                 startForeground(
-                    NOTIFICATION_ID,
-                    notification,
+                    NOTIFICATION_ID, notification,
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 )
             }
@@ -288,7 +322,7 @@ class FloatingOverlayService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun addBubbleWindow() {
         val density = resources.displayMetrics.density
-        val bubbleSize = (56 * density).toInt()
+        val bubbleSize = (60 * density).toInt()
 
         val bubble = TextView(this).apply {
             text = currentBubbleLabel()
@@ -296,15 +330,11 @@ class FloatingOverlayService : Service() {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#EE064E3B"))
-                setStroke((3 * density).toInt(), Color.WHITE)
-            }
             maxLines = 1
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.MIDDLE
         }
+        renderBubble(bubble, BubbleVisualState.IDLE)
 
         val params = WindowManager.LayoutParams(
             bubbleSize,
@@ -323,6 +353,50 @@ class FloatingOverlayService : Service() {
 
         windowManager.addView(bubble, params)
         bubbleView = bubble
+    }
+
+    private fun renderBubble(bubble: TextView, state: BubbleVisualState) {
+        val density = resources.displayMetrics.density
+        val bgColor: Int
+        val ringColor: Int
+        val label: String
+        when (state) {
+            BubbleVisualState.IDLE -> {
+                bgColor = COLOR_EMERALD
+                ringColor = Color.WHITE
+                label = currentBubbleLabel()
+            }
+            BubbleVisualState.LISTENING -> {
+                bgColor = COLOR_LISTENING_RED
+                ringColor = Color.WHITE
+                label = when (LanguageManager.language.value) {
+                    AppLanguage.ZH -> "⏹ 说完"
+                    AppLanguage.BM -> "⏹ Siap"
+                    AppLanguage.EN -> "⏹ Done"
+                }
+            }
+            BubbleVisualState.THINKING -> {
+                bgColor = COLOR_THINKING_AMBER
+                ringColor = Color.WHITE
+                label = "⏳"
+            }
+            BubbleVisualState.GUIDING -> {
+                bgColor = COLOR_EMERALD
+                ringColor = COLOR_EMERALD_SOFT
+                label = currentBubbleLabel()
+            }
+        }
+        bubble.text = label
+        bubble.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(bgColor)
+            setStroke((2.5 * density).toInt(), ringColor)
+        }
+    }
+
+    fun updateBubbleStatus(state: BubbleVisualState) {
+        bubbleState = state
+        (bubbleView as? TextView)?.let { renderBubble(it, state) }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -394,6 +468,224 @@ class FloatingOverlayService : Service() {
     }
 
     // ------------------------------------------------------------------------
+    // Window 3 — interactive top result / guidance card
+    // ------------------------------------------------------------------------
+
+    private fun addTopCardWindow() {
+        val density = resources.displayMetrics.density
+        val context = this
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = 18 * density
+                setColor(0xF50D5C56.toInt())
+                setStroke((2 * density).toInt(), 0x66FFFFFF)
+            }
+            elevation = 6 * density
+        }
+
+        val scrollView = MaxHeightScrollView(context, (180 * density).toInt()).apply {
+            isVerticalScrollBarEnabled = false
+        }
+        val textView = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setLineSpacing(2f * density, 1f)
+            setPadding(
+                (16 * density).toInt(), (12 * density).toInt(),
+                (16 * density).toInt(), (8 * density).toInt()
+            )
+        }
+        scrollView.addView(
+            textView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        card.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val actionReplay = TextView(context)
+        val actionNext = TextView(context)
+        val actionClose = TextView(context)
+        val actionBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                (12 * density).toInt(), (4 * density).toInt(),
+                (12 * density).toInt(), (10 * density).toInt()
+            )
+        }
+        listOf(actionReplay, actionNext, actionClose).forEach { btn ->
+            actionBar.addView(
+                btn,
+                LinearLayout.LayoutParams(0, (40 * density).toInt(), 1f).apply {
+                    marginStart = (3 * density).toInt()
+                    marginEnd = (3 * density).toInt()
+                }
+            )
+        }
+        styleTopCardButton(actionReplay)
+        styleTopCardButton(actionNext)
+        styleTopCardButton(actionClose)
+        actionReplay.setOnClickListener {
+            if (topCardText.isNotBlank()) {
+                serviceScope.launch {
+                    voiceHelper.speak(topCardText, LanguageManager.language.value)
+                }
+            }
+        }
+        actionNext.setOnClickListener {
+            guidanceController.triggerNextStepManually()
+        }
+        actionClose.setOnClickListener { dismissTopCardAndStopEverything() }
+        card.addView(
+            actionBar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val root = FrameLayout(context).apply {
+            setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+            addView(
+                card,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            visibility = View.GONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = statusBarHeightPx() + (8 * density).toInt()
+        }
+
+        windowManager.addView(root, params)
+        topCardView = root
+        topCardContentView = card
+        topCardTextView = textView
+        topCardActionBar = actionBar
+        topCardReplayBtn = actionReplay
+        topCardNextBtn = actionNext
+        topCardCloseBtn = actionClose
+    }
+
+    private fun styleTopCardButton(btn: TextView) {
+        val density = resources.displayMetrics.density
+        btn.apply {
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            isSingleLine = true
+            background = GradientDrawable().apply {
+                cornerRadius = 20 * density
+                setColor(0x59FFFFFF)
+            }
+        }
+    }
+
+    private fun showTopCard(kind: BannerKind, text: String, isLoading: Boolean) {
+        val card = topCardContentView ?: return
+        val density = resources.displayMetrics.density
+        topCardText = text
+        topCardHasContent = true
+
+        (card.background as? GradientDrawable)?.setColor(
+            when (kind) {
+                BannerKind.PRIVACY -> 0xF51E3A8A.toInt()
+                BannerKind.SCAM -> 0xF5B91C1C.toInt()
+                else -> 0xF50D5C56.toInt()
+            }
+        )
+        topCardTextView?.text = text
+        topCardActionBar?.visibility =
+            if (isLoading) View.GONE else View.VISIBLE
+        topCardNextBtn?.visibility =
+            if (!isLoading && guidanceController.isGuidanceActive) View.VISIBLE else View.GONE
+        refreshTopCardLabels()
+
+        topCardView?.let { root ->
+            if (root.visibility != View.VISIBLE) {
+                root.alpha = 0f
+                root.visibility = View.VISIBLE
+                root.animate().alpha(1f).setDuration(150).start()
+            }
+        }
+    }
+
+    private fun hideTopCard() {
+        topCardHasContent = false
+        topCardText = ""
+        topCardView?.visibility = View.GONE
+    }
+
+    private fun refreshTopCardLabels() {
+        val lang = LanguageManager.language.value
+        topCardReplayBtn?.text = when (lang) {
+            AppLanguage.ZH -> "🔊 重听"
+            AppLanguage.BM -> "🔊 Ulang"
+            AppLanguage.EN -> "🔊 Replay"
+        }
+        topCardNextBtn?.text = when (lang) {
+            AppLanguage.ZH -> "⏭ 下一步"
+            AppLanguage.BM -> "⏭ Seterusnya"
+            AppLanguage.EN -> "⏭ Next"
+        }
+        topCardCloseBtn?.text = when (lang) {
+            AppLanguage.ZH -> "✕ 关闭"
+            AppLanguage.BM -> "✕ Tutup"
+            AppLanguage.EN -> "✕ Close"
+        }
+    }
+
+    private fun dismissTopCardAndStopEverything() {
+        voiceHelper.stopSpeaking()
+        guidanceController.stopGuidance(showNotice = false)
+        highlightView?.clearHighlight()
+        highlightView?.clearTranslations()
+        screenTranslator.clearTranslation()
+        hideTopCard()
+    }
+
+    private fun statusBarHeightPx(): Int {
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId)
+        else (24 * resources.displayMetrics.density).toInt()
+    }
+
+    /** ScrollView that never grows past [maxHeightPx]; content scrolls instead. */
+    private class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) :
+        ScrollView(context) {
+        override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+            super.onMeasure(widthSpec, heightSpec)
+            if (measuredHeight > maxHeightPx) {
+                setMeasuredDimension(measuredWidth, maxHeightPx)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Expanded action panel (still inside Window 2's overlay stack)
     // ------------------------------------------------------------------------
 
@@ -402,13 +694,14 @@ class FloatingOverlayService : Service() {
         val strings = stringsForCurrentLanguage()
         val density = resources.displayMetrics.density
         val context = this
+        val lang = LanguageManager.language.value
 
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = 18 * density
-                setColor(Color.parseColor("#F5FFFFFF"))
-                setStroke((2 * density).toInt(), Color.parseColor("#FF064E3B"))
+                setColor(0xF5FFFFFF.toInt())
+                setStroke((2 * density).toInt(), 0xFF064E3B.toInt())
             }
             setPadding(
                 (14 * density).toInt(), (12 * density).toInt(),
@@ -427,7 +720,7 @@ class FloatingOverlayService : Service() {
 
         // Top header row with title + clear "Hide / 收起 ✕" button so the panel can
         // always be closed without stopping the floating bubble.
-        val dismissLabel = when (LanguageManager.language.value) {
+        val dismissLabel = when (lang) {
             AppLanguage.ZH -> "收起 ✕"
             AppLanguage.BM -> "Tutup ✕"
             AppLanguage.EN -> "Hide ✕"
@@ -442,20 +735,20 @@ class FloatingOverlayService : Service() {
         }
         val titleView = TextView(context).apply {
             text = strings.appTitle
-            setTextColor(Color.parseColor("#FF064E3B"))
+            setTextColor(0xFF064E3B.toInt())
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val dismissBtn = TextView(context).apply {
             text = dismissLabel
-            setTextColor(Color.parseColor("#FF1F2937"))
+            setTextColor(0xFF1F2937.toInt())
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 cornerRadius = 10 * density
-                setColor(Color.parseColor("#FFE5E7EB"))
+                setColor(0xFFE5E7EB.toInt())
             }
             setPadding(
                 (12 * density).toInt(), (6 * density).toInt(),
@@ -468,64 +761,82 @@ class FloatingOverlayService : Service() {
         panel.addView(headerRow)
         panel.addView(spacing(10f, density))
 
-        fun actionButton(label: String, bg: Int, onClick: () -> Unit): TextView =
-            TextView(context).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    cornerRadius = 12 * density
-                    setColor(bg)
-                }
-                setPadding(0, (12 * density).toInt(), 0, (12 * density).toInt())
-                setOnClickListener { onClick() }
+        // --- 2x2 grid of action tiles ---------------------------------------
+        val tiles = listOf(
+            TileAction("🎤", tileLabelVoiceGuide(lang), COLOR_EMERALD) {
+                collapsePanel()
+                highlightView?.clearTranslations()
+                serviceScope.launch { startVoiceGuidance() }
+            },
+            TileAction("👀", tileLabelExplain(lang), 0xFF0F766E.toInt()) {
+                collapsePanel()
+                highlightView?.clearTranslations()
+                guidanceController.explainCurrentScreen()
+            },
+            TileAction("🌐", tileLabelTranslate(lang), 0xFF0369A1.toInt()) {
+                collapsePanel()
+                guidanceController.cancelActiveGuidanceOnly()
+                serviceScope.launch { screenTranslator.translateCurrentScreen() }
+            },
+            TileAction("🔐", tileLabelVault(lang), 0xFF4F46E5.toInt()) {
+                collapsePanel()
+                onQuickPasswordAction(ElderAccessibilityService.instance?.lastEventPackageName)
             }
+        )
 
-        // 1. Guide me (voice) & Explain current screen
-        panel.addView(actionButton(strings.bubbleGuideMe, Color.parseColor("#FF064E3B")) {
-            collapsePanel()
-            highlightView?.clearTranslations()
-            serviceScope.launch { startVoiceGuidance() }
-        })
-        panel.addView(spacing(6f, density))
-        panel.addView(actionButton(strings.bubblePresetExplain, Color.parseColor("#FF0B6E4F")) {
-            collapsePanel()
-            highlightView?.clearTranslations()
-            guidanceController.explainCurrentScreen()
-        })
+        fun addTileRow(first: TileAction, second: TileAction) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            row.addView(actionTile(first, density))
+            row.addView(actionTile(second, density))
+            panel.addView(row)
+        }
 
-        // 2. Translate screen
-        panel.addView(spacing(6f, density))
-        panel.addView(actionButton(strings.bubbleTranslate, Color.parseColor("#FF0288D1")) {
-            collapsePanel()
-            guidanceController.cancelActiveGuidanceOnly()
-            serviceScope.launch { screenTranslator.translateCurrentScreen() }
-        })
+        addTileRow(tiles[0], tiles[1])
+        panel.addView(spacing(8f, density))
+        addTileRow(tiles[2], tiles[3])
+        panel.addView(spacing(10f, density))
 
-        // 3. Vault quick action (Phase 3 hook)
-        panel.addView(spacing(6f, density))
-        panel.addView(actionButton(strings.bubbleVault, Color.parseColor("#FF5E35B1")) {
-            collapsePanel()
-            onQuickPasswordAction(ElderAccessibilityService.instance?.lastEventPackageName)
-        })
-
-        // 4. Stop guidance + close bubble
-        panel.addView(spacing(6f, density))
-        panel.addView(actionButton(strings.bubbleClear, Color.parseColor("#FF616161")) {
-            collapsePanel()
-            clearOverlayAndStopGuidance()
-        })
-        panel.addView(spacing(6f, density))
-        panel.addView(actionButton(strings.bubbleClose, Color.parseColor("#FFB71C1C")) {
-            collapsePanel()
-            FloatingOverlayService.stop(this)
-        })
+        // --- Compact bottom utility row --------------------------------------
+        val clearLabel = when (lang) {
+            AppLanguage.ZH -> "清除画面"
+            AppLanguage.BM -> "Kosongkan"
+            AppLanguage.EN -> "Clear Screen"
+        }
+        val closeLabel = when (lang) {
+            AppLanguage.ZH -> "彻底关闭"
+            AppLanguage.BM -> "Tutup Sepenuhnya"
+            AppLanguage.EN -> "Close Bubble"
+        }
+        val utilityRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        utilityRow.addView(
+            utilityPill(clearLabel, 0xFF4B5563.toInt(), density) {
+                collapsePanel()
+                clearOverlayAndStopGuidance()
+            }
+        )
+        utilityRow.addView(
+            utilityPill(closeLabel, 0xFFB91C1C.toInt(), density) {
+                collapsePanel()
+                FloatingOverlayService.stop(this@FloatingOverlayService)
+            }
+        )
+        panel.addView(utilityRow)
 
         val panelWidth = min(
             (resources.displayMetrics.widthPixels * 0.62f).toInt(),
-            (240 * density).toInt()
+            (236 * density).toInt()
         )
         val panelParams = WindowManager.LayoutParams(
             panelWidth,
@@ -543,6 +854,75 @@ class FloatingOverlayService : Service() {
 
         windowManager.addView(panel, panelParams)
         expandedPanel = panel
+    }
+
+    private fun actionTile(spec: TileAction, density: Float): View {
+        val context = this
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            elevation = 2 * density
+            background = GradientDrawable().apply {
+                cornerRadius = 14 * density
+                setColor(spec.color)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, (78 * density).toInt(), 1f).apply {
+                marginStart = (3 * density).toInt()
+                marginEnd = (3 * density).toInt()
+            }
+            val iconView = TextView(context).apply {
+                text = spec.icon
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                gravity = Gravity.CENTER
+            }
+            val labelView = TextView(context).apply {
+                text = spec.label
+                setTextColor(Color.WHITE)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                isSingleLine = true
+            }
+            addView(
+                iconView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(
+                labelView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = (2 * density).toInt() }
+            )
+            setOnClickListener { spec.action() }
+        }
+    }
+
+    private fun utilityPill(label: String, bgColor: Int, density: Float, onClick: () -> Unit): View {
+        val context = this
+        return TextView(context).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            isSingleLine = true
+            background = GradientDrawable().apply {
+                cornerRadius = 18 * density
+                setColor(bgColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, (40 * density).toInt(), 1f).apply {
+                marginStart = (3 * density).toInt()
+                marginEnd = (3 * density).toInt()
+            }
+            setPadding((4 * density).toInt(), 0, (4 * density).toInt(), 0)
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun spacing(heightDp: Float, density: Float): View =
@@ -600,6 +980,7 @@ class FloatingOverlayService : Service() {
         guidanceController.stopGuidance(showNotice = false)
         screenTranslator.clearTranslation()
         voiceHelper.stopSpeaking()
+        hideTopCard()
     }
 
     private fun stringsForCurrentLanguage(): com.jombantu.app.ui.i18n.AppStrings =
@@ -614,13 +995,45 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun tileLabelVoiceGuide(lang: AppLanguage) = when (lang) {
+        AppLanguage.ZH -> "语音教我"
+        AppLanguage.BM -> "Pandu Suara"
+        AppLanguage.EN -> "Voice Guide"
+    }
+
+    private fun tileLabelExplain(lang: AppLanguage) = when (lang) {
+        AppLanguage.ZH -> "解释页面"
+        AppLanguage.BM -> "Terangkan"
+        AppLanguage.EN -> "Explain"
+    }
+
+    private fun tileLabelTranslate(lang: AppLanguage) = when (lang) {
+        AppLanguage.ZH -> "翻译屏幕"
+        AppLanguage.BM -> "Terjemah"
+        AppLanguage.EN -> "Translate"
+    }
+
+    private fun tileLabelVault(lang: AppLanguage) = when (lang) {
+        AppLanguage.ZH -> "存/查密码"
+        AppLanguage.BM -> "Kata Laluan"
+        AppLanguage.EN -> "Password"
+    }
+
     private fun removeAllWindows() {
         highlightView?.let { runCatching { windowManager.removeView(it) } }
         expandedPanel?.let { runCatching { windowManager.removeView(it) } }
         bubbleView?.let { runCatching { windowManager.removeView(it) } }
+        topCardView?.let { runCatching { windowManager.removeView(it) } }
         highlightView = null
         expandedPanel = null
         bubbleView = null
+        topCardView = null
+        topCardContentView = null
+        topCardTextView = null
+        topCardActionBar = null
+        topCardReplayBtn = null
+        topCardNextBtn = null
+        topCardCloseBtn = null
     }
 
     // ------------------------------------------------------------------
@@ -636,8 +1049,16 @@ class FloatingOverlayService : Service() {
     }
 
     fun notifyLanguageChanged() {
-        bubbleView?.let { view ->
-            (view as? TextView)?.text = currentBubbleLabel()
-        }
+        (bubbleView as? TextView)?.let { renderBubble(it, bubbleState) }
+        refreshTopCardLabels()
+        topCardNextBtn?.visibility =
+            if (topCardHasContent && guidanceController.isGuidanceActive) View.VISIBLE else View.GONE
     }
+
+    private data class TileAction(
+        val icon: String,
+        val label: String,
+        val color: Int,
+        val action: () -> Unit
+    )
 }
