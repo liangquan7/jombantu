@@ -140,6 +140,8 @@ fun PermissionsScreen(strings: AppStrings) {
                 ) == PackageManager.PERMISSION_GRANTED
                 accessibilityEnabledInSettings = isAccessibilityServiceEnabledInSettings(context)
                 autofillEnabled = isJomBantuTheAutofillProvider(context)
+                bankingAssistEnabled = ElderAccessibilityService.isBankingAssistAllowed(context)
+                consentAccepted = IlmuApiClient.isPrivacyConsentAccepted(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

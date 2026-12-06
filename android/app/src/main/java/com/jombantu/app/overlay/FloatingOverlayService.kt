@@ -128,11 +128,15 @@ class FloatingOverlayService : Service() {
     private var topCardView: ViewGroup? = null
     private var topCardContentView: ViewGroup? = null
     private var topCardDragHintView: TextView? = null
+    private var topCardHeaderCloseBtn: TextView? = null
     private var topCardTextView: TextView? = null
     private var topCardActionBar: LinearLayout? = null
     private var topCardReplayBtn: TextView? = null
     private var topCardNextBtn: TextView? = null
+    private var topCardDoneBtn: TextView? = null
     private var topCardCloseBtn: TextView? = null
+    private var topCardKind: BannerKind = BannerKind.INSTRUCTION
+    private var topCardIsLoading = false
     private var topCardHasContent = false
     private var topCardText: String = ""
     private var topCardAtBottom = false
@@ -582,9 +586,9 @@ class FloatingOverlayService : Service() {
         val dragHandle = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (30 * density).toInt()
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
             addView(
                 View(context).apply {
@@ -604,6 +608,37 @@ class FloatingOverlayService : Service() {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
+            )
+        }
+        // Compact close icon at the top-right of the drag header when the
+        // bottom bar is showing the 3 active-guidance buttons (Replay / Next /
+        // Done) or while loading, so the user can always dismiss immediately.
+        val headerCloseBtn = TextView(context).apply {
+            text = "✕"
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0x40FFFFFF)
+            }
+            setOnClickListener { dismissTopCardAndStopEverything() }
+            visibility = View.GONE
+        }
+        val headerBar = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (34 * density).toInt()
+            )
+            addView(dragHandle)
+            addView(
+                headerCloseBtn,
+                FrameLayout.LayoutParams(
+                    (30 * density).toInt(),
+                    (24 * density).toInt(),
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                ).apply { marginEnd = (10 * density).toInt() }
             )
         }
 
@@ -630,7 +665,7 @@ class FloatingOverlayService : Service() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
-        card.addView(dragHandle)
+        card.addView(headerBar)
         card.addView(
             scrollView,
             LinearLayout.LayoutParams(
@@ -641,6 +676,7 @@ class FloatingOverlayService : Service() {
 
         val actionReplay = TextView(context)
         val actionNext = TextView(context)
+        val actionDone = TextView(context)
         val actionClose = TextView(context)
         val actionBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -650,7 +686,7 @@ class FloatingOverlayService : Service() {
                 (12 * density).toInt(), (10 * density).toInt()
             )
         }
-        listOf(actionReplay, actionNext, actionClose).forEach { btn ->
+        listOf(actionReplay, actionNext, actionDone, actionClose).forEach { btn ->
             actionBar.addView(
                 btn,
                 LinearLayout.LayoutParams(0, (40 * density).toInt(), 1f).apply {
@@ -661,6 +697,7 @@ class FloatingOverlayService : Service() {
         }
         styleTopCardButton(actionReplay)
         styleTopCardButton(actionNext)
+        styleTopCardButton(actionDone, highlightEmerald = true)
         styleTopCardButton(actionClose)
         actionReplay.setOnClickListener {
             if (topCardText.isNotBlank()) {
@@ -671,6 +708,9 @@ class FloatingOverlayService : Service() {
         }
         actionNext.setOnClickListener {
             guidanceController.triggerNextStepManually()
+        }
+        actionDone.setOnClickListener {
+            guidanceController.markCompletedByUser()
         }
         actionClose.setOnClickListener { dismissTopCardAndStopEverything() }
         card.addView(
@@ -728,10 +768,12 @@ class FloatingOverlayService : Service() {
         topCardView = root
         topCardContentView = card
         topCardDragHintView = dragHint
+        topCardHeaderCloseBtn = headerCloseBtn
         topCardTextView = textView
         topCardActionBar = actionBar
         topCardReplayBtn = actionReplay
         topCardNextBtn = actionNext
+        topCardDoneBtn = actionDone
         topCardCloseBtn = actionClose
     }
 
@@ -878,7 +920,7 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun styleTopCardButton(btn: TextView) {
+    private fun styleTopCardButton(btn: TextView, highlightEmerald: Boolean = false) {
         val density = resources.displayMetrics.density
         btn.apply {
             setTextColor(Color.WHITE)
@@ -889,7 +931,12 @@ class FloatingOverlayService : Service() {
             isSingleLine = true
             background = GradientDrawable().apply {
                 cornerRadius = 20 * density
-                setColor(0x59FFFFFF)
+                if (highlightEmerald) {
+                    setColor(0xFF10B981.toInt())
+                    setStroke((1.5f * density).toInt(), 0xAAFFFFFF.toInt())
+                } else {
+                    setColor(0x59FFFFFF)
+                }
             }
         }
     }
@@ -899,6 +946,8 @@ class FloatingOverlayService : Service() {
         val density = resources.displayMetrics.density
         topCardText = text
         topCardHasContent = true
+        topCardKind = kind
+        topCardIsLoading = isLoading
 
         (card.background as? GradientDrawable)?.apply {
             // ~80% opacity: white text stays crisp while screen content faintly
@@ -913,14 +962,7 @@ class FloatingOverlayService : Service() {
             setStroke((1.5f * density).toInt(), 0x55FFFFFF)
         }
         topCardTextView?.text = text
-        topCardActionBar?.visibility =
-            if (isLoading) View.GONE else View.VISIBLE
-        topCardNextBtn?.visibility =
-            if (!isLoading && guidanceController.isGuidanceActive && kind == BannerKind.INSTRUCTION) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+        updateTopCardButtonVisibility()
         refreshTopCardLabels()
 
         topCardView?.let { root ->
@@ -948,6 +990,18 @@ class FloatingOverlayService : Service() {
         snapTopCardTo(false, animate = false)
     }
 
+    private fun updateTopCardButtonVisibility() {
+        val showGuidanceControls =
+            !topCardIsLoading && guidanceController.isGuidanceActive && topCardKind == BannerKind.INSTRUCTION
+        topCardActionBar?.visibility = if (topCardIsLoading) View.GONE else View.VISIBLE
+        topCardNextBtn?.visibility = if (showGuidanceControls) View.VISIBLE else View.GONE
+        topCardDoneBtn?.visibility = if (showGuidanceControls) View.VISIBLE else View.GONE
+        topCardCloseBtn?.visibility = if (!topCardIsLoading && !showGuidanceControls) View.VISIBLE else View.GONE
+        // Compact header close button appears whenever the bottom Close button
+        // is not shown (active guidance 3-button bar or loading state).
+        topCardHeaderCloseBtn?.visibility = if (topCardIsLoading || showGuidanceControls) View.VISIBLE else View.GONE
+    }
+
     private fun refreshTopCardLabels() {
         val lang = LanguageManager.language.value
         topCardDragHintView?.text = when (lang) {
@@ -965,10 +1019,20 @@ class FloatingOverlayService : Service() {
             AppLanguage.BM -> "⏭ Seterusnya"
             AppLanguage.EN -> "⏭ Next"
         }
+        topCardDoneBtn?.text = when (lang) {
+            AppLanguage.ZH -> "✓ 完成"
+            AppLanguage.BM -> "✓ Siap"
+            AppLanguage.EN -> "✓ Done"
+        }
         topCardCloseBtn?.text = when (lang) {
             AppLanguage.ZH -> "✕ 关闭"
             AppLanguage.BM -> "✕ Tutup"
             AppLanguage.EN -> "✕ Close"
+        }
+        topCardHeaderCloseBtn?.contentDescription = when (lang) {
+            AppLanguage.ZH -> "关闭"
+            AppLanguage.BM -> "Tutup"
+            AppLanguage.EN -> "Close"
         }
     }
 
@@ -1400,10 +1464,12 @@ class FloatingOverlayService : Service() {
         topCardView = null
         topCardContentView = null
         topCardDragHintView = null
+        topCardHeaderCloseBtn = null
         topCardTextView = null
         topCardActionBar = null
         topCardReplayBtn = null
         topCardNextBtn = null
+        topCardDoneBtn = null
         topCardCloseBtn = null
     }
 
@@ -1422,8 +1488,7 @@ class FloatingOverlayService : Service() {
     fun notifyLanguageChanged() {
         (bubbleView as? TextView)?.let { renderBubble(it, bubbleState) }
         refreshTopCardLabels()
-        topCardNextBtn?.visibility =
-            if (topCardHasContent && guidanceController.isGuidanceActive) View.VISIBLE else View.GONE
+        if (topCardHasContent) updateTopCardButtonVisibility()
     }
 
     private data class TileAction(

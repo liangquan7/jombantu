@@ -71,4 +71,32 @@ class TranslationNoiseFilterTest {
         assertFalse(isNoise("Settings"))
         assertFalse(isNoise("Pay"))
     }
+
+    @Test
+    fun detectsCanvasRenderedBookOrImageScreensWithHeaderOnly() {
+        val screenH = 3168
+        // Novel reader / PDF viewer: only top chapter header and bottom page counter
+        // exist in the accessibility tree while the entire page body is Canvas-drawn.
+        val novelHeaderOnly = listOf(
+            Triple("< 第127章 明天我不管做什么，你都会配合我...", 90, 180),
+            Triple("2848/3443", 2980, 3050),
+            Triple("19:12", 2980, 3050)
+        )
+        assertFalse(
+            "Header-only Canvas reader screen must trigger full-page Vision translation",
+            ScreenTranslator.hasMainBodyAccessibilityText(novelHeaderOnly, screenH)
+        )
+
+        // Normal readable Android screen (Settings / SMS / web article) has real text
+        // inside the main body band (14%..88%) and must stay on the fast text path.
+        val normalArticle = listOf(
+            Triple("Chapter 127", 90, 180),
+            Triple("Chen Hui was frantically stuffing the script into her bag.", 700, 860),
+            Triple("Suddenly a bottle of water appeared in front of her.", 900, 1060)
+        )
+        assertTrue(
+            "Normal screen with readable body nodes must use fast accessibility text path",
+            ScreenTranslator.hasMainBodyAccessibilityText(normalArticle, screenH)
+        )
+    }
 }

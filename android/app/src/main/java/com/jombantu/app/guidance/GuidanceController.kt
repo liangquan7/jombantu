@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.view.WindowManager
 import com.jombantu.app.accessibility.ElderAccessibilityService
+import com.jombantu.app.accessibility.PrivacyPauseReason
 import com.jombantu.app.accessibility.PrivacyShieldState
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.model.GuidanceStatus
@@ -42,14 +43,40 @@ class GuidanceController(
 ) {
     companion object {
         private const val MAX_STEPS = 12
-        private const val DEBOUNCE_MS = 1200L
-        private const val EVENT_POLL_MS = 400L
+        private const val DEBOUNCE_MS = 650L
+        private const val EVENT_POLL_MS = 200L
 
         /** Cap on the total debounce wait from the first pending event. */
-        private const val MAX_DEBOUNCE_WAIT_MS = 3_000L
+        private const val MAX_DEBOUNCE_WAIT_MS = 1_500L
+
+        /** Minimum interval between zero-token local screen-diff checks. */
+        private const val CONTENT_DIFF_INTERVAL_MS = 650L
+
+        /** Max cloud TTS wait during live guidance before instant local TTS fallback. */
+        private const val GUIDANCE_TTS_MAX_CLOUD_WAIT_MS = 3_200L
 
         /** Abandoned guidance sessions auto-stop after this idle period. */
         private const val SESSION_IDLE_TIMEOUT_MS = 180_000L
+
+        /**
+         * Pure-Kotlin structural screen diff: returns true when visible screen
+         * labels changed substantially enough to indicate a real page or tab
+         * transition (e.g., Facebook Home -> Profile inside a single Activity),
+         * while ignoring minor in-place churn like rotating ad banners or search
+         * tickers (where most visible labels remain identical).
+         */
+        fun hasSubstantialScreenChange(
+            previousLabels: Set<String>,
+            currentLabels: Set<String>
+        ): Boolean {
+            if (previousLabels.isEmpty() || currentLabels.isEmpty()) return false
+            val unionSize = (previousLabels + currentLabels).size
+            if (unionSize == 0) return false
+            val sharedSize = previousLabels.intersect(currentLabels).size
+            val diffCount = unionSize - sharedSize
+            val changedRatio = diffCount.toDouble() / unionSize.toDouble()
+            return changedRatio >= 0.38 && diffCount >= 4
+        }
     }
 
     interface OverlayBridge {
@@ -98,6 +125,10 @@ class GuidanceController(
      */
     @Volatile private var lastTargetSignature: String? = null
     @Volatile private var lastTargetScreenSignature: String? = null
+    /** Stable element key (pkg + label + quantized rect), immune to rotating ad banners elsewhere on screen. */
+    @Volatile private var lastTargetElementKey: String? = null
+    /** Visible labels of the last guided screen for zero-token structural page-change detection. */
+    @Volatile private var lastGuidedScreenLabels: Set<String> = emptySet()
 
     /** Cross-app session drift guard: the app this guidance session belongs to. */
     @Volatile private var sessionTargetPackage: String? = null
@@ -138,6 +169,8 @@ class GuidanceController(
                 lastTargetNodeId = null
                 lastTargetSignature = null
                 lastTargetScreenSignature = null
+                lastTargetElementKey = null
+                lastGuidedScreenLabels = emptySet()
                 sessionTargetPackage = null
                 sessionLastActivityAt = System.currentTimeMillis()
                 visionFailed = false
@@ -163,6 +196,52 @@ class GuidanceController(
         if (activeGoal == null) return
         scope.launch {
             pumpOnce(force = true)
+        }
+    }
+
+    /**
+     * Explicit completion triggered by the user tapping "✓ Done" on the
+     * floating guidance card: immediately stops the guidance loop, cancels any
+     * in-flight step planning, clears the red highlight box, and displays a
+     * celebratory completion card until the user manually taps Close.
+     */
+    fun markCompletedByUser() {
+        val myToken = sessionToken.incrementAndGet()
+        voiceCaptureJob?.cancel()
+        voiceCaptureJob = null
+        earlyFinishVoiceRequested = false
+        loopJob?.cancel()
+        loopJob = null
+        activePlanJob?.cancel()
+        activePlanJob = null
+        activeGoal = null
+        scope.launch {
+            stateMutex.withLock {
+                activeGoal = null
+                completedSteps = mutableListOf()
+                stepCount = 0
+                lastScreenSignature = null
+                lastHighlightRect = null
+                lastHighlightLabel = null
+                lastSpokenInstruction = null
+                lastGuidedPackage = null
+                lastTargetNodeId = null
+                lastTargetSignature = null
+                lastTargetScreenSignature = null
+                lastTargetElementKey = null
+                lastGuidedScreenLabels = emptySet()
+                loopJob?.cancel()
+                loopJob = null
+                activePlanJob?.cancel()
+                activePlanJob = null
+            }
+            voiceHelper.cancelRecording()
+            overlay.clearHighlight()
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+            if (myToken != sessionToken.get()) return@launch
+            val strings = currentStrings()
+            overlay.showBanner(BannerKind.INSTRUCTION, "🎉 ${strings.guidanceDone}", isLoading = false)
+            speak(strings.guidanceDone, fastGuidance = true)
         }
     }
 
@@ -327,6 +406,8 @@ class GuidanceController(
                 lastTargetNodeId = null
                 lastTargetSignature = null
                 lastTargetScreenSignature = null
+                lastTargetElementKey = null
+                lastGuidedScreenLabels = emptySet()
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -343,8 +424,9 @@ class GuidanceController(
             }
             service.refreshShieldStateLive()
             if (service.currentShieldState == PrivacyShieldState.PAUSED) {
-                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
-                speak(strings.privacyPaused)
+                val pauseMsg = privacyPauseMessage(service, strings)
+                overlay.showBanner(BannerKind.PRIVACY, pauseMsg)
+                speak(pauseMsg)
                 return@launch
             }
 
@@ -359,8 +441,9 @@ class GuidanceController(
             if (snapshot == null) {
                 if (myToken != sessionToken.get()) return@launch
                 if (service.currentShieldState == PrivacyShieldState.PAUSED) {
-                    overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
-                    speak(strings.privacyPaused)
+                    val pauseMsg = privacyPauseMessage(service, strings)
+                    overlay.showBanner(BannerKind.PRIVACY, pauseMsg)
+                    speak(pauseMsg)
                 } else {
                     overlay.clearBanner()
                     speak(strings.guidanceNoScreen)
@@ -373,7 +456,9 @@ class GuidanceController(
                 val snapGen = service.windowGeneration.get()
                 val snapPkg = snapshot.packageName
                 val meaningful = snapshot.nodes.count { it.visibleText.isNotBlank() }
-                val (explanation, scamWarning) = if (meaningful >= 2) {
+                val hasBodyText = com.jombantu.app.translation.ScreenTranslator
+                    .hasMainBodyAccessibilityTextFromNodes(snapshot.nodes, realScreenBounds().height())
+                val (explanation, scamWarning) = if (meaningful >= 2 && hasBodyText) {
                     apiClient.explainScreen(snapshot.nodes, language)
                 } else {
                     val shot = service.captureCompressedScreenshotBase64(
@@ -450,6 +535,8 @@ class GuidanceController(
                 lastTargetNodeId = null
                 lastTargetSignature = null
                 lastTargetScreenSignature = null
+                lastTargetElementKey = null
+                lastGuidedScreenLabels = emptySet()
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -484,6 +571,7 @@ class GuidanceController(
      * packages never count as "the user switched to an unrelated app".
      */
     private fun isLauncherOrSystemTransient(pkg: String): Boolean {
+        if (ElderAccessibilityService.isTransientSystemOverlayPackage(pkg)) return true
         val lower = pkg.lowercase()
         return lower.contains("launcher") ||
             lower.contains("home") && !lower.contains("whatsapp") ||
@@ -492,7 +580,6 @@ class GuidanceController(
             lower.contains("documentsui") ||
             lower.contains("packageinstaller") ||
             lower.contains("chooser") ||
-            lower == "com.android.systemui" ||
             lower.contains("com.android.settings.intents") ||
             lower.contains("media") && lower.endsWith(".photos") ||
             lower.contains("camera") && lower.contains("com.android.")
@@ -531,44 +618,105 @@ class GuidanceController(
     }
 
     /**
-     * Watches accessibility window events (user taps / screen changes). After
-     * the [DEBOUNCE_MS] debounce window with a NEW screen signature, the next
-     * guidance step is planned. Stale red boxes are cleared immediately after
-     * a REAL navigation event (window switch or user tap) only — never on the
-     * noisy lastWindowEventAt churn fired every few seconds by ad carousels,
-     * clocks and animations. Abandoned sessions (no interaction for
-     * [SESSION_IDLE_TIMEOUT_MS]) stop cleanly.
+     * Watches REAL user interactions (window switches, taps, tab selections,
+     * pane changes, and non-carousel vertical scrolls), PLUS a lightweight
+     * zero-token local screen-diff fallback for single-Activity apps (like
+     * Facebook's Litho bottom tabs) that switch entire screens via plain
+     * TYPE_WINDOW_CONTENT_CHANGED. Rotating ad carousels and search tickers
+     * change <20% of labels and are ignored completely, while real tab/page
+     * transitions immediately stop stale speech, clear the old red box, and
+     * plan the next step.
      */
     private fun beginEventLoop() {
         loopJob?.cancel()
         loopJob = scope.launch {
-            var lastSeenEventAt = ElderAccessibilityService.instance?.lastWindowEventAt ?: 0L
+            var lastSeenInteractionAt = ElderAccessibilityService.instance?.lastInteractionEventAt ?: 0L
+            var lastSeenContentAt = ElderAccessibilityService.instance?.lastWindowEventAt ?: 0L
+            var lastContentDiffCheckAt = 0L
+            var didPostLoadRetry = false
             while (isActive && activeGoal != null) {
                 val service = ElderAccessibilityService.instance
                 if (service == null) {
                     delay(EVENT_POLL_MS * 2)
                     continue
                 }
-                val eventAt = service.lastWindowEventAt
-                if (eventAt > lastSeenEventAt) {
-                    lastSeenEventAt = eventAt
-                    sessionLastActivityAt = System.currentTimeMillis()
-                    // Clear the stale red box ONLY after a real navigation
-                    // event (window switch or user tap). TYPE_WINDOW_CONTENT_CHANGED
-                    // and carousel scrolls never land here.
-                    if (service.lastNavigationEventAt > lastHandledInteractionAt) {
-                        lastHandledInteractionAt = service.lastNavigationEventAt
+                if (service.isTransientOverlayInFront()) {
+                    delay(EVENT_POLL_MS)
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                val interactionAt = service.lastInteractionEventAt
+                val contentAt = service.lastWindowEventAt
+                val shouldPostLoadRetry = !didPostLoadRetry &&
+                    lastHighlightRect == null &&
+                    lastSeenInteractionAt > 0L &&
+                    contentAt > lastSeenContentAt &&
+                    (now - lastSeenInteractionAt) <= 8_000L
+
+                var structuralPageChanged = false
+                if (interactionAt <= lastSeenInteractionAt &&
+                    !shouldPostLoadRetry &&
+                    contentAt > lastSeenContentAt &&
+                    lastGuidedScreenLabels.isNotEmpty() &&
+                    (now - lastContentDiffCheckAt) >= CONTENT_DIFF_INTERVAL_MS
+                ) {
+                    lastContentDiffCheckAt = now
+                    val probe = service.captureScreenSnapshot()
+                    if (probe != null) {
+                        val probeLabels = probe.nodes
+                            .map { it.visibleText.trim() }
+                            .filter { it.isNotBlank() }
+                            .toSet()
+                        val switchedRealApp = lastGuidedPackage != null &&
+                            probe.packageName != lastGuidedPackage &&
+                            !isLauncherOrSystemTransient(probe.packageName)
+                        if (switchedRealApp || hasSubstantialScreenChange(lastGuidedScreenLabels, probeLabels)) {
+                            structuralPageChanged = true
+                        } else {
+                            // Minor in-place churn (ad banner / search ticker): mark checked without calling AI.
+                            lastSeenContentAt = contentAt
+                        }
+                    } else {
+                        lastSeenContentAt = contentAt
+                    }
+                }
+
+                if (interactionAt > lastSeenInteractionAt || shouldPostLoadRetry || structuralPageChanged) {
+                    val isRealNav = interactionAt > lastSeenInteractionAt || structuralPageChanged
+                    if (interactionAt > lastSeenInteractionAt) {
+                        lastSeenInteractionAt = interactionAt
+                        didPostLoadRetry = false
+                        sessionLastActivityAt = now
+                    } else if (structuralPageChanged) {
+                        didPostLoadRetry = false
+                        sessionLastActivityAt = now
+                    } else {
+                        didPostLoadRetry = true
+                    }
+                    // On real navigation (tap/tab switch/substantial page change),
+                    // immediately stop obsolete previous-step TTS and clear the
+                    // stale red box so the UI feels instant and never speaks an
+                    // outdated step on the new screen.
+                    if (structuralPageChanged || service.lastNavigationEventAt > lastHandledInteractionAt) {
+                        if (service.lastNavigationEventAt > lastHandledInteractionAt) {
+                            lastHandledInteractionAt = service.lastNavigationEventAt
+                        }
+                        if (isRealNav) {
+                            voiceHelper.stopSpeaking()
+                        }
                         if (service.currentShieldState != PrivacyShieldState.PAUSED) {
                             overlay.clearHighlight()
                         }
                     }
-                    // Wait for the screen to settle (debounce) before re-planning.
-                    val settledAt = waitAndCheckDebounce(eventAt, service)
+                    // Wait briefly for the screen to settle before re-planning.
+                    val settledAt = waitAndCheckDebounce(service.lastWindowEventAt, service)
                     if (settledAt && activeGoal != null) {
                         pumpOnce(force = false)
+                        lastSeenContentAt = service.lastWindowEventAt
+                        lastContentDiffCheckAt = System.currentTimeMillis()
                     }
                 } else {
-                    if (System.currentTimeMillis() - sessionLastActivityAt >= SESSION_IDLE_TIMEOUT_MS) {
+                    if (now - sessionLastActivityAt >= SESSION_IDLE_TIMEOUT_MS) {
                         pauseSessionForAppSwitch(idleTimeout = true)
                         break
                     }
@@ -629,6 +777,12 @@ class GuidanceController(
             return
         }
 
+        // Never interrupt or complain on automatic background pumps while a
+        // system screenshot or screen-recorder overlay is transiently in front.
+        if (!force && service.isTransientOverlayInFront()) {
+            return
+        }
+
         // Privacy Shield has absolute priority over any reading.
         // Refresh LIVE state first: an in-Activity password dialog may have
         // closed without a fresh window event, and a stale PAUSED would trap
@@ -641,13 +795,21 @@ class GuidanceController(
             if (!privacyPauseAnnounced) {
                 privacyPauseAnnounced = true
                 val strings = currentStrings()
-                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
-                speak(strings.privacyPaused)
+                val pauseMsg = privacyPauseMessage(service, strings)
+                overlay.showBanner(BannerKind.PRIVACY, pauseMsg)
+                speak(pauseMsg)
             }
             return
         }
 
-        val snapshot = service.captureScreenSnapshot()
+        var snapshot = service.captureScreenSnapshot()
+        if (snapshot == null && force && service.currentShieldState != PrivacyShieldState.PAUSED &&
+            service.isTransientOverlayInFront()
+        ) {
+            delay(450)
+            if (myToken != sessionToken.get()) return
+            snapshot = service.captureScreenSnapshot()
+        }
         if (snapshot == null) {
             when (service.currentShieldState) {
                 PrivacyShieldState.PAUSED -> {
@@ -656,13 +818,20 @@ class GuidanceController(
                     if (!privacyPauseAnnounced) {
                         privacyPauseAnnounced = true
                         val strings = currentStrings()
-                        overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused)
-                        speak(strings.privacyPaused)
+                        val pauseMsg = privacyPauseMessage(service, strings)
+                        overlay.showBanner(BannerKind.PRIVACY, pauseMsg)
+                        speak(pauseMsg)
                     }
                 }
                 else -> {
-                    overlay.updateBubbleState(BubbleVisualState.IDLE)
-                    speak(currentStrings().guidanceNoScreen)
+                    // On automatic background pumps, a momentary null root (e.g.,
+                    // while taking a screenshot or during window transition) must
+                    // stay quiet and wait for the underlying app to settle instead
+                    // of speaking a confusing "cannot read screen" error.
+                    if (force) {
+                        overlay.updateBubbleState(BubbleVisualState.IDLE)
+                        speak(currentStrings().guidanceNoScreen)
+                    }
                 }
             }
             return
@@ -719,6 +888,9 @@ class GuidanceController(
             lastHighlightRect?.let { rect ->
                 overlay.showHighlight(rect, lastHighlightLabel ?: "")
             }
+            lastSpokenInstruction?.takeIf { it.isNotBlank() }?.let { prev ->
+                overlay.showBanner(BannerKind.INSTRUCTION, prev, isLoading = false)
+            }
             overlay.updateBubbleState(
                 if (lastHighlightRect != null) BubbleVisualState.GUIDING else BubbleVisualState.IDLE
             )
@@ -728,6 +900,18 @@ class GuidanceController(
         // New screen: reset the transient Vision failure latch so one throttled
         // or momentary Vision error never disables Vision for the whole goal.
         visionFailed = false
+
+        // Give immediate visual acknowledgment when advancing to a subsequent
+        // step so the senior never stares at an outdated instruction while the
+        // next step is being planned.
+        if (stepCount > 0) {
+            val lookingNextText = when (language) {
+                AppLanguage.ZH -> "⏳ 正在为您看下一步…"
+                AppLanguage.BM -> "⏳ Sedang mencari langkah seterusnya…"
+                AppLanguage.EN -> "⏳ Looking for the next step…"
+            }
+            overlay.showBanner(BannerKind.INSTRUCTION, lookingNextText, isLoading = true)
+        }
 
         val meaningfulLabels = snapshot.nodes.count { it.visibleText.isNotBlank() }
 
@@ -751,6 +935,7 @@ class GuidanceController(
             }
 
             if (result != null && !isResultStillValid(myToken, snapPkg, snapGen, language, service)) {
+                lastScreenSignature = null
                 return
             }
 
@@ -760,6 +945,7 @@ class GuidanceController(
                 usedVision = true
                 result = planWithVision(goal, language, service)
                 if (result != null && !isResultStillValid(myToken, snapPkg, snapGen, language, service)) {
+                    lastScreenSignature = null
                     return
                 }
             }
@@ -802,7 +988,12 @@ class GuidanceController(
             return null
         }
         return try {
-            apiClient.planVisionGuidanceStep(goal, screenshot, language)
+            apiClient.planVisionGuidanceStep(
+                userGoal = goal,
+                jpegBase64 = screenshot,
+                language = language,
+                bankingAssistAllowed = ElderAccessibilityService.isBankingAssistAllowed(appContext)
+            )
         } catch (e: Exception) {
             visionFailed = true
             null
@@ -850,10 +1041,16 @@ class GuidanceController(
                 return
             }
             GuidanceStatus.PRIVACY_PAUSED -> {
+                val bankingAllowed = ElderAccessibilityService.isBankingAssistAllowed(appContext)
+                android.util.Log.i(
+                    "JomBantuShield",
+                    "LLM PRIVACY_PAUSED pkg=${snapshot.packageName} bankingAssist=$bankingAllowed"
+                )
+                val pauseMsg = if (bankingAllowed) strings.privacyPausedPasswordOnly else strings.privacyPaused
                 overlay.clearHighlight()
                 overlay.updateBubbleState(BubbleVisualState.IDLE)
-                overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused, isLoading = false)
-                speak(strings.privacyPaused)
+                overlay.showBanner(BannerKind.PRIVACY, pauseMsg, isLoading = false)
+                speak(pauseMsg)
                 return
             }
             GuidanceStatus.ERROR -> {
@@ -926,10 +1123,16 @@ class GuidanceController(
                     return
                 }
                 if (visionResult != null && visionResult.status == GuidanceStatus.PRIVACY_PAUSED) {
+                    val bankingAllowed = ElderAccessibilityService.isBankingAssistAllowed(appContext)
+                    android.util.Log.i(
+                        "JomBantuShield",
+                        "VISION PRIVACY_PAUSED pkg=${snapshot.packageName} bankingAssist=$bankingAllowed"
+                    )
+                    val pauseMsg = if (bankingAllowed) strings.privacyPausedPasswordOnly else strings.privacyPaused
                     overlay.clearHighlight()
                     overlay.updateBubbleState(BubbleVisualState.IDLE)
-                    overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused, isLoading = false)
-                    speak(strings.privacyPaused)
+                    overlay.showBanner(BannerKind.PRIVACY, pauseMsg, isLoading = false)
+                    speak(pauseMsg)
                     return
                 }
                 if (visionResult != null && visionResult.normalizedBox != null) {
@@ -953,7 +1156,14 @@ class GuidanceController(
                         lastTargetSignature = "${snapshot.packageName}|${snapshot.screenSignature}|" +
                             "${quantizeRect(targetRect!!)}|-1"
                         lastTargetScreenSignature = snapshot.screenSignature
-                        speak(visionResult.spokenInstruction)
+                        lastTargetElementKey = "${snapshot.packageName}|" +
+                            "${normalizeStepText(visionResult.shortLabel.ifBlank { result.shortLabel })}|" +
+                            quantizeRect(targetRect!!)
+                        lastGuidedScreenLabels = snapshot.nodes
+                            .map { it.visibleText.trim() }
+                            .filter { it.isNotBlank() }
+                            .toSet()
+                        speak(visionResult.spokenInstruction, fastGuidance = true)
                         return
                     }
                 }
@@ -984,11 +1194,21 @@ class GuidanceController(
         val targetSignature = "${snapshot.packageName}|${snapshot.screenSignature}|" +
             "${targetRect?.let { quantizeRect(it) } ?: "no-box"}|" +
             "${result.targetNodeId ?: -1}"
+        val resolvedTargetLabel = result.targetNodeId
+            ?.let { id -> snapshot.nodes.firstOrNull { it.id == id }?.visibleText }
+            ?.takeIf { it.isNotBlank() }
+            ?: result.shortLabel
+        val targetElementKey = if (targetRect != null && !targetRect.isEmpty) {
+            "${snapshot.packageName}|${normalizeStepText(resolvedTargetLabel)}|${quantizeRect(targetRect)}"
+        } else {
+            null
+        }
         if (!force && isSameStepAsLast(
                 snapshot.packageName,
                 snapshot.screenSignature,
                 result.targetNodeId,
                 targetSignature,
+                targetElementKey,
                 instruction
             )
         ) {
@@ -1034,26 +1254,32 @@ class GuidanceController(
         lastTargetNodeId = result.targetNodeId
         lastTargetSignature = targetSignature
         lastTargetScreenSignature = snapshot.screenSignature
+        lastTargetElementKey = targetElementKey
+        lastGuidedScreenLabels = snapshot.nodes
+            .map { it.visibleText.trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
         overlay.showBanner(BannerKind.INSTRUCTION, instruction, isLoading = false)
-        speak(instruction)
+        speak(instruction, fastGuidance = true)
     }
 
     /**
      * True when this step is the same one we already guided: same package AND
-     * either the same target signature (screen signature + node/rect, so a
-     * shared node id on a DIFFERENT screen is never silenced) or a
-     * near-identical spoken instruction on the SAME screen signature
-     * (normalized: lowercased, punctuation and whitespace stripped).
+     * either the same target signature, the same button element key (package +
+     * button label + quantized bounds, immune to rotating ad banners elsewhere
+     * on the screen), or a near-identical spoken instruction on the same screen.
      */
     private fun isSameStepAsLast(
         pkg: String,
         screenSignature: String,
         targetId: Int?,
         targetSignature: String,
+        targetElementKey: String?,
         instruction: String
     ): Boolean {
         if (pkg != lastGuidedPackage) return false
         if (targetSignature == lastTargetSignature) return true
+        if (targetElementKey != null && targetElementKey == lastTargetElementKey) return true
         // Transient node ids alone never match across screens.
         if (targetId != null && targetId == lastTargetNodeId &&
             screenSignature == lastTargetScreenSignature
@@ -1123,6 +1349,8 @@ class GuidanceController(
         lastTargetNodeId = null
         lastTargetSignature = null
         lastTargetScreenSignature = null
+        lastTargetElementKey = null
+        lastGuidedScreenLabels = emptySet()
         val cleanMsg = message?.trim().orEmpty()
         val bannerText = when {
             cleanMsg.isNotBlank() -> cleanMsg
@@ -1155,6 +1383,8 @@ class GuidanceController(
             lastTargetNodeId = null
             lastTargetSignature = null
             lastTargetScreenSignature = null
+            lastTargetElementKey = null
+            lastGuidedScreenLabels = emptySet()
         }
         overlay.clearHighlight()
         lastHighlightRect = null
@@ -1188,14 +1418,17 @@ class GuidanceController(
             lastTargetNodeId = null
             lastTargetSignature = null
             lastTargetScreenSignature = null
+            lastTargetElementKey = null
+            lastGuidedScreenLabels = emptySet()
         }
         overlay.clearHighlight()
     }
 
-    private fun speak(text: String) {
+    private fun speak(text: String, fastGuidance: Boolean = false) {
         val language = LanguageManager.language.value
+        val maxCloudWaitMs = if (fastGuidance) GUIDANCE_TTS_MAX_CLOUD_WAIT_MS else 0L
         scope.launch {
-            voiceHelper.speak(text, language)
+            voiceHelper.speak(text, language, maxCloudWaitMs = maxCloudWaitMs)
         }
     }
 
@@ -1210,6 +1443,17 @@ class GuidanceController(
         overlay.updateBubbleState(BubbleVisualState.IDLE)
         overlay.showBanner(BannerKind.INSTRUCTION, notice, isLoading = false)
         speak(notice)
+    }
+
+    private fun privacyPauseMessage(
+        service: ElderAccessibilityService?,
+        strings: com.jombantu.app.ui.i18n.AppStrings
+    ): String {
+        val reason = service?.lastPauseReason
+        val passwordOrPin = reason == PrivacyPauseReason.PASSWORD_FIELD ||
+            reason == PrivacyPauseReason.SENSITIVE_PROMPT ||
+            ElderAccessibilityService.isBankingAssistAllowed(appContext)
+        return if (passwordOrPin) strings.privacyPausedPasswordOnly else strings.privacyPaused
     }
 
     private fun currentStrings() =

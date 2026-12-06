@@ -34,6 +34,14 @@ enum class PrivacyShieldState {
     PAUSED
 }
 
+/** Exact reason the Privacy Shield paused reading, for accurate user messaging and logs. */
+enum class PrivacyPauseReason {
+    NONE,
+    BANKING_DISABLED,
+    PASSWORD_FIELD,
+    SENSITIVE_PROMPT
+}
+
 data class ScreenSnapshot(
     val nodes: List<UiNodeItem>,
     val packageName: String,
@@ -105,6 +113,20 @@ class ElderAccessibilityService : AccessibilityService() {
         /** Screens belonging to these are pure noise for reading purposes. */
         private val NOISE_PACKAGES = setOf("com.android.systemui")
 
+        /**
+         * Transient OS capture/recording overlays (OnePlus/OPPO com.oplus.screenshot,
+         * Samsung smartcapture, Xiaomi miui.screenshot, built-in screen recorders)
+         * that briefly steal focus while taking a screenshot or recording a demo
+         * without actually leaving the foreground app.
+         */
+        private val TRANSIENT_SYSTEM_KEYWORDS = listOf(
+            "screenshot",
+            "screenrecorder",
+            "smartcapture",
+            "smartshot",
+            "longshot"
+        )
+
         /** Common IME/keyboard package markers — never the real foreground app. */
         private val IME_KEYWORDS = listOf(
             "inputmethod", "gboard", "swiftkey", "sogou",
@@ -112,21 +134,69 @@ class ElderAccessibilityService : AccessibilityService() {
         )
 
         /**
-         * Screen-text markers of banking/PIN entry, so the Privacy Shield also
-         * pauses on mobile-browser banking pages (Secure2u, DuitNow PIN forms).
+         * Explicit active PIN / password / Secure2u entry or approval prompts.
+         * Deliberately avoids bare navigation/menu labels like "Secure2u" (a
+         * home tile on Maybank MAE), "6-digit", "Kata Laluan", or "支付密码"
+         * (settings items) so opted-in financial-assist navigation never false-
+         * pauses on normal e-wallet dashboards.
          */
-        private val SENSITIVE_TEXT_MARKERS = listOf(
-            "secure2u",
+        private val SENSITIVE_PROMPT_MARKERS = listOf(
             "enter 6-digit pin",
-            "masukkan pin 6",
-            "kata laluan",
+            "enter your 6-digit pin",
+            "key in 6-digit pin",
+            "key in your 6-digit pin",
             "enter your pin",
             "enter pin",
-            "6-digit",
+            "enter payment pin",
+            "key in your pin",
+            "verify your pin",
+            "verify with pin",
+            "masukkan pin 6",
+            "masukkan 6-digit pin",
+            "masukkan pin anda",
+            "masukkan nombor pin",
+            "masukkan pin bayaran",
+            "enter password",
+            "enter your password",
+            "key in password",
+            "masukkan kata laluan",
+            "approve secure2u",
+            "authorise secure2u",
+            "authorize secure2u",
+            "secure2u approval",
+            "secure2u request",
+            "approve via secure2u",
+            "sahkan secure2u",
+            "luluskan secure2u",
             "输入密码",
-            "支付密码",
-            "交易密码"
+            "请输入密码",
+            "输入支付密码",
+            "请输入支付密码",
+            "输入交易密码",
+            "请输入交易密码",
+            "输入6位",
+            "请输入6位",
+            "输入pin",
+            "请输入pin"
         )
+
+        /**
+         * Short PIN/password labels that pause ONLY when accompanied by an
+         * active on-screen numeric PIN keypad (digits 0..9).
+         */
+        private val KEYPAD_PIN_CONTEXT_MARKERS = listOf(
+            "6-digit",
+            "pin",
+            "passcode",
+            "password",
+            "kata laluan",
+            "secure2u",
+            "密码"
+        )
+
+        private val SINGLE_DIGIT_REGEX = Regex("^[0-9]$")
+
+        private const val SHIELD_TAG = "JomBantuShield"
 
         private const val PREFS_NAME = "jombantu_prefs"
         private const val KEY_ALLOW_BANKING_ASSIST = "allow_banking_redacted_assist"
@@ -157,6 +227,14 @@ class ElderAccessibilityService : AccessibilityService() {
         fun isBankingDomain(domain: String?): Boolean =
             !domain.isNullOrBlank() && BANKING_DOMAINS.any { domain.lowercase().contains(it) }
 
+        /** True for SystemUI and transient screenshot/screen-recorder overlays. */
+        fun isTransientSystemOverlayPackage(packageName: String): Boolean {
+            if (packageName.isBlank()) return false
+            if (packageName in NOISE_PACKAGES) return true
+            val lower = packageName.lowercase()
+            return TRANSIENT_SYSTEM_KEYWORDS.any { lower.contains(it) }
+        }
+
         /** True for IME/keyboard packages — never the real foreground app. */
         fun isImePackage(packageName: String): Boolean {
             if (packageName.isBlank()) return false
@@ -167,7 +245,46 @@ class ElderAccessibilityService : AccessibilityService() {
         fun isSensitiveScreenText(text: String): Boolean {
             if (text.isBlank()) return false
             val lower = text.lowercase()
-            return SENSITIVE_TEXT_MARKERS.any { lower.contains(it) }
+            return SENSITIVE_PROMPT_MARKERS.any { lower.contains(it) }
+        }
+
+        /**
+         * Evaluates visible node texts per-node (never across concatenated
+         * boundaries) and optionally pairs short PIN labels with an active
+         * on-screen 0..9 numeric PIN keypad.
+         */
+        fun isSensitiveScreenNodes(texts: List<String>, hasPinKeypad: Boolean = false): Boolean {
+            if (texts.isEmpty()) return false
+            for (raw in texts) {
+                if (isSensitiveScreenText(raw)) return true
+            }
+            if (hasPinKeypad) {
+                for (raw in texts) {
+                    val lower = raw.lowercase()
+                    if (KEYPAD_PIN_CONTEXT_MARKERS.any { marker ->
+                            if (marker == "pin") Regex("\\bpin\\b").containsMatchIn(lower)
+                            else lower.contains(marker)
+                        }
+                    ) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        /** True when clickable visible nodes contain at least 9 distinct digits (0..9). */
+        fun hasNumericPinKeypad(nodes: List<UiNodeItem>): Boolean {
+            val digits = mutableSetOf<String>()
+            for (node in nodes) {
+                if (!node.clickable) continue
+                val label = node.visibleText.trim()
+                if (SINGLE_DIGIT_REGEX.matches(label)) {
+                    digits.add(label)
+                    if (digits.size >= 9) return true
+                }
+            }
+            return false
         }
     }
 
@@ -212,6 +329,36 @@ class ElderAccessibilityService : AccessibilityService() {
     var currentShieldState: PrivacyShieldState = PrivacyShieldState.ACTIVE
         private set
 
+    @Volatile
+    var lastPauseReason: PrivacyPauseReason = PrivacyPauseReason.NONE
+        private set
+
+    private fun pauseShield(reason: PrivacyPauseReason, pkg: String?, detail: String) {
+        val changed = currentShieldState != PrivacyShieldState.PAUSED || lastPauseReason != reason
+        currentShieldState = PrivacyShieldState.PAUSED
+        lastPauseReason = reason
+        if (changed) {
+            android.util.Log.i(SHIELD_TAG, "PAUSED reason=$reason pkg=${pkg.orEmpty()} detail=$detail")
+        }
+    }
+
+    private fun activateShield() {
+        currentShieldState = PrivacyShieldState.ACTIVE
+        lastPauseReason = PrivacyPauseReason.NONE
+    }
+
+    /**
+     * True for real editable password/PIN input controls — excludes read-only
+     * masked balance TextViews (e.g. "RM ••••••" using PasswordTransformationMethod)
+     * so focusing a hidden wallet balance never falsely pauses guidance.
+     */
+    private fun isEditablePasswordField(node: AccessibilityNodeInfo?): Boolean {
+        if (node == null || !node.isPassword) return false
+        if (node.isEditable) return true
+        val cls = node.className?.toString().orEmpty()
+        return cls.contains("EditText", ignoreCase = true)
+    }
+
     /**
      * Monotonic generation counter bumped on every REAL window/screen change
      * (window switch, user tap, non-carousel user scroll). Async callers
@@ -247,9 +394,10 @@ class ElderAccessibilityService : AccessibilityService() {
         val event = event ?: return
         val pkg = event.packageName?.toString() ?: return
 
-        // Anti-Self-Loop: never react to our own overlay windows or system noise.
+        // Anti-Self-Loop: never react to our own overlay windows or transient
+        // system UI / screenshot / screen-recorder overlays.
         if (pkg == packageName) return
-        if (pkg in NOISE_PACKAGES) return
+        if (isTransientSystemOverlayPackage(pkg)) return
 
         lastWindowEventAt = System.currentTimeMillis()
         lastEventPackageName = pkg
@@ -257,10 +405,26 @@ class ElderAccessibilityService : AccessibilityService() {
         val eventType = event.eventType
         when (eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_SELECTED -> {
                 lastInteractionEventAt = System.currentTimeMillis()
                 lastNavigationEventAt = lastInteractionEventAt
                 windowGeneration.incrementAndGet()
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                val isPaneChange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val ct = event.contentChangeTypes
+                    (ct and AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_APPEARED) != 0 ||
+                        (ct and AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED) != 0 ||
+                        (ct and AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_TITLE) != 0
+                } else {
+                    false
+                }
+                if (isPaneChange) {
+                    lastInteractionEventAt = System.currentTimeMillis()
+                    lastNavigationEventAt = lastInteractionEventAt
+                    windowGeneration.incrementAndGet()
+                }
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 // Horizontal auto-scrolling ad carousels (Touch 'n Go / Shopee /
@@ -272,10 +436,11 @@ class ElderAccessibilityService : AccessibilityService() {
                     windowGeneration.incrementAndGet()
                 }
             }
-            else -> { /* TYPE_WINDOW_CONTENT_CHANGED etc. stay non-interactions */ }
+            else -> { /* other passive events stay non-interactions */ }
         }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+            eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_SELECTED
         ) {
             _interactionEvents.value = System.currentTimeMillis()
         }
@@ -290,13 +455,13 @@ class ElderAccessibilityService : AccessibilityService() {
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             refreshShieldState(pkg)
         } else if (eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
-            // Fast path: banking packages (when not opted in) and password-field
-            // focus are checked before any tree walk so a focused PIN field
-            // pauses reading instantly.
+            // Fast path: banking packages (when not opted in) and editable
+            // password-field focus are checked before any tree walk so a
+            // focused PIN/password input pauses reading instantly.
             if (isBankingPackage(pkg) && !isBankingAssistAllowed(this)) {
-                currentShieldState = PrivacyShieldState.PAUSED
-            } else if (event.source?.isPassword == true || findFocusedPasswordNode() != null) {
-                currentShieldState = PrivacyShieldState.PAUSED
+                pauseShield(PrivacyPauseReason.BANKING_DISABLED, pkg, "focus_banking_pkg")
+            } else if (isEditablePasswordField(event.source) || findFocusedPasswordNode() != null) {
+                pauseShield(PrivacyPauseReason.PASSWORD_FIELD, pkg, "focus_password_edit")
             } else {
                 refreshShieldState(pkg)
             }
@@ -321,33 +486,74 @@ class ElderAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Resolves the active target app window root: prefers [rootInActiveWindow]
+     * when it belongs to a real external app, and falls back to the topmost
+     * visible TYPE_APPLICATION window in [windows] when focus transiently sits
+     * on our own overlay, SystemUI, or a soft keyboard (IME).
+     */
+    private fun activeAppRootNode(): AccessibilityNodeInfo? {
+        val activeRoot = rootInActiveWindow
+        val activePkg = activeRoot?.packageName?.toString().orEmpty()
+        if (activeRoot != null &&
+            activePkg.isNotBlank() &&
+            activePkg != packageName &&
+            !isTransientSystemOverlayPackage(activePkg) &&
+            !isImePackage(activePkg)
+        ) {
+            return activeRoot
+        }
+        val appWindows = runCatching { windows.orEmpty() }.getOrDefault(emptyList())
+            .filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+        for (window in appWindows) {
+            val winRoot = window.root ?: continue
+            val winPkg = winRoot.packageName?.toString().orEmpty()
+            if (winPkg.isBlank() || winPkg == packageName || isTransientSystemOverlayPackage(winPkg)) continue
+            if (isImePackage(winPkg)) continue
+            val bounds = Rect().also { window.getBoundsInScreen(it) }
+            if (!bounds.isEmpty) return winRoot
+        }
+        return null
+    }
+
+    /**
+     * True when a transient OS capture/recording overlay (e.g. ColorOS
+     * com.oplus.screenshot/LongshotCapture) currently holds active window focus.
+     * Automatic background guidance checks stay silent while it is up so taking
+     * a screenshot never triggers a bogus "cannot read screen" message.
+     */
+    fun isTransientOverlayInFront(): Boolean {
+        val activePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+        return activePkg.isNotBlank() && isTransientSystemOverlayPackage(activePkg)
+    }
+
+    /**
      * Best-effort foreground app package for overlay actions (e.g., the vault
-     * quick-save tile). Prefers the live active window; falls back to the last
-     * event package. Our own package, system noise, and IME keyboards are
-     * filtered out so a keyboard never gets saved as "the app".
+     * quick-save tile). Prefers the live active application window; falls back
+     * to the last event package. Our own package, system noise, and IME
+     * keyboards are filtered out so a keyboard never gets saved as "the app".
      */
     fun currentForegroundPackage(): String? {
-        val pkg = rootInActiveWindow?.packageName?.toString()
+        val pkg = activeAppRootNode()?.packageName?.toString()
             ?: lastEventPackageName
             ?: return null
-        if (pkg.isBlank() || pkg == packageName || pkg in NOISE_PACKAGES) return null
+        if (pkg.isBlank() || pkg == packageName || isTransientSystemOverlayPackage(pkg)) return null
         if (isImePackage(pkg)) return null
         return pkg
     }
 
     /**
      * Evaluates the Privacy Shield against the active window: banking package,
-     * browser banking page, focused password field, or a password-entry screen
-     * pauses all reading.
+     * browser banking page, or focused editable password field pauses reading.
      */
-    private fun refreshShieldState(pkg: String) {
-        val root = rootInActiveWindow
+    private fun refreshShieldState(pkg: String, resolvedRoot: AccessibilityNodeInfo? = null) {
+        val root = resolvedRoot ?: activeAppRootNode() ?: rootInActiveWindow
         val bankingBlocked = isBankingWindow(root, pkg) && !isBankingAssistAllowed(this)
-        val passwordFocused = findFocusedPasswordNode() != null
-        currentShieldState = if (bankingBlocked || passwordFocused) {
-            PrivacyShieldState.PAUSED
-        } else {
-            PrivacyShieldState.ACTIVE
+        val passwordFocused = findFocusedPasswordNode(root) != null
+        when {
+            bankingBlocked -> pauseShield(PrivacyPauseReason.BANKING_DISABLED, pkg, "refresh_banking")
+            passwordFocused -> pauseShield(PrivacyPauseReason.PASSWORD_FIELD, pkg, "refresh_password_focus")
+            else -> activateShield()
         }
     }
 
@@ -383,12 +589,12 @@ class ElderAccessibilityService : AccessibilityService() {
         return matched
     }
 
-    private fun findFocusedPasswordNode(): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+    private fun findFocusedPasswordNode(targetRoot: AccessibilityNodeInfo? = null): AccessibilityNodeInfo? {
+        val root = targetRoot ?: activeAppRootNode() ?: rootInActiveWindow ?: return null
         var found: AccessibilityNodeInfo? = null
         walkNodeTree(root) { node ->
             if (!node.isVisibleToUser) return@walkNodeTree true
-            if (found == null && node.isVisibleToUser && node.isPassword && node.isFocused) {
+            if (found == null && node.isVisibleToUser && node.isFocused && isEditablePasswordField(node)) {
                 found = node
             }
             found == null
@@ -417,12 +623,12 @@ class ElderAccessibilityService : AccessibilityService() {
         refreshShieldStateIfNeeded()
         if (currentShieldState == PrivacyShieldState.PAUSED) return null
 
-        val root = rootInActiveWindow ?: return null
+        val root = activeAppRootNode() ?: return null
         val rootPkg = root.packageName?.toString() ?: return null
 
         // Anti-Self-Loop: never extract our own windows. Soft keyboards (IME)
-        // are also never the real target screen.
-        if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return null
+        // and transient screenshot/system overlays are never the target screen.
+        if (rootPkg == packageName || isTransientSystemOverlayPackage(rootPkg)) return null
         if (isImePackage(rootPkg)) return null
 
         // Banking windows — native apps AND browser banking pages (Chrome
@@ -431,7 +637,7 @@ class ElderAccessibilityService : AccessibilityService() {
         // never screenshotted).
         val isBanking = isBankingWindow(root, rootPkg)
         if (isBanking && !isBankingAssistAllowed(this)) {
-            currentShieldState = PrivacyShieldState.PAUSED
+            pauseShield(PrivacyPauseReason.BANKING_DISABLED, rootPkg, "snapshot_banking")
             return null
         }
 
@@ -449,8 +655,8 @@ class ElderAccessibilityService : AccessibilityService() {
             if (!node.isVisibleToUser) return@walkNodeTree true
 
             if (node.isPassword) {
-                if (node.isFocused) passwordFocused = true
-                // Never extract text from password fields, even unfocused ones.
+                if (node.isFocused && isEditablePasswordField(node)) passwordFocused = true
+                // Never extract text from password/masked fields, even unfocused or read-only ones.
                 return@walkNodeTree true
             }
 
@@ -548,14 +754,19 @@ class ElderAccessibilityService : AccessibilityService() {
         }
 
         if (passwordFocused) {
-            currentShieldState = PrivacyShieldState.PAUSED
+            pauseShield(PrivacyPauseReason.PASSWORD_FIELD, rootPkg, "snapshot_password_focus")
             return null
         }
 
-        val visibleTexts = collected.joinToString("|") { it.visibleText }
-        // Browser banking/PIN screens pause the shield even without a banking package.
-        if (isSensitiveScreenText(visibleTexts)) {
-            currentShieldState = PrivacyShieldState.PAUSED
+        val visibleTexts = collected.map { it.visibleText }.filter { it.isNotBlank() }
+        val hasPinKeypad = hasNumericPinKeypad(collected)
+        // Active PIN/password/Secure2u prompts pause the shield everywhere.
+        if (isSensitiveScreenNodes(visibleTexts, hasPinKeypad = hasPinKeypad)) {
+            pauseShield(
+                PrivacyPauseReason.SENSITIVE_PROMPT,
+                rootPkg,
+                if (hasPinKeypad) "snapshot_pin_keypad" else "snapshot_sensitive_prompt"
+            )
             return null
         }
         // Bounds-aware signature: quantized bounds (÷16px) + clickable flag per
@@ -582,12 +793,13 @@ class ElderAccessibilityService : AccessibilityService() {
     }
 
     private fun refreshShieldStateIfNeeded() {
-        // Always prefer the LIVE active window; the last event package may be
-        // stale if the user just switched apps (privacy race condition).
-        val pkg = rootInActiveWindow?.packageName?.toString()
-            ?: lastEventPackageName
-        if (pkg != null && pkg != packageName && pkg !in NOISE_PACKAGES) {
-            refreshShieldState(pkg)
+        // Always prefer the LIVE active app window (falling back across
+        // interactive windows when focus transiently sits on our own overlay or
+        // SystemUI) so a stale PAUSED state never sticks after unlocking a PIN.
+        val root = activeAppRootNode()
+        val pkg = root?.packageName?.toString() ?: lastEventPackageName
+        if (pkg != null && pkg != packageName && !isTransientSystemOverlayPackage(pkg) && !isImePackage(pkg)) {
+            refreshShieldState(pkg, root)
         }
     }
 
@@ -612,12 +824,12 @@ class ElderAccessibilityService : AccessibilityService() {
         // falsely pausing the (redacted) UI-tree guidance.
         if (isBankingWindow(root, rootPkg)) {
             if (!isBankingAssistAllowed(this)) {
-                currentShieldState = PrivacyShieldState.PAUSED
+                pauseShield(PrivacyPauseReason.BANKING_DISABLED, rootPkg, "screenshot_banking")
             }
             return false
         }
-        if (findFocusedPasswordNode() != null) {
-            currentShieldState = PrivacyShieldState.PAUSED
+        if (findFocusedPasswordNode(root) != null) {
+            pauseShield(PrivacyPauseReason.PASSWORD_FIELD, rootPkg, "screenshot_password_focus")
             return false
         }
         // Browser banking pages: Chrome/Samsung Internet/Edge show a bank
@@ -626,7 +838,7 @@ class ElderAccessibilityService : AccessibilityService() {
         // sensitive screen text (Secure2u, PIN prompts) blocks the screenshot —
         // a bank site open in a browser is NEVER captured.
         if (containsSensitiveScreenText(root)) {
-            currentShieldState = PrivacyShieldState.PAUSED
+            pauseShield(PrivacyPauseReason.SENSITIVE_PROMPT, rootPkg, "screenshot_sensitive_prompt")
             return false
         }
 
@@ -643,12 +855,12 @@ class ElderAccessibilityService : AccessibilityService() {
                 if (!winBounds.isEmpty) {
                     if (isBankingWindow(winRoot, winPkg)) {
                         if (!isBankingAssistAllowed(this)) {
-                            currentShieldState = PrivacyShieldState.PAUSED
+                            pauseShield(PrivacyPauseReason.BANKING_DISABLED, winPkg, "screenshot_multiwindow_banking")
                         }
                         return false
                     }
                     if (windowHasFocusedPasswordNode(window)) {
-                        currentShieldState = PrivacyShieldState.PAUSED
+                        pauseShield(PrivacyPauseReason.PASSWORD_FIELD, winPkg, "screenshot_multiwindow_password")
                         return false
                     }
                 }
@@ -657,14 +869,14 @@ class ElderAccessibilityService : AccessibilityService() {
         return true
     }
 
-    /** True when [window]'s tree contains a visible focused password node. */
+    /** True when [window]'s tree contains a visible focused editable password node. */
     private fun windowHasFocusedPasswordNode(window: android.view.accessibility.AccessibilityWindowInfo): Boolean {
         val root = window.root ?: return false
         var found = false
         walkNodeTree(root) { node ->
             if (found) return@walkNodeTree false
             if (!node.isVisibleToUser) return@walkNodeTree true
-            if (node.isPassword && node.isFocused) {
+            if (node.isFocused && isEditablePasswordField(node)) {
                 found = true
                 return@walkNodeTree false
             }

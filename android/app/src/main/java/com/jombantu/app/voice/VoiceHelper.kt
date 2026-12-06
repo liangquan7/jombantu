@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.api.PrivacyConsentRequiredException
@@ -372,8 +373,12 @@ class VoiceHelper private constructor(private val context: Context) {
         recordingFile = null
     }
 
-    /** Speaks via ILMU TTS (sentence-chunked); falls back to offline Android TTS on failure or revoked consent. */
-    suspend fun speak(text: String, language: AppLanguage) {
+    /**
+     * Speaks via ILMU TTS (sentence-chunked); falls back to offline Android TTS
+     * on failure, revoked consent, or when [maxCloudWaitMs] (> 0) elapses during
+     * live step-by-step guidance so a red highlight box never waits in silence.
+     */
+    suspend fun speak(text: String, language: AppLanguage, maxCloudWaitMs: Long = 0L) {
         if (text.isBlank()) return
         stopSpeaking()
         val myGeneration = speakGeneration.incrementAndGet()
@@ -399,19 +404,36 @@ class VoiceHelper private constructor(private val context: Context) {
             val chunk = chunks[index]
             try {
                 val cached = withContext(Dispatchers.IO) { cachedTtsFile(language, chunk) }
-                val audio: ByteArray
+                val audio: ByteArray?
                 if (cached != null && cached.length() > 0) {
                     audio = withContext(Dispatchers.IO) { cached.readBytes() }
                 } else {
                     audio = withContext(Dispatchers.IO) {
-                        apiClient.synthesizeSpeech(chunk)
+                        if (maxCloudWaitMs > 0L) {
+                            withTimeoutOrNull(maxCloudWaitMs) {
+                                apiClient.synthesizeSpeech(chunk)
+                            }
+                        } else {
+                            apiClient.synthesizeSpeech(chunk)
+                        }
                     }
                     if (myGeneration != speakGeneration.get()) return
-                    if (chunk.length <= TTS_CACHE_MAX_PHRASE_LEN) {
+                    if (audio != null && chunk.length <= TTS_CACHE_MAX_PHRASE_LEN) {
                         storeTtsCache(language, chunk, audio)
                     }
                 }
                 if (myGeneration != speakGeneration.get()) return
+                if (audio == null) {
+                    val remaining = chunks.drop(index).joinToString(" ")
+                    speakWithAndroidTts(
+                        text = remaining,
+                        language = language,
+                        requireOffline = false,
+                        failClosedSecret = false,
+                        expectedGeneration = myGeneration
+                    )
+                    return
+                }
                 val playedOk = playIlmuAudioAwait(
                     audio = audio,
                     myGeneration = myGeneration,

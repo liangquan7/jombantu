@@ -1,7 +1,10 @@
 package com.jombantu.app.translation
 
 import android.content.Context
+import android.os.Build
+import android.view.WindowManager
 import com.jombantu.app.accessibility.ElderAccessibilityService
+import com.jombantu.app.accessibility.PrivacyPauseReason
 import com.jombantu.app.accessibility.PrivacyShieldState
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.api.PrivacyConsentRequiredException
@@ -96,8 +99,12 @@ class ScreenTranslator(
         if (snapshot == null) {
             when (service.currentShieldState) {
                 PrivacyShieldState.PAUSED -> {
-                    bridge.showBanner(BannerKind.PRIVACY, strings.privacyPaused, false)
-                    bridge.speak(strings.privacyPaused)
+                    val passwordOrPin = service.lastPauseReason == PrivacyPauseReason.PASSWORD_FIELD ||
+                        service.lastPauseReason == PrivacyPauseReason.SENSITIVE_PROMPT ||
+                        ElderAccessibilityService.isBankingAssistAllowed(appContext)
+                    val pauseMsg = if (passwordOrPin) strings.privacyPausedPasswordOnly else strings.privacyPaused
+                    bridge.showBanner(BannerKind.PRIVACY, pauseMsg, false)
+                    bridge.speak(pauseMsg)
                 }
                 else -> {
                     bridge.clearBanner()
@@ -142,18 +149,21 @@ class ScreenTranslator(
         } else {
             filterTranslatableNodes(translatable, language)
         }
-        // "Substantial" foreign text = at least one real sentence (>=20 chars)
-        // or >=36 total chars across foreign nodes. Short stub-only feeds like
-        // Facebook image-text posts (only story titles visible to accessibility)
-        // fall through to the privacy-shield-guarded vision translator, while
-        // long native-language articles skip vision to stay instant.
-        val hasSubstantialForeign = foreignNodes.any { it.visibleText.length >= 20 } ||
-            foreignNodes.sumOf { it.visibleText.length } >= 36
-        // Readable native page: no foreign text AND at least 2 non-noise text
-        // nodes totalling 40+ chars — short readable native screens skip the
-        // (slow, privacy-sensitive) full screenshot path entirely.
+        val screenHeightPx = realScreenHeightPx()
+        val hasBodyText = hasMainBodyAccessibilityTextFromNodes(translatable, screenHeightPx)
+        // "Substantial" foreign text requires readable text in the main body
+        // area (not just a top header/chapter title above a Canvas-rendered
+        // e-book, PDF, or photo flyer) AND enough foreign text to translate.
+        val hasSubstantialForeign = hasBodyText && (
+            foreignNodes.any { it.visibleText.length >= 20 } ||
+                foreignNodes.sumOf { it.visibleText.length } >= 36
+            )
+        // Readable native page: body text is actually exposed in the
+        // accessibility tree and needs no foreign translation — keeps short
+        // readable native screens (Clock/Settings/chat) off the screenshot path.
         val nonNoiseNative = translatable.filterNot { isUiChromeOrA11yNoise(it.visibleText) }
-        val isReadableNativePage = foreignNodes.isEmpty() &&
+        val isReadableNativePage = hasBodyText &&
+            foreignNodes.isEmpty() &&
             nonNoiseNative.size >= 2 &&
             nonNoiseNative.sumOf { it.visibleText.length } >= 40
 
@@ -364,6 +374,19 @@ class ScreenTranslator(
         }
     }
 
+    private fun realScreenHeightPx(): Int {
+        val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.maximumWindowMetrics.bounds.height()
+        } else {
+            @Suppress("DEPRECATION")
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            metrics.heightPixels
+        }
+    }
+
     private fun alreadyInLanguageNotice(language: AppLanguage): String = when (language) {
         AppLanguage.ZH -> "这个页面的文字已经是中文了，不需要翻译。"
         AppLanguage.BM -> "Teks di halaman ini sudah difahami, tiada terjemahan diperlukan."
@@ -444,6 +467,42 @@ class ScreenTranslator(
             if (SOCIAL_STANDALONE_WORDS.any { it.equals(lower, ignoreCase = true) }) return true
             return false
         }
+
+        /**
+         * True when the Accessibility Tree exposes readable body text inside
+         * the central content area (below the top app/chapter bar and above the
+         * bottom footer/nav bar). Canvas-rendered e-book readers, PDF viewers,
+         * comics, and photo flyers often expose ONLY a top title bar (>20 chars)
+         * and bottom page number — returning false here routes them cleanly to
+         * the privacy-shield-guarded Vision translator for full-page coverage.
+         */
+        internal fun hasMainBodyAccessibilityText(
+            entries: List<Triple<String, Int, Int>>,
+            screenHeightPx: Int
+        ): Boolean {
+            if (entries.isEmpty()) return false
+            val height = screenHeightPx.coerceAtLeast(1)
+            val contentTop = (height * 0.14f).toInt()
+            val contentBottom = (height * 0.88f).toInt()
+
+            val bodyTexts = entries.mapNotNull { (raw, top, bottom) ->
+                val text = raw.trim()
+                if (text.isBlank() || isUiChromeOrA11yNoise(text)) return@mapNotNull null
+                if (!text.any { it.isLetter() }) return@mapNotNull null
+                if (bottom > contentTop && top < contentBottom) text else null
+            }
+            if (bodyTexts.isEmpty()) return false
+            val totalChars = bodyTexts.sumOf { it.length }
+            return (bodyTexts.size >= 2 && totalChars >= 30) || bodyTexts.any { it.length >= 60 }
+        }
+
+        internal fun hasMainBodyAccessibilityTextFromNodes(
+            nodes: List<UiNodeItem>,
+            screenHeightPx: Int
+        ): Boolean = hasMainBodyAccessibilityText(
+            nodes.map { Triple(it.visibleText, it.bounds.top, it.bounds.bottom) },
+            screenHeightPx
+        )
 
         /**
          * Pre-API node filter: drops TalkBack/social chrome, dedupes repeated

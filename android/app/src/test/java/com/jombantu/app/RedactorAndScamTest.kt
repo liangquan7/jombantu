@@ -1,7 +1,9 @@
 package com.jombantu.app
 
+import com.jombantu.app.accessibility.ElderAccessibilityService
 import com.jombantu.app.accessibility.Redactor
 import com.jombantu.app.api.IlmuApiClient
+import com.jombantu.app.guidance.GuidanceController
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.voice.VoiceHelper
 import org.junit.Assert.assertFalse
@@ -351,5 +353,113 @@ class RedactorAndScamTest {
         }
         val rejoined = chunks.joinToString(" ")
         assertTrue("Last sentence dropped in chunking", rejoined.contains("Sentence number 12"))
+    }
+
+    @Test
+    fun sensitivePromptDetectionAllowsNormalEwalletDashboardsAndBlocksRealPinScreens() {
+        // Normal Maybank MAE / Touch 'n Go eWallet home & settings pages must NOT false-pause.
+        assertFalse(
+            "MAE home screen with Secure2u shortcut tile must not false-pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("Maybank MAE", "Scan & Pay", "Transfer", "Secure2u", "Pay Bills", "Reload"),
+                hasPinKeypad = false
+            )
+        )
+        assertFalse(
+            "TNG eWallet home or settings mentioning 6-digit / Kata Laluan / 支付密码 must not false-pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf(
+                    "Touch 'n Go eWallet", "Scan", "Pay", "Transfer", "Bills",
+                    "Protected by 6-digit PIN", "Tukar Kata Laluan", "修改支付密码"
+                ),
+                hasPinKeypad = false
+            )
+        )
+        assertFalse(
+            "Calculator or phone dialer keypad without PIN/password label must not pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("Phone", "Call", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+                hasPinKeypad = true
+            )
+        )
+
+        // Real active PIN, password, and Secure2u approval prompts MUST pause.
+        assertTrue(
+            "Explicit Enter 6-digit PIN prompt must pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("Enter your 6-digit PIN", "Forgot PIN?"),
+                hasPinKeypad = false
+            )
+        )
+        assertTrue(
+            "Malay PIN prompt must pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("Masukkan PIN 6-digit anda"),
+                hasPinKeypad = false
+            )
+        )
+        assertTrue(
+            "Chinese payment password prompt must pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("请输入支付密码"),
+                hasPinKeypad = false
+            )
+        )
+        assertTrue(
+            "Secure2u approval sheet must pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("Secure2u Approval", "Approve Secure2u", "Reject"),
+                hasPinKeypad = false
+            )
+        )
+        assertTrue(
+            "Short PIN header paired with 0..9 numeric keypad must pause",
+            ElderAccessibilityService.isSensitiveScreenNodes(
+                listOf("6-digit PIN", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+                hasPinKeypad = true
+            )
+        )
+    }
+
+    @Test
+    fun transientScreenshotAndRecorderOverlaysAreIgnored() {
+        assertTrue(ElderAccessibilityService.isTransientSystemOverlayPackage("com.oplus.screenshot"))
+        assertTrue(ElderAccessibilityService.isTransientSystemOverlayPackage("com.oplus.screenrecorder"))
+        assertTrue(ElderAccessibilityService.isTransientSystemOverlayPackage("com.samsung.android.app.smartcapture"))
+        assertTrue(ElderAccessibilityService.isTransientSystemOverlayPackage("com.miui.screenshot"))
+        assertTrue(ElderAccessibilityService.isTransientSystemOverlayPackage("com.android.systemui"))
+        assertFalse(ElderAccessibilityService.isTransientSystemOverlayPackage("my.com.tngdigital.ewallet"))
+        assertFalse(ElderAccessibilityService.isTransientSystemOverlayPackage("com.whatsapp"))
+    }
+
+    @Test
+    fun structuralScreenDiffIgnoresAdCarouselsAndDetectsRealTabSwitches() {
+        val tngHome = setOf(
+            "规划旅行", "总资产", "充值", "GOfinance", "Near Me", "账单", "交通",
+            "增长财富", "只需RM10起", "BUDI MADANI", "GOrewards", "2,788分",
+            "Claim all your Year-End Deals", "Learn More", "推荐服务",
+            "首页", "转账", "活动", "我的"
+        )
+        // Rotating search placeholder + rotating promo banner changes only 2 of 19 labels.
+        val tngHomeBannerRotated = tngHome - setOf("规划旅行", "Claim all your Year-End Deals") +
+            setOf("买电影票", "Cashback RM5 Promo")
+        assertFalse(
+            "Rotating ad banner / search ticker must NOT trigger a new guidance step",
+            GuidanceController.hasSubstantialScreenChange(tngHome, tngHomeBannerRotated)
+        )
+
+        val fbHome = setOf(
+            "Facebook", "你在想什么", "快拍", "赞", "评论", "分享", "动态消息",
+            "首页", "Reels", "Marketplace", "好友", "通知", "个人主页"
+        )
+        val fbProfile = setOf(
+            "Liangchuan", "221 位好友", "发布快拍", "编辑个人主页", "全部", "照片",
+            "总览", "查看全部", "出生于 1997年1月6日", "男性",
+            "首页", "Reels", "Marketplace", "好友", "通知", "个人主页"
+        )
+        assertTrue(
+            "Switching Facebook Home -> Profile tab inside one Activity MUST trigger Step 2",
+            GuidanceController.hasSubstantialScreenChange(fbHome, fbProfile)
+        )
     }
 }
