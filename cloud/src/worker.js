@@ -27,7 +27,7 @@ const PROXY_ROUTES = new Set(Object.keys(ROUTE_MODELS));
 // of this state is per-isolate — that's fine for a hackathon proxy):
 //  1. Per-IP sliding-window rate limit (100/min, below — generous enough
 //     for judges behind Malaysian CGNAT / shared conference Wi-Fi).
-//  2. Daily in-isolate circuit breaker (4000 requests/UTC day) so a runaway
+//  2. Daily in-isolate circuit breaker (800 requests/UTC day) so a runaway
 //     loop across many IPs still cannot drain hackathon credits.
 //  3. Strict Origin check for browser CORS — only our own portal, the deployed
 //     workers.dev host, and localhost dev servers may call /v1/*; requests
@@ -42,7 +42,7 @@ const RATE_LIMIT_MAX = 100;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const rateBuckets = new Map(); // ip -> array of timestamps
 
-const DAILY_MAX_REQUESTS = 4000;
+const DAILY_MAX_REQUESTS = 800;
 let dailyCount = 0;
 let dailyKey = ""; // UTC day, e.g. "2026-12-04"
 

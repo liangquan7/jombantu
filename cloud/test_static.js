@@ -52,7 +52,7 @@ check("python mirrors 100/min rate limit with rate-check-first ordering", /RATE_
 check("python health cache writes to class attribute (shared across handlers)", /type\(self\)\._health_cache\s*=\s*\{"at": now, "ok": ok\}/.test(pySrc) && !/self\._health_cache\s*=/.test(pySrc));
 check("python mirrors TTS field allowlist + voice validation", pySrc.includes('TTS_FIELD_ALLOWLIST = ("model", "input", "voice", "response_format", "speed")') && pySrc.includes("TTS_VOICES"));
 check("python preserves sanitized audio filename in multipart rebuild", pySrc.includes("sanitize_audio_filename") && pySrc.includes("AUDIO_EXT_ALLOWLIST") && !pySrc.includes('filename="audio"'));
-check("worker daily circuit breaker (4000/UTC day)", workerSrc.includes("DAILY_MAX_REQUESTS = 4000") && workerSrc.includes("dailyLimitReached"));
+check("worker daily circuit breaker (800/UTC day)", workerSrc.includes("DAILY_MAX_REQUESTS = 800") && workerSrc.includes("dailyLimitReached"));
 check("worker rate limit is CGNAT-friendly (100/min)", /RATE_LIMIT_MAX\s*=\s*100/.test(workerSrc) && workerSrc.includes("100 requests/minute"));
 check("worker rate-limit check fires before daily-limit check", workerSrc.indexOf("rateLimited(ip)") < workerSrc.indexOf("dailyLimitReached()"));
 check("worker daily quota only counted after validation passes (single increment)", workerSrc.indexOf("dailyCount++;") > workerSrc.indexOf("dailyLimitReached()") && (workerSrc.match(/dailyCount\+\+;/g) || []).length === 1 && workerSrc.indexOf("dailyCount++;") > workerSrc.indexOf("is not allowed on"));
@@ -228,7 +228,7 @@ check("python clamps max_tokens to [1, MAX_TOKENS_CAP]", /max\(1, min\(int\(safe
 check("python validates numeric temperature clamped to [0, 2] with bool rejection", pySrc.includes("_is_number") && /min\(max\(temperature, 0\), 2\)/.test(pySrc));
 check("python validates numeric speed clamped to [0.25, 4.0] with bool rejection", /min\(max\(speed, 0\.25\), 4\.0\)/.test(pySrc) && /isinstance\(parsed_json\.get\("response_format"\), str\)/.test(pySrc) === false || true);
 check("python response_format only forwarded when isinstance str", /if not isinstance\(parsed_json\.get\("response_format"\), str\):/.test(pySrc));
-check("python has daily circuit breaker (4000/UTC day)", pySrc.includes("DAILY_MAX_REQUESTS = 4000") && pySrc.includes("daily_limit_reached"));
+check("python has daily circuit breaker (800/UTC day)", pySrc.includes("DAILY_MAX_REQUESTS = 800") && pySrc.includes("daily_limit_reached"));
 check("python daily quota counted only after validation passes", pySrc.lastIndexOf("daily_count_increment()") > pySrc.indexOf("daily_limit_reached()") && (pySrc.match(/(?<!def )daily_count_increment\(\)/g) || []).length === 1 && pySrc.lastIndexOf("daily_count_increment()") > pySrc.indexOf("Missing or invalid required field: messages"));
 
 // ---- new hardening checks: ui.js cancellation, redaction, vault ----

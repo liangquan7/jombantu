@@ -48,7 +48,7 @@ PROXY_ROUTES = set(ROUTE_MODELS)
 
 RATE_LIMIT_MAX = 100
 RATE_LIMIT_WINDOW_S = 60.0
-DAILY_MAX_REQUESTS = 4000  # UTC-day circuit breaker, mirroring worker.js
+DAILY_MAX_REQUESTS = 800  # UTC-day circuit breaker, mirroring worker.js
 
 _rate_lock = threading.Lock()
 _rate_buckets = {}  # ip -> [timestamps]
