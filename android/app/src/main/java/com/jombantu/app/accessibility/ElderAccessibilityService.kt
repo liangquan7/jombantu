@@ -1000,24 +1000,45 @@ class ElderAccessibilityService : AccessibilityService() {
 
     /**
      * Screen-coordinate rects that must be painted over in the screenshot:
-     * visible filled editable nodes (typed input), visible password nodes,
-     * and visible TYPE_SYSTEM window bounds (e.g. heads-up notifications).
+     * visible filled editable nodes (typed input) and visible password nodes
+     * across ALL visible application windows (including split-screen / PiP),
+     * plus compact TYPE_SYSTEM windows (e.g. heads-up notifications).
      */
     private fun collectPrivacyMaskRects(sourceBounds: Rect): List<Rect> {
         val masks = mutableListOf<Rect>()
-        val root = rootInActiveWindow ?: return masks
-        walkNodeTree(root) { node ->
-            if (!node.isVisibleToUser) return@walkNodeTree true
-            val needsMask = (node.isEditable && !node.text.isNullOrBlank()) || node.isPassword
-            if (needsMask) {
-                val bounds = Rect().also { node.getBoundsInScreen(it) }
-                if (bounds.width() > MIN_NODE_SIZE && bounds.height() > MIN_NODE_SIZE &&
-                    Rect.intersects(bounds, sourceBounds)
-                ) {
-                    masks.add(bounds)
+        val rootsToScan = mutableListOf<AccessibilityNodeInfo>()
+        runCatching {
+            for (window in windows.orEmpty()) {
+                if (window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    val winRoot = window.root ?: continue
+                    val winPkg = winRoot.packageName?.toString().orEmpty()
+                    if (winPkg.isBlank() || winPkg == packageName || isTransientSystemOverlayPackage(winPkg)) {
+                        continue
+                    }
+                    val winBounds = Rect().also { window.getBoundsInScreen(it) }
+                    if (!winBounds.isEmpty && Rect.intersects(winBounds, sourceBounds)) {
+                        rootsToScan.add(winRoot)
+                    }
                 }
             }
-            true
+        }
+        if (rootsToScan.isEmpty()) {
+            rootInActiveWindow?.let { rootsToScan.add(it) }
+        }
+        for (root in rootsToScan) {
+            walkNodeTree(root) { node ->
+                if (!node.isVisibleToUser) return@walkNodeTree true
+                val needsMask = (node.isEditable && !node.text.isNullOrBlank()) || node.isPassword
+                if (needsMask) {
+                    val bounds = Rect().also { node.getBoundsInScreen(it) }
+                    if (bounds.width() > MIN_NODE_SIZE && bounds.height() > MIN_NODE_SIZE &&
+                        Rect.intersects(bounds, sourceBounds)
+                    ) {
+                        masks.add(bounds)
+                    }
+                }
+                true
+            }
         }
         runCatching {
             for (window in windows.orEmpty()) {

@@ -467,6 +467,14 @@ class GuidanceController(
                 return@launch
             }
 
+            // Consent gate BEFORE any fallback screenshot so Offline-Only mode
+            // never triggers a local screen capture when explaining an image page.
+            if (!IlmuApiClient.isPrivacyConsentAccepted(appContext)) {
+                if (myToken != sessionToken.get()) return@launch
+                showConsentRevokedNotice()
+                return@launch
+            }
+
             try {
                 val snapGen = service.windowGeneration.get()
                 val snapPkg = snapshot.packageName

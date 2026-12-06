@@ -98,6 +98,15 @@ class MainActivity : AppCompatActivity() {
         KeystoreVaultRepository.get(applicationContext).setForegroundActive(true)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Android 10+ requires window focus before ClipboardManager.primaryClip
+            // becomes readable; sweep any expired vault password once focused.
+            com.jombantu.app.vault.ClipboardSafetyHelper.clearIfExpiredAndStillOurs(applicationContext)
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         // Repository owns the 60s background auto-lock timer across both

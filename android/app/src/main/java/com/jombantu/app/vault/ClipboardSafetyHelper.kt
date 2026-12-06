@@ -13,11 +13,11 @@ import java.security.MessageDigest
 /**
  * Copies a password to the clipboard as a SENSITIVE clip (Android 13+ masks it
  * as dots in the keyboard/clipboard preview) and automatically clears the
- * clipboard 60 seconds later so passwords never linger.
- *
- * The auto-clear only wipes the clipboard when it still contains the exact
- * password we copied (compared via SHA-256 — plaintext is never retained),
- * so anything the user copied in the meantime is left untouched.
+ * clipboard 60 seconds later ONLY when we can positively verify via SHA-256
+ * that it still holds the exact password we copied — never blind-clearing a
+ * newer item the user copied while JomBantu was in the background (Android 10+
+ * restricts background clipboard access and listener callbacks). Returning to
+ * JomBantu after 60s also triggers a foreground verification sweep.
  */
 object ClipboardSafetyHelper {
 
@@ -26,34 +26,14 @@ object ClipboardSafetyHelper {
     private val handler = Handler(Looper.getMainLooper())
     private var pendingClear: Runnable? = null
     private var lastCopiedHash: ByteArray? = null
-    private var clipReplacedByUser = false
-    private var ignoreNextSelfChange = false
-    private var activeClipboard: ClipboardManager? = null
-    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var lastCopiedAtMs: Long = 0L
 
     fun copyPassword(context: Context, password: String, toastMessage: String? = null) {
         val clipboard = context.applicationContext
             .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
-        detachListener()
-        clipReplacedByUser = false
-        ignoreNextSelfChange = true
         lastCopiedHash = sha256(password)
-
-        val listener = ClipboardManager.OnPrimaryClipChangedListener {
-            if (ignoreNextSelfChange) {
-                ignoreNextSelfChange = false
-                return@OnPrimaryClipChangedListener
-            }
-            // User copied something else before the 60s timer elapsed — never
-            // overwrite their newer clipboard item.
-            clipReplacedByUser = true
-            lastCopiedHash = null
-            detachListener()
-        }
-        activeClipboard = clipboard
-        clipListener = listener
-        runCatching { clipboard.addPrimaryClipChangedListener(listener) }
+        lastCopiedAtMs = System.currentTimeMillis()
 
         val clip = ClipData.newPlainText("password", password)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -62,9 +42,6 @@ object ClipboardSafetyHelper {
             }
         }
         clipboard.setPrimaryClip(clip)
-        // Guard against OEM builds that do not synchronously invoke the
-        // listener on our own setPrimaryClip call.
-        handler.post { ignoreNextSelfChange = false }
 
         toastMessage?.let {
             Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
@@ -73,50 +50,49 @@ object ClipboardSafetyHelper {
         scheduleAutoClear(clipboard)
     }
 
+    /**
+     * Called when JomBantu regains window focus (e.g. MainActivity.onWindowFocusChanged):
+     * if >= 60s have elapsed since copying a password and the clipboard STILL
+     * matches our password's SHA-256 hash, wipe it immediately.
+     */
+    fun clearIfExpiredAndStillOurs(context: Context) {
+        val expected = lastCopiedHash ?: return
+        if (System.currentTimeMillis() - lastCopiedAtMs < CLEAR_DELAY_MS) return
+        val clipboard = context.applicationContext
+            .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        tryClearIfHashMatches(clipboard, expected)
+    }
+
     private fun scheduleAutoClear(clipboard: ClipboardManager) {
         pendingClear?.let { handler.removeCallbacks(it) }
         val clear = Runnable {
-            val expected = lastCopiedHash
-            if (expected != null && !clipReplacedByUser) {
-                // Android 10+ returns null for primaryClip while backgrounded;
-                // combine positive hash matching (when readable) with our
-                // OnPrimaryClipChangedListener so passwords still clear after
-                // 60s even when the user switched to another app to paste, while
-                // never clobbering anything newer the user copied.
-                runCatching {
-                    val clip = clipboard.primaryClip
-                    val shouldClear = if (clip != null) {
-                        val current = clip
-                            .takeIf { it.description.hasMimeType("text/plain") && it.itemCount > 0 }
-                            ?.getItemAt(0)?.text?.toString()
-                        current != null && MessageDigest.isEqual(expected, sha256(current))
-                    } else {
-                        !clipReplacedByUser
-                    }
-                    if (shouldClear) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            clipboard.clearPrimaryClip()
-                        } else {
-                            clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-                        }
-                    }
-                }
-            }
-            lastCopiedHash = null
-            detachListener()
+            val expected = lastCopiedHash ?: return@Runnable
+            tryClearIfHashMatches(clipboard, expected)
         }
         pendingClear = clear
         handler.postDelayed(clear, CLEAR_DELAY_MS)
     }
 
-    private fun detachListener() {
-        val cb = activeClipboard
-        val l = clipListener
-        if (cb != null && l != null) {
-            runCatching { cb.removePrimaryClipChangedListener(l) }
+    private fun tryClearIfHashMatches(clipboard: ClipboardManager, expected: ByteArray) {
+        runCatching {
+            val clip = clipboard.primaryClip ?: return
+            val current = clip
+                .takeIf { it.description.hasMimeType("text/plain") && it.itemCount > 0 }
+                ?.getItemAt(0)?.text?.toString()
+            if (current != null && MessageDigest.isEqual(expected, sha256(current))) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    clipboard.clearPrimaryClip()
+                } else {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+                lastCopiedHash = null
+                lastCopiedAtMs = 0L
+            } else {
+                // Clipboard is readable and already holds something else — stop tracking.
+                lastCopiedHash = null
+                lastCopiedAtMs = 0L
+            }
         }
-        activeClipboard = null
-        clipListener = null
     }
 
     private fun sha256(text: String): ByteArray =

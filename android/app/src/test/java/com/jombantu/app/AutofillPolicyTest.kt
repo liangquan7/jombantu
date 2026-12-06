@@ -122,4 +122,32 @@ class AutofillPolicyTest {
             ElderAutofillService.resolveSingleConsistentDomain(listOf(null, "  "))
         )
     }
+
+    @Test
+    fun autofillSaveRequiresSystemAuthOrRegisteredVaultPin() {
+        assertFalse(
+            ElderAutofillService.canPersistAutofillSave(
+                hasSystemAuth = false,
+                hasVaultPin = false
+            )
+        )
+        assertTrue(
+            ElderAutofillService.canPersistAutofillSave(
+                hasSystemAuth = true,
+                hasVaultPin = false
+            )
+        )
+        assertTrue(
+            ElderAutofillService.canPersistAutofillSave(
+                hasSystemAuth = false,
+                hasVaultPin = true
+            )
+        )
+        assertTrue(
+            ElderAutofillService.canPersistAutofillSave(
+                hasSystemAuth = true,
+                hasVaultPin = true
+            )
+        )
+    }
 }

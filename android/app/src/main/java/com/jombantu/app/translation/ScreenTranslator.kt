@@ -180,17 +180,29 @@ class ScreenTranslator(
                 service.currentShieldState != PrivacyShieldState.PAUSED &&
                 LanguageManager.language.value == language
 
+        var localScamAnnounced = false
         try {
+            // Surface already-detected offline scam warnings IMMEDIATELY with
+            // zero network delay; foreign text can still translate below it.
+            if (localScam != null) {
+                val warning = "${strings.scamWarningTitle} $localScam"
+                bridge.showBanner(BannerKind.SCAM, warning, false)
+                bridge.speak(warning)
+                localScamAnnounced = true
+            }
+
             if (!hasSubstantialForeign && !isReadableNativePage && localScam == null) {
-                if (attemptVisionTranslation(service, language) { stillCurrent() }) return
+                if (attemptVisionTranslation(service, language, myGen) { stillCurrent() }) return
             }
 
             if (foreignNodes.isEmpty()) {
                 bridge.showTranslations(emptyList())
                 if (localScam != null) {
-                    val warning = "${strings.scamWarningTitle} $localScam"
-                    bridge.showBanner(BannerKind.SCAM, warning, false)
-                    bridge.speak(warning)
+                    if (!localScamAnnounced) {
+                        val warning = "${strings.scamWarningTitle} $localScam"
+                        bridge.showBanner(BannerKind.SCAM, warning, false)
+                        bridge.speak(warning)
+                    }
                     return
                 }
                 if (translatable.isEmpty()) {
@@ -205,7 +217,14 @@ class ScreenTranslator(
             }
 
             val result = apiClient.translateNodes(foreignNodes, language)
-            if (!stillCurrent()) return
+            if (!stillCurrent()) {
+                // Clear the "Translating..." loading banner when the user left
+                // the page mid-request (unless a newer translation took over).
+                if (myGen == translationGen.get()) {
+                    bridge.clearBanner()
+                }
+                return
+            }
             // Model scam warning wins; otherwise fall back to the local check
             // computed over ALL visible text (not just foreign nodes). Computed
             // IMMEDIATELY so the empty-result early returns below never
@@ -215,7 +234,7 @@ class ScreenTranslator(
                 if (finalScam != null) {
                     val warning = "${strings.scamWarningTitle} $finalScam"
                     bridge.showBanner(BannerKind.SCAM, warning, false)
-                    bridge.speak(warning)
+                    if (!localScamAnnounced) bridge.speak(warning)
                     return
                 }
                 bridge.clearBanner()
@@ -237,7 +256,7 @@ class ScreenTranslator(
                 if (finalScam != null) {
                     val warning = "${strings.scamWarningTitle} $finalScam"
                     bridge.showBanner(BannerKind.SCAM, warning, false)
-                    bridge.speak(warning)
+                    if (!localScamAnnounced) bridge.speak(warning)
                     return
                 }
                 val nothingNeeded = alreadyInLanguageNotice(language)
@@ -277,7 +296,7 @@ class ScreenTranslator(
             if (finalScam != null) {
                 val warning = "${strings.scamWarningTitle} $finalScam"
                 bridge.showBanner(BannerKind.SCAM, "$warning\n\n$summaryText", false)
-                bridge.speak(warning)
+                if (!localScamAnnounced) bridge.speak(warning)
             } else {
                 bridge.showBanner(BannerKind.INSTRUCTION, summaryText, false)
                 val spokenSeparator = if (language == AppLanguage.ZH) "。 " else ". "
@@ -293,7 +312,7 @@ class ScreenTranslator(
             if (localScam != null) {
                 val warning = "${strings.scamWarningTitle} $localScam"
                 bridge.showBanner(BannerKind.SCAM, warning, false)
-                bridge.speak(warning)
+                if (!localScamAnnounced) bridge.speak(warning)
             } else {
                 val consentNotice = when (language) {
                     AppLanguage.ZH -> "请在「设置」页重新开启隐私同意后再使用翻译"
@@ -307,7 +326,7 @@ class ScreenTranslator(
             if (localScam != null) {
                 val warning = "${strings.scamWarningTitle} $localScam"
                 bridge.showBanner(BannerKind.SCAM, warning, false)
-                bridge.speak(warning)
+                if (!localScamAnnounced) bridge.speak(warning)
             } else {
                 val quotaNotice = when (language) {
                     AppLanguage.ZH -> "今日云端体验名额已满，请稍后再试。密码箱和离线防骗仍可正常使用。"
@@ -320,12 +339,12 @@ class ScreenTranslator(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            bridge.clearBanner()
             if (localScam != null) {
                 val warning = "${strings.scamWarningTitle} $localScam"
                 bridge.showBanner(BannerKind.SCAM, warning, false)
-                bridge.speak(warning)
+                if (!localScamAnnounced) bridge.speak(warning)
             } else {
+                bridge.clearBanner()
                 bridge.speak(strings.translationFailed)
             }
         }
@@ -343,6 +362,7 @@ class ScreenTranslator(
     private suspend fun attemptVisionTranslation(
         service: ElderAccessibilityService,
         language: AppLanguage,
+        myGen: Long,
         isStillCurrent: suspend () -> Boolean
     ): Boolean {
         try {
@@ -354,7 +374,12 @@ class ScreenTranslator(
             ) ?: return false
 
             val (translatedText, scamWarning) = apiClient.translateScreenshot(jpegBase64, language)
-            if (!isStillCurrent()) return true
+            if (!isStillCurrent()) {
+                if (myGen == translationGen.get()) {
+                    bridge.clearBanner()
+                }
+                return true
+            }
             if (scamWarning != null) {
                 val strings = com.jombantu.app.ui.i18n.stringsFor(language)
                 val warning = "${strings.scamWarningTitle} $scamWarning"

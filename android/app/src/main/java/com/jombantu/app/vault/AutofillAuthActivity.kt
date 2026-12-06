@@ -186,8 +186,13 @@ class AutofillAuthActivity : AppCompatActivity() {
             }
         }
 
-        // Preserve SaveInfo so first-time logins after unlock still prompt save.
-        if (passwordIds.isNotEmpty()) {
+        // Preserve SaveInfo so first-time logins after unlock still prompt save,
+        // provided the device has system auth or a registered local Vault PIN.
+        val canSave = ElderAutofillService.canPersistAutofillSave(
+            hasSystemAuth = BiometricAuthHelper.canUseBiometrics(this),
+            hasVaultPin = BiometricAuthHelper.isVaultPinSet(this)
+        )
+        if (passwordIds.isNotEmpty() && canSave) {
             val requiredIds = passwordIds.distinct().toTypedArray()
             val optionalIds = usernameIds.filterNot { it in requiredIds }.distinct().toTypedArray()
             val saveTypes = if (usernameIds.isNotEmpty()) {

@@ -71,6 +71,17 @@ class ElderAutofillService : AutofillService() {
             packageName.lowercase() in VERIFIED_BROWSER_PACKAGES
 
         /**
+         * True when Autofill is allowed to persist a credential into the vault:
+         * requires either system biometrics/screen lock OR a registered local
+         * 4-digit Vault PIN. On lockless devices where no PIN has been set yet,
+         * silently creating `vault_encrypted.bin` from Autofill would trigger
+         * the existing-vault anti-bypass check and lock the user out before
+         * they ever set a PIN.
+         */
+        fun canPersistAutofillSave(hasSystemAuth: Boolean, hasVaultPin: Boolean): Boolean =
+            hasSystemAuth || hasVaultPin
+
+        /**
          * Resolves the strict vault lookup/save key for [targetPackage] and
          * [webDomain]. Verified browsers MUST supply a non-blank domain and
          * return `web:<domain>` — if domain is missing, returns `null` so
@@ -417,9 +428,13 @@ class ElderAutofillService : AutofillService() {
             }
         }
 
-        // Offer SaveInfo on password forms even when no dataset was offered
-        // (e.g., unlocked empty vault on first normal login!).
-        if (fields.passwordIds.isNotEmpty()) {
+        // Offer SaveInfo on password forms ONLY when the user can actually
+        // unlock the vault afterwards (system biometrics/screen lock OR local PIN).
+        val canSave = canPersistAutofillSave(
+            hasSystemAuth = BiometricAuthHelper.canUseBiometrics(applicationContext),
+            hasVaultPin = BiometricAuthHelper.isVaultPinSet(applicationContext)
+        )
+        if (fields.passwordIds.isNotEmpty() && canSave) {
             val requiredIds = fields.passwordIds.toTypedArray()
             val optionalIds = fields.usernameIds.filterNot { it in requiredIds }.toTypedArray()
             val saveTypes = if (fields.usernameIds.isNotEmpty()) {
@@ -590,6 +605,15 @@ class ElderAutofillService : AutofillService() {
             resolvedDomain
         } else {
             appLabelFor(targetPackage)
+        }
+
+        if (!canPersistAutofillSave(
+                hasSystemAuth = BiometricAuthHelper.canUseBiometrics(applicationContext),
+                hasVaultPin = BiometricAuthHelper.isVaultPinSet(applicationContext)
+            )
+        ) {
+            callback.onSuccess()
+            return
         }
 
         try {
