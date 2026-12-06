@@ -48,7 +48,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -734,41 +736,69 @@ private fun AddVaultEntryDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.92f),
         title = { Text(strings.vaultAddEntryButton, fontWeight = FontWeight.Bold) },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
                     value = appLabel,
                     onValueChange = { appLabel = it },
                     label = { Text(strings.vaultEntryDialogAppLabel, style = MaterialTheme.typography.bodySmall) },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
                     label = { Text(strings.vaultEntryDialogUsername, style = MaterialTheme.typography.bodySmall) },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
                     label = { Text("密码 / Kata laluan / Password", style = MaterialTheme.typography.bodySmall) },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     FilterChip(
                         selected = mode == PasswordGenerator.Mode.MEMORABLE,
                         onClick = { mode = PasswordGenerator.Mode.MEMORABLE },
-                        label = { Text(strings.vaultEntryDialogModeMemorable, style = MaterialTheme.typography.labelMedium) }
+                        modifier = Modifier.weight(1f),
+                        label = {
+                            Text(
+                                text = strings.vaultEntryDialogModeMemorable,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+                        }
                     )
                     FilterChip(
                         selected = mode == PasswordGenerator.Mode.RANDOM,
                         onClick = { mode = PasswordGenerator.Mode.RANDOM },
-                        label = { Text(strings.vaultEntryDialogModeRandom, style = MaterialTheme.typography.labelMedium) }
+                        modifier = Modifier.weight(1f),
+                        label = {
+                            Text(
+                                text = strings.vaultEntryDialogModeRandom,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+                        }
                     )
                 }
                 SeniorButton(
@@ -786,7 +816,8 @@ private fun AddVaultEntryDialog(
                     value = notes,
                     onValueChange = { notes = it },
                     label = { Text(strings.vaultEntryDialogNotes, style = MaterialTheme.typography.bodySmall) },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         },
