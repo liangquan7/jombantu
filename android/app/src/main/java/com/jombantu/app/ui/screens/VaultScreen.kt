@@ -75,7 +75,8 @@ import java.util.Locale
 fun VaultScreen(
     strings: AppStrings,
     initialPackageFilter: String? = null,
-    quickGenerateSignal: Int = 0
+    quickGenerateSignal: Int = 0,
+    onClearDeepLink: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
@@ -113,28 +114,57 @@ fun VaultScreen(
     }
 
     // Bubble deep-link: pre-filter + quick-generate card for the foreground app.
-    // Re-sync on every bubble tap so re-opening the same app restores the
-    // filter even if the user previously cleared it with the ✕ chip.
+    // Preserves a pending quick-generate intent across cold-start unlock so
+    // authenticating with biometric/PIN immediately reveals the card.
     var packageFilter by remember { mutableStateOf(initialPackageFilter) }
+    var showQuickGenerate by remember { mutableStateOf(false) }
+    var pendingQuickGenerate by remember { mutableStateOf(quickGenerateSignal > 0) }
+    var wasUnlocked by remember { mutableStateOf(isUnlocked) }
+
     LaunchedEffect(initialPackageFilter, quickGenerateSignal) {
-        if (initialPackageFilter != null) packageFilter = initialPackageFilter
-    }
-    var showQuickGenerate by remember { mutableStateOf(quickGenerateSignal > 0) }
-    LaunchedEffect(quickGenerateSignal) {
+        if (initialPackageFilter != null) {
+            packageFilter = initialPackageFilter
+        } else if (quickGenerateSignal == 0) {
+            packageFilter = null
+        }
         if (quickGenerateSignal > 0) {
-            showQuickGenerate = true
-            showAddDialog = false
+            if (isUnlocked) {
+                if (packageFilter != null) {
+                    showQuickGenerate = true
+                    showAddDialog = false
+                } else {
+                    // Accessibility not connected so foreground pkg is unknown:
+                    // fall back cleanly to the Add/Generate dialog.
+                    showAddDialog = true
+                    showQuickGenerate = false
+                }
+                pendingQuickGenerate = false
+            } else {
+                pendingQuickGenerate = true
+            }
         }
     }
-    // Synchronously dismiss all sensitive dialogs and quick-generate UI the
-    // moment the vault locks (including the 60s background auto-lock timer).
+    // Synchronously dismiss all sensitive dialogs ONLY when transitioning from
+    // unlocked -> locked, and consume any pending quick-generate intent the
+    // moment the vault unlocks.
     LaunchedEffect(isUnlocked) {
-        if (!isUnlocked) {
+        if (isUnlocked && pendingQuickGenerate) {
+            if (packageFilter != null) {
+                showQuickGenerate = true
+                showAddDialog = false
+            } else {
+                showAddDialog = true
+                showQuickGenerate = false
+            }
+            pendingQuickGenerate = false
+        } else if (!isUnlocked && wasUnlocked) {
             showAddDialog = false
             showBackupDialog = false
             deleteTarget = null
             showQuickGenerate = false
+            pendingQuickGenerate = false
         }
+        wasUnlocked = isUnlocked
     }
 
     fun performUnlock() {
@@ -262,7 +292,11 @@ fun VaultScreen(
                     existingEntries = entries.filter {
                         it.packageName.equals(packageFilter, ignoreCase = true)
                     },
-                    onDone = { showQuickGenerate = false }
+                    onDone = {
+                        showQuickGenerate = false
+                        packageFilter = null
+                        onClearDeepLink()
+                    }
                 )
                 Spacer(Modifier.height(12.dp))
             }
@@ -270,7 +304,11 @@ fun VaultScreen(
             if (!packageFilter.isNullOrBlank()) {
                 FilterChip(
                     selected = true,
-                    onClick = { packageFilter = null },
+                    onClick = {
+                        packageFilter = null
+                        showQuickGenerate = false
+                        onClearDeepLink()
+                    },
                     label = { Text("✕ $packageFilter") }
                 )
                 Spacer(Modifier.height(8.dp))

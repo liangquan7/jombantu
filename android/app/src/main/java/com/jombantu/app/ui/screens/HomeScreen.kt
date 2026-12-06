@@ -280,6 +280,13 @@ fun HomeScreen(
                     AppLanguage.EN -> "Cloud AI privacy consent is not active. Please re-enable it in the Setup tab to use chat."
                 }
                 chatLog.add(ChatMessage(isUser = false, text = consentMsg, isSystemNotice = true))
+            } catch (e: com.jombantu.app.api.DailyQuotaExceededException) {
+                val quotaMsg = when (reqLang) {
+                    AppLanguage.ZH -> "今日云端体验名额暂时已满，请稍后或明天再试；密码保险箱和离线防骗检测仍可随时正常使用。"
+                    AppLanguage.BM -> "Had penggunaan awan hari ini telah penuh. Cuba lagi sebentar lagi atau esok — Peti Kunci dan semakan penipuan luar talian masih berfungsi."
+                    AppLanguage.EN -> "Today's cloud demo quota is temporarily full. Please try again shortly or tomorrow — the Password Vault and offline scam check remain available."
+                }
+                chatLog.add(ChatMessage(isUser = false, text = quotaMsg, isSystemNotice = true))
             } catch (e: Exception) {
                 chatLog.add(ChatMessage(isUser = false, text = strings.errorGeneric, isSystemNotice = true))
             } finally {

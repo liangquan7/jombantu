@@ -47,6 +47,9 @@ enum class AssistantVoice(val apiId: String, val isFemale: Boolean) {
 /** Thrown when the user has revoked cloud AI privacy consent — no cloud call may proceed. */
 class PrivacyConsentRequiredException : IOException("Cloud AI privacy consent is required.")
 
+/** Thrown when the hosted proxy or upstream ILMU API returns HTTP 429 rate/quota limit. */
+class DailyQuotaExceededException(message: String) : IOException(message)
+
 class IlmuApiClient private constructor(context: Context) {
 
     companion object {
@@ -171,7 +174,11 @@ class IlmuApiClient private constructor(context: Context) {
                         "bantuan|pejabat|borang|syarat|maklumat|hubungi|talian|" +
                         "pemberitahuan|utama|keluar|saya|awak|kamu|ini|itu|tidak|tak|" +
                         "sudah|belum|mahu|hendak|semua|baru|lama|tetapi|kerana|jika|kalau|" +
-                        "sebelum|selepas)\\b",
+                        "sebelum|selepas|pembayaran|pendaftaran|pengesahan|permohonan|" +
+                        "pengeluaran|pemindahan|penghantaran|perbankan|pinjaman|semula|" +
+                        "semakan|tuntutan|kelulusan|keselamatan|makluman|hebahan|lanjut|" +
+                        "tamat|tempoh|diterima|ditolak|dihantar|dikenakan|tertakluk|" +
+                        "sebarang|pertanyaan)\\b",
                     RegexOption.IGNORE_CASE
                 )
                 if (!malayKeyword.containsMatchIn(trimmed)) return false
@@ -196,27 +203,24 @@ class IlmuApiClient private constructor(context: Context) {
         ): String? {
             val joined = texts.joinToString(" \n ")
 
-            // Someone asking the user to SHARE a TAC/OTP/验证码/kod pengesahan.
+            // Someone asking the user to SHARE a TAC/OTP/verification/security code.
             // "kod" alone never matches (only "kod tac|otp|pengesahan"), so
             // "kod pos" / "kod QR" never false-alarm.
             val askCode = Regex(
-                "(?i)\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b[^.\\n]{0,40}(?:\\b(?:tac|otp|kod\\s+(?:tac|otp|pengesahan))\\b|验证码|驗證碼)" +
-                    "|(?:\\b(?:tac|otp|kod\\s+(?:tac|otp|pengesahan))\\b|验证码|驗證碼)[^.\\n]{0,40}\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b" +
-                    "|(?:发给我|告诉我|转发给我|提供给我|给我).{0,8}(?:验证码|驗證碼)|(?:验证码|驗證碼).{0,8}(?:发给我|告诉我|转发给我|提供)"
+                "(?i)\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b[^.\\n]{0,40}(?:\\b(?:tac|otp|verification\\s+code|security\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码|驗證碼|安全码|动态码)" +
+                    "|(?:\\b(?:tac|otp|verification\\s+code|security\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码|驗證碼|安全码|动态码)[^.\\n]{0,40}\\b(?:share|send|give|tell|forward|read|provide|pass|bagi|kongsi|hantar|sebut|berikan)\\b" +
+                    "|(?:发给我|告诉我|转发给我|提供给我|给我).{0,8}(?:验证码|驗證碼|安全码|动态码)|(?:验证码|驗證碼|安全码|动态码).{0,8}(?:发给我|告诉我|转发给我|提供)"
             )
 
             val apkLink = Regex("\\.apk\\b", RegexOption.IGNORE_CASE)
 
-            // Macau-scam impersonation: authority + concrete threat. Bare
-            // "segera" never matches, so ordinary Bank Negara news does not
-            // false-alarm.
-            val authority = Regex(
-                "\\b(pdrm|lhdn|bank\\s*negara|mahkamah|polis\\s*diraja|inland\\s*revenue)\\b|公安局|法院",
-                RegexOption.IGNORE_CASE
-            )
-            val threat = Regex(
-                "\\b(arrest|warrant|freeze|frozen|transfer\\s+(?:now|immediately)|tahanan|waran|sekat|dibekukan|pindahkan\\s+wang)\\b|冻结|通缉|立即转账",
-                RegexOption.IGNORE_CASE
+            // Macau-scam impersonation: authority + concrete threat within the
+            // SAME line/sentence (<=80 chars apart), so an unrelated PDRM post
+            // and a separate news headline on a Facebook feed never false-alarm.
+            val authGroup = "(?:\\b(?:pdrm|lhdn|bank\\s*negara|mahkamah|polis\\s*diraja|inland\\s*revenue)\\b|公安局|法院)"
+            val threatGroup = "(?:\\b(?:arrest|warrant|freeze|frozen|transfer\\s+(?:now|immediately)|tahanan|waran|sekat|dibekukan|pindahkan\\s+wang)\\b|冻结|通缉|立即转账)"
+            val macauScam = Regex(
+                "(?i)$authGroup[^.\\n]{0,80}$threatGroup|$threatGroup[^.\\n]{0,80}$authGroup"
             )
 
             // Fake prize / account suspended bait. Bare "you have won" / "menang
@@ -308,7 +312,7 @@ class IlmuApiClient private constructor(context: Context) {
                     AppLanguage.BM -> "Amaran! Pautan fail .apk mencurigakan dikesan. Scammer menggunakannya untuk mencuri wang bank — JANGAN muat turun atau pasang!"
                     AppLanguage.EN -> "Warning! A suspicious .apk file link was detected. Scammers use these to steal banking access — NEVER download or install it!"
                 }
-                authority.containsMatchIn(joined) && threat.containsMatchIn(joined) -> when (language) {
+                macauScam.containsMatchIn(joined) -> when (language) {
                     AppLanguage.ZH -> "检测到冒充警察/税收局（PDRM/LHDN）或法院的恐吓信息！官方绝不会要求您立即转账，请直接忽略或向家人核实！"
                     AppLanguage.BM -> "Amaran Macau Scam! Mesej menyamar sebagai PDRM, LHDN atau mahkamah untuk menakutkan anda. Agensi rasmi TIDAK pernah arah pindah wang — abaikan segera!"
                     AppLanguage.EN -> "Macau Scam warning! This impersonates PDRM, LHDN, Bank Negara, or a court to scare you. Officials NEVER demand urgent transfers — ignore it!"
@@ -617,6 +621,9 @@ class IlmuApiClient private constructor(context: Context) {
             val bytes = response.body?.bytes() ?: ByteArray(0)
             if (!response.isSuccessful) {
                 val preview = bytes.toString(Charsets.UTF_8).take(200)
+                if (response.code == 429) {
+                    throw DailyQuotaExceededException("ILMU API 429:${if (BuildConfig.DEBUG) " $preview" else ""}")
+                }
                 throw IOException("ILMU API ${response.code}:${if (BuildConfig.DEBUG) " $preview" else ""}")
             }
             return bytes
@@ -627,6 +634,9 @@ class IlmuApiClient private constructor(context: Context) {
         client.newCall(request).await().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
+                if (response.code == 429) {
+                    throw DailyQuotaExceededException("ILMU API 429:${if (BuildConfig.DEBUG) " ${body.take(200)}" else ""}")
+                }
                 throw IOException("ILMU API ${response.code}:${if (BuildConfig.DEBUG) " ${body.take(200)}" else ""}")
             }
             return body

@@ -50,6 +50,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
         private const val BACKUP_PREFIX = "JOMBANTU-BACKUP-V1:"
         private const val PBKDF2_ITERATIONS = 120_000
         private const val PBKDF2_KEY_BITS = 256
+        private const val AUTO_LOCK_DELAY_MS = 60_000L
 
         @Volatile
         private var instance: KeystoreVaultRepository? = null
@@ -71,6 +72,49 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     val isUnlockedState: StateFlow<Boolean> = _isUnlockedState
 
     val isUnlocked: Boolean get() = _isUnlockedState.value
+
+    private val autoLockExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "jombantu-vault-autolock").apply { isDaemon = true }
+    }
+    private var autoLockFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile
+    private var appInForeground = false
+
+    /**
+     * Tracks MainActivity foreground state so the repository's own 60s
+     * auto-lock timer protects EVERY unlock path (including AutofillAuthActivity
+     * unlocks where MainActivity never runs) without locking while the user is
+     * actively reading or typing inside the Vault screen.
+     */
+    @Synchronized
+    fun setForegroundActive(active: Boolean) {
+        appInForeground = active
+        if (active) {
+            cancelAutoLockTimer()
+        } else if (isUnlocked) {
+            scheduleAutoLockTimer()
+        }
+    }
+
+    @Synchronized
+    private fun scheduleAutoLockTimer() {
+        autoLockFuture?.cancel(false)
+        autoLockFuture = autoLockExecutor.schedule(
+            {
+                if (!appInForeground) {
+                    lock()
+                }
+            },
+            AUTO_LOCK_DELAY_MS,
+            java.util.concurrent.TimeUnit.MILLISECONDS
+        )
+    }
+
+    @Synchronized
+    private fun cancelAutoLockTimer() {
+        autoLockFuture?.cancel(false)
+        autoLockFuture = null
+    }
 
     /** True when an encrypted vault file already exists on disk. */
     fun hasExistingVault(): Boolean = vaultFile.exists()
@@ -129,16 +173,21 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
      */
     @Synchronized
     fun unlock(): Boolean {
-        if (isUnlocked) return true
+        if (isUnlocked) {
+            if (!appInForeground) scheduleAutoLockTimer()
+            return true
+        }
         if (!vaultFile.exists()) {
             _isUnlockedState.value = true
             _entries.value = emptyList()
+            if (!appInForeground) scheduleAutoLockTimer()
             return true
         }
         return try {
             val plain = decryptWithKey(getOrCreateMasterKey(), vaultFile.readBytes())
             _entries.value = parseEntries(String(plain, Charsets.UTF_8))
             _isUnlockedState.value = true
+            if (!appInForeground) scheduleAutoLockTimer()
             true
         } catch (e: Exception) {
             false
@@ -147,6 +196,7 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
 
     @Synchronized
     fun lock() {
+        cancelAutoLockTimer()
         _isUnlockedState.value = false
         _entries.value = emptyList()
     }

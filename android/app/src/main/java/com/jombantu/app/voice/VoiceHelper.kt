@@ -380,7 +380,10 @@ class VoiceHelper private constructor(private val context: Context) {
      */
     suspend fun speak(text: String, language: AppLanguage, maxCloudWaitMs: Long = 0L) {
         if (text.isBlank()) return
-        stopSpeaking()
+        // Suppress listener notification during internal pre-speech stop so UI
+        // state (e.g. HomeScreen speakingMessageId) set right before speak()
+        // is never immediately wiped before playback begins.
+        stopSpeaking(notify = false)
         val myGeneration = speakGeneration.incrementAndGet()
 
         // When cloud consent is revoked, skip ILMU TTS completely and strictly
@@ -476,7 +479,7 @@ class VoiceHelper private constructor(private val context: Context) {
      */
     fun speakLocalOnly(text: String, language: AppLanguage) {
         if (text.isBlank()) return
-        stopSpeaking()
+        stopSpeaking(notify = false)
         val myGeneration = speakGeneration.incrementAndGet()
         speakWithAndroidTts(
             text = text,
@@ -683,7 +686,7 @@ class VoiceHelper private constructor(private val context: Context) {
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jombantu_${System.currentTimeMillis()}")
     }
 
-    fun stopSpeaking() {
+    fun stopSpeaking(notify: Boolean = true) {
         speakGeneration.incrementAndGet()
         // Clear any queued pre-init utterance so delayed TTS init never speaks cancelled text.
         pendingSpeakJob = null
@@ -700,8 +703,10 @@ class VoiceHelper private constructor(private val context: Context) {
             runCatching { file.delete() }
         }
         androidTts?.stop()
-        // The UI's isSpeaking state must ALWAYS reset immediately on stop.
-        notifyListener { onSpeechFinished() }
+        // The UI's isSpeaking state resets immediately on user/explicit stop.
+        if (notify) {
+            notifyListener { onSpeechFinished() }
+        }
     }
 
     fun shutdown() {

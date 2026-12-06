@@ -97,8 +97,9 @@ class ElderAccessibilityService : AccessibilityService() {
         /** Lowercase substrings catching banking apps not in the exact blocklist. */
         private val BANKING_KEYWORDS = listOf(
             "bank", "ewallet", "maybank", "cimb", "pbebank",
-            "rhb", "ambank", "hongleong", "bankislam", "tngdigital",
-            "duitnow", "myboost", "hlb", "uob", "ocbc", "mybsn",
+            "rhbgroup", "rhbmobile", "ambank", "hongleong", "hlbconnect",
+            "bankislam", "tngdigital", "duitnow", "myboost",
+            "uobmighty", "uobtmrw", ".uob.", "ocbc", "mybsn",
             "alliancebank", "bigpay", "grabpay", "affin", "publicbank",
             "gxbank", "aeonbank"
         )
@@ -559,13 +560,15 @@ class ElderAccessibilityService : AccessibilityService() {
 
     /**
      * Unified banking-window detection covering BOTH native banking apps
-     * (package blocklist) and browser banking pages (banking domains in the
-     * visible UI tree — Maybank2u/CIMB/HLB open in Chrome are treated exactly
-     * like native banking apps).
+     * (package blocklist) and browser banking pages (banking domains inside
+     * verified browser packages ONLY — so a phishing WhatsApp/SMS mentioning
+     * "maybank2u" or "touchngo" is never misclassified as a banking window and
+     * still reaches Scam Guard!).
      */
     private fun isBankingWindow(root: AccessibilityNodeInfo?, rootPkg: String): Boolean {
         if (isBankingPackage(rootPkg)) return true
-        if (root != null && containsBankingDomain(root)) return true
+        val isBrowser = com.jombantu.app.vault.ElderAutofillService.isVerifiedBrowser(rootPkg)
+        if (isBrowser && root != null && containsBankingDomain(root)) return true
         return false
     }
 
@@ -760,14 +763,22 @@ class ElderAccessibilityService : AccessibilityService() {
 
         val visibleTexts = collected.map { it.visibleText }.filter { it.isNotBlank() }
         val hasPinKeypad = hasNumericPinKeypad(collected)
-        // Active PIN/password/Secure2u prompts pause the shield everywhere.
+        // Active PIN/password/Secure2u prompts pause the shield — EXCEPT on
+        // non-banking messaging/SMS screens (no PIN keypad, no focused password
+        // input) where an incoming phishing text already matches local scam
+        // patterns, so Scam Guard can immediately show the offline red alert
+        // without uploading anything to the cloud.
         if (isSensitiveScreenNodes(visibleTexts, hasPinKeypad = hasPinKeypad)) {
-            pauseShield(
-                PrivacyPauseReason.SENSITIVE_PROMPT,
-                rootPkg,
-                if (hasPinKeypad) "snapshot_pin_keypad" else "snapshot_sensitive_prompt"
-            )
-            return null
+            val isNonBankingScamMessage = !isBanking && !hasPinKeypad &&
+                com.jombantu.app.api.IlmuApiClient.detectLocalScamPatterns(visibleTexts) != null
+            if (!isNonBankingScamMessage) {
+                pauseShield(
+                    PrivacyPauseReason.SENSITIVE_PROMPT,
+                    rootPkg,
+                    if (hasPinKeypad) "snapshot_pin_keypad" else "snapshot_sensitive_prompt"
+                )
+                return null
+            }
         }
         // Bounds-aware signature: quantized bounds (÷16px) + clickable flag per
         // node, so layout changes, keyboard popups, or scrolls that keep the

@@ -501,6 +501,9 @@ class GuidanceController(
             } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
                 if (myToken != sessionToken.get()) return@launch
                 showConsentRevokedNotice()
+            } catch (e: com.jombantu.app.api.DailyQuotaExceededException) {
+                if (myToken != sessionToken.get()) return@launch
+                showQuotaExceededNotice()
             } catch (e: Exception) {
                 android.util.Log.e("JomBantuGuidance", "explainCurrentScreen failed", e)
                 if (myToken != sessionToken.get()) return@launch
@@ -971,6 +974,11 @@ class GuidanceController(
             if (myToken != sessionToken.get()) return
             lastScreenSignature = null
             showConsentRevokedNotice()
+            stopGuidanceQuietly()
+        } catch (e: com.jombantu.app.api.DailyQuotaExceededException) {
+            if (myToken != sessionToken.get()) return
+            lastScreenSignature = null
+            showQuotaExceededNotice()
             stopGuidanceQuietly()
         } catch (e: Exception) {
             android.util.Log.e("JomBantuGuidance", "pumpOnce failed", e)
@@ -1445,6 +1453,19 @@ class GuidanceController(
         scope.launch {
             voiceHelper.speak(text, language, maxCloudWaitMs = maxCloudWaitMs)
         }
+    }
+
+    /** Explicit trilingual notice when the proxy returns HTTP 429 quota/rate limit. */
+    private fun showQuotaExceededNotice() {
+        val notice = when (LanguageManager.language.value) {
+            AppLanguage.ZH -> "今日云端体验名额已满，请稍后再试。密码箱和离线防诈骗功能仍可正常使用。"
+            AppLanguage.BM -> "Had penggunaan awan hari ini penuh, sila cuba lagi nanti. Peti Kunci dan semakan penipuan luar talian masih aktif."
+            AppLanguage.EN -> "Today's cloud demo quota is full — please try again later. The offline Password Vault and scam check still work."
+        }
+        overlay.clearHighlight()
+        overlay.updateBubbleState(BubbleVisualState.IDLE)
+        overlay.showBanner(BannerKind.INSTRUCTION, notice, isLoading = false)
+        speak(notice)
     }
 
     /** Explicit trilingual notice shown/spoken when privacy consent was revoked. */

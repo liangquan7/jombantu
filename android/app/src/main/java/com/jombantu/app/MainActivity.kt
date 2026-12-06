@@ -72,11 +72,6 @@ import com.jombantu.app.vault.KeystoreVaultRepository
  */
 class MainActivity : AppCompatActivity() {
 
-    private val vaultAutoLockHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val vaultAutoLockRunnable = Runnable {
-        KeystoreVaultRepository.get(applicationContext).lock()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LanguageManager.init(this)
@@ -100,20 +95,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        vaultAutoLockHandler.removeCallbacks(vaultAutoLockRunnable)
+        KeystoreVaultRepository.get(applicationContext).setForegroundActive(true)
     }
 
     override fun onStop() {
         super.onStop()
-        // Lock the vault 60 seconds after the app goes to the background.
-        vaultAutoLockHandler.postDelayed(vaultAutoLockRunnable, 60_000L)
+        // Repository owns the 60s background auto-lock timer across both
+        // MainActivity and AutofillAuthActivity unlock paths.
+        KeystoreVaultRepository.get(applicationContext).setForegroundActive(false)
     }
 
     override fun onDestroy() {
-        vaultAutoLockHandler.removeCallbacks(vaultAutoLockRunnable)
-        // Pressing Back to exit must lock immediately — otherwise cancelling
-        // the 60s timer would leave the vault unlocked indefinitely.
-        if (isFinishing) {
+        // Lock immediately on Back exit OR OS background Activity reclamation
+        // (skipping only rotation/config changes), so a lingering overlay
+        // process never leaves the vault unlocked indefinitely.
+        if (!isChangingConfigurations) {
             KeystoreVaultRepository.get(applicationContext).lock()
         }
         super.onDestroy()
@@ -169,7 +165,6 @@ fun JomBantuApp(
         )
     }
     val currentTab = runCatching { AppTab.valueOf(currentTabName) }.getOrDefault(AppTab.HOME)
-    fun selectTab(tab: AppTab) { currentTabName = tab.name }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     // Hoisted so switching to Setup/Vault and back never wipes the conversation.
@@ -178,6 +173,15 @@ fun JomBantuApp(
     // Deep-link state: foreground package + quick-generate flag from the bubble.
     var vaultPackageFilter by remember { mutableStateOf(initialVaultPackage) }
     var vaultQuickSignal by remember { mutableStateOf(if (vaultQuickGenerate) 1 else 0) }
+    fun selectTab(tab: AppTab) {
+        if (currentTab == AppTab.VAULT && tab != AppTab.VAULT) {
+            // Clear bubble deep-link filter when leaving Vault so future visits
+            // always show the full password list instead of hiding entries.
+            vaultPackageFilter = null
+            vaultQuickSignal = 0
+        }
+        currentTabName = tab.name
+    }
     val deepLinkPackage = MainActivity.vaultDeepLinkPackage
     val deepLinkQuick = MainActivity.vaultDeepLinkQuickGenerate
     LaunchedEffect(deepLinkPackage, deepLinkQuick) {
@@ -323,7 +327,11 @@ fun JomBantuApp(
                 AppTab.VAULT -> VaultScreen(
                     strings = strings,
                     initialPackageFilter = vaultPackageFilter,
-                    quickGenerateSignal = vaultQuickSignal
+                    quickGenerateSignal = vaultQuickSignal,
+                    onClearDeepLink = {
+                        vaultPackageFilter = null
+                        vaultQuickSignal = 0
+                    }
                 )
             }
         }
@@ -430,7 +438,35 @@ private fun FirstLaunchPrivacyConsentDialog() {
 
     AlertDialog(
         onDismissRequest = { /* consent must be accepted once */ },
-        title = { Text(title, fontWeight = FontWeight.Bold) },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, fontWeight = FontWeight.Bold)
+                // Let seniors switch ZH / BM / EN right inside the consent dialog
+                // even when the phone's OS language is set to English.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppLanguage.entries.forEach { lang ->
+                        val selected = lang == language
+                        Surface(
+                            onClick = { LanguageManager.setLanguage(lang) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (selected) null
+                            else BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        ) {
+                            Text(
+                                text = lang.displayName,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState())

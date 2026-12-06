@@ -6,6 +6,7 @@
 - **Live Web Demo & APK Portal**: https://jombantu-ilmu.jombantu-cloud.workers.dev
 - **Download Signed Android APK (v1.0, Key-Free Proxy Build)**: https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk
 - **GitHub Repository**: https://github.com/liangquan7/jombantu
+- **Demo Video**: *(Add 2-minute real-device walkthrough link before final submission)*
 
 ---
 
@@ -17,39 +18,54 @@ Millions of middle-aged and elderly Malaysians use smartphones daily yet struggl
 - **Password Fatigue & Cloud Distrust**: Many seniors do not know password managers exist, reuse weak passwords, or write passwords on paper — and strongly prefer keeping credentials **strictly on their own phone rather than in the cloud**.
 - **TAC / APK Scam Vulnerability**: Fraudulent messages impersonating banks or prizes frequently trick seniors into sharing TAC/OTP codes or sideloading malicious `.apk` files.
 
-**JomBantu ("Let's Help" / 贴心助手)** acts like a patient grandchild sitting beside them: watching the screen only when asked, translating unfamiliar text in place, drawing a **touch-passthrough pulsing red box** right over the next button to tap while speaking warm step-by-step voice instructions in **Mandarin (中文), Bahasa Melayu, or English**, automatically pausing on banking/password screens, and generating hardware-encrypted **100% offline passwords** when creating accounts.
+**JomBantu ("Let's Help" / 贴心助手)** acts like a patient grandchild sitting beside them: watching the screen only when asked, translating unfamiliar text in place (including Canvas-rendered books, PDFs, and photo flyers), drawing a **touch-passthrough pulsing red box** right over the next button to tap while speaking warm step-by-step voice instructions in **Mandarin (中文), Bahasa Melayu, or English**, automatically pausing on banking/password screens, and generating hardware-encrypted **100% offline passwords** when creating accounts.
+
+### Real-User Testing & Iteration Log *(Update with your elder test session before submission)*
+- **Participant profile**: *(e.g. Mother / Uncle, age 60+, Mandarin / BM speaker using Android phone with large font)*
+- **Tasks tested**: *(e.g. Reading a BM TNB notice, finding Bills inside Touch 'n Go eWallet, checking friends list on Facebook)*
+- **Observed friction & code changes made**:
+  - Added a dedicated green **`✓ Done`** button on the guidance card after observing tasks without an explicit final submit screen.
+  - Added an **in-dialog ZH/BM/EN language switcher** on the first-launch privacy consent dialog for Chinese/BM seniors whose phones default to English OS locale.
+  - Added **Canvas/e-book full-page Vision translation** and **local zero-token page-change detection** so rotating ad banners on Touch 'n Go never interrupt voice playback while single-Activity tab switches (e.g., Facebook Profile) advance immediately.
 
 ---
 
 ## 2. Core Features (Mapped to Judging Criteria)
 
 ### A. Real-Time Step-by-Step Voice + Pulsing Red-Box Guidance
-- **Floating Helper Bubble ("帮我 / Bantu / Help")** stays accessible over any app (`SYSTEM_ALERT_WINDOW`).
-- Seniors state their goal by voice (`ilmu-asr-v4.2`) or tap a preset task (e.g., *"Post on Facebook"*).
-- **Dual-Window Touch-Passthrough Overlay**: Highlights the exact button to tap with a pulsing red rounded box + directional arrow (`FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`, respecting Android 12+ `maximumObscuringOpacityForTouch` opacity rules) so the senior's tap passes **straight through** to the underlying app!
-- **Event-Driven Progression**: Automatically detects window/click transitions (debounced `1200ms` with session-token cancellation and clickable-target validation) and guides the user step-by-step until completion.
+- **Floating Helper Bubble ("帮我 / Bantu / Help")** stays accessible over any app (`SYSTEM_ALERT_WINDOW`), expanding into a 4-tile senior action panel (**Voice Guide**, **Explain Screen**, **Translate Screen**, **Password Vault**).
+- Seniors speak their goal naturally in ZH/BM/EN/Manglish via **`ilmu-asr-v4.2`** (or chat on the Home screen / open the dedicated **Instant Scam Check** dialog).
+- **Dual-Window Touch-Passthrough Overlay**: Highlights the exact button to tap with a pulsing red rounded box + directional arrow (`FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`, respecting Android 12+ `maximumObscuringOpacityForTouch` opacity rules) so the senior's tap passes **straight through** to the underlying app. The draggable guidance card offers **`🔊 Replay`**, **`⏭ Next`**, and a green **`✓ Done`** button (plus a compact top-right `✕` close button).
+- **Snappy Event-Driven Progression**: Detects real clicks, tab selections (`TYPE_VIEW_SELECTED`), pane changes, and substantial structural page transitions (`650ms` settle / `1500ms` cap, ignoring rotating ad carousels and OS screenshot/screen-recorder overlays), stops stale speech immediately on navigation, and uses a `3.2s` cloud TTS fast-fallback threshold so guidance never hangs in silence.
 
-### B. One-Tap In-Place Screen Translation + Scam & TAC Guard
-- Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via **`ilmu-mini-v3.3`** (with automatic `ilmu-glm-5.3-flash` fallback) and an on-device per-node LRU cache so repeated texts never burn duplicate tokens.
-- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (auto-clearing on scroll/tap, with vertical collision avoidance and rotation-safe layout) and speaks the translated content via `ilmu-tts-v2.1` (switchable 2 female / 2 male voices defaulting to gentle female `nova`, 10s read timeout + on-device short-phrase disk cache + instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
-- **Scam & TAC Guard**: Uses verb-gated multilingual pattern matching (ZH/BM/EN) to flag requests asking seniors to share TAC/OTP codes, `.apk` sideload links, Macau-scam authority threats (PDRM/LHDN/Bank Negara), fake cash prizes, or "account suspended" threats with a bright red banner and spoken warning — without false-alarming on legitimate bank TAC SMS notifications.
+### B. One-Tap In-Place Screen Translation + Dual-Layer Malaysian Scam Guard
+- Batch-translates visible screen text into **中文 / Bahasa Melayu / English** via **`ilmu-mini-v3.3`** (with automatic `ilmu-glm-5.3-flash` fallback) and an on-device per-node LRU cache so repeated texts never burn duplicate tokens. When the central body area exposes no readable text (Canvas-rendered e-book readers, PDFs, or photo flyers), automatically routes through the privacy-shield-guarded **`ilmu-vision-v1.3`** full-page translator.
+- Renders high-contrast emerald translation badges directly over the corresponding UI bounds (auto-clearing on scroll/tap, with vertical collision avoidance and rotation-safe layout) plus a scrollable summary card, and speaks via `ilmu-tts-v2.1` (switchable 2 female / 2 male voices defaulting to gentle female `nova`, on-device short-phrase disk cache + instant offline Android `TextToSpeech` fallback at `0.85x` senior-friendly speed).
+- **Dual-Layer Malaysian Scam Guard (Offline-First + Cloud AI)**: Runs an instant offline pattern engine BEFORE any cloud call (across Guidance, Translate, Explain, and the Home **Instant Scam Check** dialog) covering **7 high-frequency Malaysian scam categories** with category-specific trilingual warnings and clause-scoped negation (so legitimate bank `"Don't share your OTP"` / `"Jangan kongsi kod TAC"` reminders never false-alarm):
+  1. TAC / OTP / verification & security code requests (ZH/BM/EN)
+  2. Malicious `.apk` sideload links
+  3. Macau-scam authority impersonation (`PDRM / LHDN / Bank Negara / court` + nearby arrest/freeze/transfer threat)
+  4. PosLaju / courier RM1–RM2 parcel-fee phishing
+  5. Fake Malaysian government-aid links (`STR / MyKasih / SARA / eMadani`, excluding official `.gov.my` domains)
+  6. Guaranteed-profit investment & task-brushing scams
+  7. Fake cash-prize wins & account-suspended threats
 
 ### C. Malaysian Banking, PII Redaction & Password Privacy Shield ("Eyes Closed" Mode)
-- Automatically detects Malaysian financial apps (**Maybank MAE, Touch 'n Go eWallet, CIMB Octo, Public Bank, Hong Leong Connect, RHB, AmBank, Bank Islam, Boost, DuitNow**, etc.), browser Secure2u/PIN prompts, and any focused password input (`isPassword == true`).
-- **Clear boundary, everywhere**: **Screenshots are always blocked** in banking contexts (native apps and browser banking sites alike — no API 30+ capture is ever taken there), and **Autofill is always blocked** on banking apps and banking web domains, regardless of any opt-in. The Banking Privacy Shield's safe-by-default rule (screen reading fully paused) applies to native financial apps; for browser banking sites, the password-field/PIN-page detection (including the mobile keyboard's `isPassword == true` signal) triggers the same pause. The optional Financial Assist mode below only ever operates on the UI tree (button labels), never on typed values or screenshots.
-- **Safe-by-Default + Optional Redacted Financial Assist Mode**: Banking & e-wallet apps are **strictly blocked by default**. Seniors who want UI-button guidance inside Touch 'n Go or banking apps (e.g., finding *Bills*, *Scan*, *BUDI MADANI*, or *Reload*) can explicitly opt in via a confirmation dialog in **Setup (设置)**. Even when enabled, **4 permanent guardrails remain locked ON**:
-  1. **Financial-Grade On-Device Redaction (`Redactor.scrubFinancial`)**: Automatically strips balances/currency amounts (`[RM]`), phone numbers (`[PHONE]`), emails (`[EMAIL]`), Malaysian NRIC (`[IC]`), TAC/OTP codes (`••••`), and 9+ digit account/card/IBAN numbers (`[NUM]`) before anything leaves the device.
+- Automatically detects Malaysian financial apps (**Maybank MAE, Touch 'n Go eWallet, CIMB Octo, Public Bank, Hong Leong Connect, RHB, AmBank, Bank Islam, Boost, DuitNow**, etc.), banking domains inside verified browsers (explicitly excluding messaging/SMS apps so phishing texts mentioning `maybank2u` still reach Scam Guard), active PIN/Secure2u approval prompts & `0..9` PIN keypads, and any focused editable password input.
+- **Clear boundary, everywhere**: **Screenshots are always blocked** in banking contexts (native apps and browser banking sites alike — no API 30+ capture is ever taken there, even in split-screen), and **Autofill is always blocked** on banking apps and banking web domains regardless of any opt-in. The optional Financial Assist mode below operates strictly on the redacted UI tree (button labels only), never on typed inputs or screenshots.
+- **Safe-by-Default + Optional Redacted Financial Assist Mode**: Banking & e-wallet apps are **strictly blocked by default**. Seniors who want UI-button guidance inside Touch 'n Go or banking apps (e.g., finding *Bills*, *Scan*, *Transfer*, *BUDI MADANI*, or *Reload*) can explicitly opt in via a confirmation dialog in **Setup (设置)**. Even when enabled, **4 permanent guardrails remain locked ON**:
+  1. **Financial-Grade On-Device Redaction (`Redactor.scrubFinancial`)**: Automatically strips balances/currency amounts (`[RM]`), phone numbers (`[PHONE]`), emails (`[EMAIL]`), Malaysian NRIC (`[IC]`), TAC/OTP codes (`••••`), and 9+ digit account/card/IBAN numbers (`[NUM]`) while preserving prices, postcodes, and ISO timestamps before anything leaves the device.
   2. **Typed Inputs Never Leave the Device**: Editable input fields (`isEditable == true`) never export text (only a boolean `filled` indicator).
   3. **Zero Screenshots in Financial Apps**: API 30+ screen capture stays 100% disabled inside banking/e-wallet packages (UI-tree buttons only).
-  4. **Permanent Password/PIN/Secure2u Block**: Focused password fields, 6-digit PIN screens, and Secure2u approval screens remain 100% blocked at all times.
-- A trilingual **First-Launch Privacy Consent** dialog explains cloud screen-text redaction and the 100% offline vault upfront; double-checks live active window state before hiding overlays and immediately prior to API 30+ screenshot capture to prevent mid-transition privacy races.
+  4. **Permanent Password/PIN/Secure2u Block**: Focused editable password fields, 6-digit PIN keypads/prompts, and Secure2u approval screens remain 100% blocked at all times.
+- A trilingual **First-Launch Privacy Consent** dialog (with an inline **中文 / BM / EN** switcher) explains all cloud pathways and the 100% offline vault upfront, supports persisted **Offline Vault Only** mode, and allows consent review/revocation anytime in Setup.
 
 ### D. 100% Offline Hardware-Encrypted Password Assistant (Zero Cloud)
 - **Dual-Mode Account Registration Support**:
-  1. **Official Android `AutofillService` (`ElderAutofillService`)**: Strictly filters `AUTOFILL_TYPE_TEXT` fields, distinguishes sign-up/registration forms from standard logins, and offers one-tap 16-char unambiguous random passwords guaranteed to cover all 4 character classes (**~95.6 bits entropy**) or 3-word Malaysian passphrases (128-word list + 4 digits + 2 symbols, **~38.6 bits entropy**, e.g., `Aman-Kopi-Bunga-8492!@`) deduplicated locally on save.
-  2. **Floating Bubble Quick Vault Action**: One tap from the floating bubble generates, saves, or looks up credentials for the current foreground app.
-- **Zero-Cloud Security**: Encrypted exclusively in `filesDir/vault_encrypted.bin` using **AndroidKeyStore `AES-256-GCM` on-device encryption** (a Keystore-backed master key; no StrongBox or biometric-auth-bound key is required, so the vault works identically on devices without those hardware features) with `android:allowBackup="false"`, synchronized atomic `fsync` writes, `FLAG_SECURE` screen-capture protection on the Vault tab, and **strictly offline-only password read-aloud (`speakLocalOnly`)** so plaintext passwords never touch any network or cloud TTS endpoint.
-- **Biometric + Local PIN Unlock**: Protected by `BiometricPrompt` (cancel returns cleanly to locked state) with a salted `PBKDF2-HMAC-SHA256` 4-digit PIN fallback (5-attempt exponential lockout backoff), **60-second background auto-lock**, Android 13+ sensitive clipboard masking with **best-effort 60-second auto-clear** (the clipboard is cleared only when its current content still matches the copied password — if the user copies something else in the meantime, their newer clipboard content is left untouched), corrupted-vault backup & reset recovery, and **Offline Encrypted Recovery Codes** (`JOMBANTU-BACKUP-V1:...`, minimum 8-char passphrase with one-tap generator).
+  1. **Official Android `AutofillService` (`ElderAutofillService`)**: Binds credentials strictly to exact package names or verified browser `web:<domain>` keys (never fuzzy display-name fallback), returns `EXTRA_AUTHENTICATION_RESULT` via dedicated `AutofillAuthActivity`, distinguishes registration forms from standard logins/password-change forms, and offers one-tap 16-char unambiguous random passwords (**~95.6 bits entropy**) or 3-word Malaysian passphrases (**~38.6 bits entropy**) deduplicated locally on save.
+  2. **Floating Bubble Quick Vault Action**: One tap from the floating bubble opens the Vault with a cold-start-safe quick-generate card for the foreground app and clears the filter cleanly once done.
+- **Zero-Cloud Security**: Encrypted exclusively in `filesDir/vault_encrypted.bin` using **AndroidKeyStore `AES-256-GCM` on-device encryption** with `android:allowBackup="false"`, synchronized atomic `fsync` writes, `FLAG_SECURE` screen-capture protection on the Vault tab and `AutofillAuthActivity`, and **strictly offline-only password read-aloud (`speakLocalOnly`)** so plaintext passwords never touch any network or cloud TTS endpoint.
+- **Biometric + Local PIN Unlock**: Protected by `BiometricPrompt` (cancel returns cleanly to locked state) with a salted `PBKDF2-HMAC-SHA256` 4-digit PIN fallback (5-attempt exponential lockout backoff, blocked from bypassing existing vaults without prior auth), **repository-owned 60-second background auto-lock** (covering both `MainActivity` and `AutofillAuthActivity` unlocks, plus immediate lock on non-config-change Activity destroy), Android 13+ sensitive clipboard masking with **`OnPrimaryClipChangedListener`-backed 60-second auto-clear**, corrupted-vault backup & reset recovery, and **Offline Encrypted Recovery Codes** (`JOMBANTU-BACKUP-V1:...`, minimum 8-char passphrase with one-tap generator).
 
 ### E. Built-In Practice Sandbox + Browser Live Phone Simulator
 - **In-App Practice Sandbox** inside the Android APK lets seniors (and judges testing without enabling system-wide Accessibility permissions) safely practice Facebook posting, BM/EN notice translation, scam detection, and local password generation with real ILMU API calls — plus seamless offline fallback scenarios if network connectivity drops during a demo.
@@ -128,7 +144,7 @@ python cloud/local_dev_server.py
 
 ### Option 4: Deploy Secure Cloudflare Worker Proxy + Live Portal
 ```bash
-node cloud/test_static.js        # 80+ static security & JS behavioral regression checks
+node cloud/test_static.js        # 150+ static security & JS behavioral regression checks
 cd cloud
 npx wrangler secret put ILMU_API_KEY
 npx wrangler deploy
@@ -145,10 +161,10 @@ npx wrangler deploy
   - `overlay/` — `FloatingOverlayService.kt` & `PassthroughHighlightView.kt` (3-window touch-passthrough highlight canvas, 4-state bubble, dynamic top/bottom guidance card)
   - `guidance/GuidanceController.kt` — Mutex-serialized event-driven multi-step guidance state machine
   - `translation/ScreenTranslator.kt` — One-tap screen translator with scroll-clear & screen-signature deduplication
-  - `vault/` — `KeystoreVaultRepository.kt` (TEE AES-256-GCM), `ElderAutofillService.kt`, `BiometricAuthHelper.kt` (PIN backoff), `PasswordGenerator.kt`, `ClipboardSafetyHelper.kt`
+  - `vault/` — `KeystoreVaultRepository.kt` (TEE AES-256-GCM + repository auto-lock), `ElderAutofillService.kt`, `AutofillAuthActivity.kt`, `BiometricAuthHelper.kt` (PIN backoff), `PasswordGenerator.kt`, `ClipboardSafetyHelper.kt`
   - `ui/` — Trilingual (`ZH` / `BM` / `EN`) WCAG-contrasted screens & offline-capable `SandboxScreen.kt`
-  - `src/test/` — JVM JUnit 4 tests (`PasswordGeneratorTest.kt`, `RedactorAndScamTest.kt`)
-- `cloud/` — Hardened Cloudflare Worker (`src/worker.js` with route-model allowlist, strict JSON/TTS field filtering, real upstream `/api/health`, daily circuit breaker), interactive browser simulator (`src/ui.js`), `local_dev_server.py`, and `test_static.js` (80+ static & behavioral checks)
+  - `src/test/` — JVM JUnit 4 suites (`AutofillPolicyTest.kt`, `PasswordGeneratorTest.kt`, `RedactorAndScamTest.kt`, `TranslationNoiseFilterTest.kt`)
+- `cloud/` — Hardened Cloudflare Worker (`src/worker.js` with route-model allowlist, strict JSON/TTS field filtering, real upstream `/api/health`, daily circuit breaker), interactive browser simulator (`src/ui.js`), `local_dev_server.py`, and `test_static.js` (150+ static & behavioral checks)
 - `CLAUDE.md` — Architecture & engineering specification
 
 ---

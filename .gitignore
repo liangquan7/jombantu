@@ -13,6 +13,8 @@ google-services.json
 
 # Android / Gradle build outputs
 .gradle/
+.kotlin/
+.claude/
 build/
 */build/
 captures/

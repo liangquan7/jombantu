@@ -6,6 +6,7 @@ import android.view.WindowManager
 import com.jombantu.app.accessibility.ElderAccessibilityService
 import com.jombantu.app.accessibility.PrivacyPauseReason
 import com.jombantu.app.accessibility.PrivacyShieldState
+import com.jombantu.app.api.DailyQuotaExceededException
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.api.PrivacyConsentRequiredException
 import com.jombantu.app.model.TranslatedItem
@@ -302,6 +303,20 @@ class ScreenTranslator(
                 bridge.showBanner(BannerKind.INSTRUCTION, consentNotice, false)
                 bridge.speak(consentNotice)
             }
+        } catch (e: DailyQuotaExceededException) {
+            if (localScam != null) {
+                val warning = "${strings.scamWarningTitle} $localScam"
+                bridge.showBanner(BannerKind.SCAM, warning, false)
+                bridge.speak(warning)
+            } else {
+                val quotaNotice = when (language) {
+                    AppLanguage.ZH -> "今日云端体验名额已满，请稍后再试。密码箱和离线防骗仍可正常使用。"
+                    AppLanguage.BM -> "Had penggunaan awan hari ini penuh, sila cuba lagi nanti."
+                    AppLanguage.EN -> "Today's cloud demo quota is full — please try again later."
+                }
+                bridge.showBanner(BannerKind.INSTRUCTION, quotaNotice, false)
+                bridge.speak(quotaNotice)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -363,6 +378,8 @@ class ScreenTranslator(
                 return true
             }
             return false
+        } catch (e: DailyQuotaExceededException) {
+            throw e
         } catch (e: CancellationException) {
             throw e
         } catch (e: PrivacyConsentRequiredException) {

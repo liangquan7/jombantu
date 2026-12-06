@@ -26,9 +26,34 @@ object ClipboardSafetyHelper {
     private val handler = Handler(Looper.getMainLooper())
     private var pendingClear: Runnable? = null
     private var lastCopiedHash: ByteArray? = null
+    private var clipReplacedByUser = false
+    private var ignoreNextSelfChange = false
+    private var activeClipboard: ClipboardManager? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     fun copyPassword(context: Context, password: String, toastMessage: String? = null) {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipboard = context.applicationContext
+            .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+        detachListener()
+        clipReplacedByUser = false
+        ignoreNextSelfChange = true
+        lastCopiedHash = sha256(password)
+
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            if (ignoreNextSelfChange) {
+                ignoreNextSelfChange = false
+                return@OnPrimaryClipChangedListener
+            }
+            // User copied something else before the 60s timer elapsed — never
+            // overwrite their newer clipboard item.
+            clipReplacedByUser = true
+            lastCopiedHash = null
+            detachListener()
+        }
+        activeClipboard = clipboard
+        clipListener = listener
+        runCatching { clipboard.addPrimaryClipChangedListener(listener) }
 
         val clip = ClipData.newPlainText("password", password)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -36,8 +61,10 @@ object ClipboardSafetyHelper {
                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }
         }
-        lastCopiedHash = sha256(password)
         clipboard.setPrimaryClip(clip)
+        // Guard against OEM builds that do not synchronously invoke the
+        // listener on our own setPrimaryClip call.
+        handler.post { ignoreNextSelfChange = false }
 
         toastMessage?.let {
             Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
@@ -50,34 +77,46 @@ object ClipboardSafetyHelper {
         pendingClear?.let { handler.removeCallbacks(it) }
         val clear = Runnable {
             val expected = lastCopiedHash
-            if (expected != null) {
-                // Android 10+ restricts background clipboard access — any read
-                // or write here can throw, and an uncaught exception on the
-                // Main thread would crash the whole app.
+            if (expected != null && !clipReplacedByUser) {
+                // Android 10+ returns null for primaryClip while backgrounded;
+                // combine positive hash matching (when readable) with our
+                // OnPrimaryClipChangedListener so passwords still clear after
+                // 60s even when the user switched to another app to paste, while
+                // never clobbering anything newer the user copied.
                 runCatching {
-                    // Best-effort clear: ONLY wipe the clipboard when we can
-                    // positively verify it still holds the exact password we
-                    // copied. Never clear when primaryClip is null (backgrounded
-                    // or unreadable) or non-text (e.g., an image/URI the user
-                    // copied afterwards).
-                    val current = clipboard.primaryClip
-                        ?.takeIf { it.description.hasMimeType("text/plain") && it.itemCount > 0 }
-                        ?.getItemAt(0)?.text?.toString()
-                    val stillOurs = current != null &&
-                        MessageDigest.isEqual(expected, sha256(current))
-                    if (stillOurs) {
+                    val clip = clipboard.primaryClip
+                    val shouldClear = if (clip != null) {
+                        val current = clip
+                            .takeIf { it.description.hasMimeType("text/plain") && it.itemCount > 0 }
+                            ?.getItemAt(0)?.text?.toString()
+                        current != null && MessageDigest.isEqual(expected, sha256(current))
+                    } else {
+                        !clipReplacedByUser
+                    }
+                    if (shouldClear) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                             clipboard.clearPrimaryClip()
                         } else {
                             clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
                         }
-                        lastCopiedHash = null
                     }
                 }
             }
+            lastCopiedHash = null
+            detachListener()
         }
         pendingClear = clear
         handler.postDelayed(clear, CLEAR_DELAY_MS)
+    }
+
+    private fun detachListener() {
+        val cb = activeClipboard
+        val l = clipListener
+        if (cb != null && l != null) {
+            runCatching { cb.removePrimaryClipChangedListener(l) }
+        }
+        activeClipboard = null
+        clipListener = null
     }
 
     private fun sha256(text: String): ByteArray =

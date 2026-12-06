@@ -14,14 +14,24 @@ object Redactor {
     /**
      * A TAC/OTP/PIN keyword followed (within 12 non-digit chars) by a 4-8 digit
      * code, e.g. "Your TAC is 123456" or "Kod pengesahan: 987654".
+     * Bare "kod" alone never matches so "kod pos 50450" stays intact.
      */
     private val CODE_AFTER_KEYWORD = Regex(
-        "(?i)(?:\\b(?:tac|otp|kod(?:\\s+pengesahan)?|pin|verification\\s+code|one[- ]time\\s+(?:code|pass(?:word|code))|msos)\\b|验证码|驗證碼)([^\\d]{0,12})(\\d{4,8})\\b"
+        "(?i)(?:\\b(?:tac|otp|kod\\s+(?:tac|otp|pengesahan)|pin|verification\\s+code|security\\s+code|one[- ]time\\s+(?:code|pass(?:word|code))|msos)\\b|验证码|驗證碼|安全码|动态码)([^\\d]{0,12})(\\d{4,8})\\b"
     )
 
     /** A 4-8 digit code immediately followed by a nearby TAC/OTP keyword. */
     private val CODE_BEFORE_KEYWORD = Regex(
-        "(?i)\\b(\\d{4,8})\\b([^\\d]{0,12})(?:\\b(?:tac|otp|verification\\s+code|one[- ]time\\s+(?:code|pass(?:word|code))|msos)\\b|验证码|驗證碼)"
+        "(?i)\\b(\\d{4,8})\\b([^\\d]{0,12})(?:\\b(?:tac|otp|kod\\s+(?:tac|otp|pengesahan)|verification\\s+code|security\\s+code|one[- ]time\\s+(?:code|pass(?:word|code))|msos)\\b|验证码|驗證碼|安全码|动态码)"
+    )
+
+    /**
+     * ISO date (optionally with HH:MM time), e.g. "2026-12-05" or
+     * "2026-12-05 10:30" — preserved intact so [LONG_NUMBER] never swallows
+     * dates/timestamps into [NUM].
+     */
+    private val ISO_DATE_OR_TIMESTAMP = Regex(
+        "\\b(?:19|20)\\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])(?:[ T]\\d{1,2}:\\d{2}(?::\\d{2})?)?\\b"
     )
 
     /**
@@ -61,9 +71,20 @@ object Redactor {
             val digits = m.groupValues[1]
             "••••" + m.value.drop(digits.length)
         }
+        // Protect ISO dates/timestamps (e.g. "2026-12-05 10:30") before masking
+        // 9+ digit account/card numbers so timestamps are never turned into [NUM].
+        val savedDates = mutableListOf<String>()
+        out = ISO_DATE_OR_TIMESTAMP.replace(out) { m ->
+            val idx = savedDates.size
+            savedDates.add(m.value)
+            "\u0000DATE$idx\u0000"
+        }
         out = LONG_NUMBER.replace(out) { m ->
             val digitCount = m.value.count { it.isDigit() }
             if (digitCount >= 9) "[NUM]" else m.value
+        }
+        savedDates.forEachIndexed { idx, original ->
+            out = out.replace("\u0000DATE$idx\u0000", original)
         }
         return out
     }

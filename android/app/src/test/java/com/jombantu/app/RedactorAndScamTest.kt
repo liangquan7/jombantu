@@ -546,4 +546,61 @@ class RedactorAndScamTest {
         assertNotNull(parcelWarn)
         assertTrue("Expected PosLaju-specific warning: $parcelWarn", parcelWarn!!.contains("快递"))
     }
+
+    @Test
+    fun redactorPreservesIsoTimestampsAndMalaysianPostcodes() {
+        val ts = Redactor.scrub("Receipt 2026-12-05 10:30 RM 45.00")
+        assertTrue("ISO timestamp was corrupted: $ts", ts.contains("2026-12-05 10:30"))
+
+        val postcode = Redactor.scrub("Alamat: Kuala Lumpur, kod pos 50450")
+        assertTrue("Postcode was wrongly masked as TAC: $postcode", postcode.contains("50450"))
+
+        val realKod = Redactor.scrub("Kod pengesahan anda ialah 987654")
+        assertFalse("Real kod pengesahan leaked: $realKod", realKod.contains("987654"))
+
+        val secCode = Redactor.scrub("Your security code is 445566")
+        assertFalse("Security code leaked: $secCode", secCode.contains("445566"))
+    }
+
+    @Test
+    fun macauScamRequiresSameLineProximityAndBankingKeywordsAvoidShortFalsePositives() {
+        // Two unrelated posts on a Facebook feed must NOT combine into a Macau scam alert.
+        assertNull(
+            "Unrelated feed posts mentioning PDRM and frozen must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("PDRM traffic advisory for Jalan Tun Razak", "Frozen yoghurt 50% off today!"),
+                AppLanguage.EN
+            )
+        )
+        // Same-line Macau scam threat MUST still trigger.
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("PDRM issued an arrest warrant for your account"),
+                AppLanguage.EN
+            )
+        )
+        // Verification/security code requests must trigger.
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Please send me your verification code now"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("请把安全码发给我"),
+                AppLanguage.ZH
+            )
+        )
+
+        // Short substrings like "uob"/"hlb"/"rhb" must not block unrelated apps.
+        assertFalse(ElderAccessibilityService.isBankingPackage("com.duobao.shopping"))
+        assertFalse(ElderAccessibilityService.isBankingPackage("com.phlb.reader"))
+        assertTrue(ElderAccessibilityService.isBankingPackage("com.uob.mighty.my"))
+        assertTrue(ElderAccessibilityService.isBankingPackage("com.rhbgroup.rhbmobilebanking"))
+        assertTrue(ElderAccessibilityService.isBankingPackage("my.com.tngdigital.ewallet"))
+
+        // Affixed Malay banking/notice words must trigger EN translation.
+        assertTrue(IlmuApiClient.needsTranslation("Pembayaran semula pinjaman", AppLanguage.EN))
+    }
 }
