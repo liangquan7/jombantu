@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -768,32 +770,79 @@ private fun AddVaultEntryDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                val modeChipColors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val memorableSelected = mode == PasswordGenerator.Mode.MEMORABLE
                     FilterChip(
-                        selected = mode == PasswordGenerator.Mode.MEMORABLE,
+                        selected = memorableSelected,
                         onClick = { mode = PasswordGenerator.Mode.MEMORABLE },
                         modifier = Modifier.weight(1f),
+                        colors = modeChipColors,
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = memorableSelected,
+                            borderColor = MaterialTheme.colorScheme.outline,
+                            selectedBorderColor = MaterialTheme.colorScheme.primary,
+                            borderWidth = 1.dp,
+                            selectedBorderWidth = 2.dp
+                        ),
+                        leadingIcon = if (memorableSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else null,
                         label = {
                             Text(
                                 text = strings.vaultEntryDialogModeMemorable,
                                 style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (memorableSelected) FontWeight.Bold else FontWeight.Normal,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(vertical = 4.dp)
                             )
                         }
                     )
+                    val randomSelected = mode == PasswordGenerator.Mode.RANDOM
                     FilterChip(
-                        selected = mode == PasswordGenerator.Mode.RANDOM,
+                        selected = randomSelected,
                         onClick = { mode = PasswordGenerator.Mode.RANDOM },
                         modifier = Modifier.weight(1f),
+                        colors = modeChipColors,
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = randomSelected,
+                            borderColor = MaterialTheme.colorScheme.outline,
+                            selectedBorderColor = MaterialTheme.colorScheme.primary,
+                            borderWidth = 1.dp,
+                            selectedBorderWidth = 2.dp
+                        ),
+                        leadingIcon = if (randomSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else null,
                         label = {
                             Text(
                                 text = strings.vaultEntryDialogModeRandom,
                                 style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (randomSelected) FontWeight.Bold else FontWeight.Normal,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(vertical = 4.dp)
@@ -1113,16 +1162,55 @@ private fun BackupDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val tabChipColors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = isExportMode,
                         onClick = { isExportMode = true },
-                        label = { Text(strings.vaultBackupExportTab, style = MaterialTheme.typography.labelMedium) }
+                        colors = tabChipColors,
+                        leadingIcon = if (isExportMode) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else null,
+                        label = {
+                            Text(
+                                strings.vaultBackupExportTab,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isExportMode) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
                     )
                     FilterChip(
                         selected = !isExportMode,
                         onClick = { isExportMode = false },
-                        label = { Text(strings.vaultBackupImportTab, style = MaterialTheme.typography.labelMedium) }
+                        colors = tabChipColors,
+                        leadingIcon = if (!isExportMode) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else null,
+                        label = {
+                            Text(
+                                strings.vaultBackupImportTab,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (!isExportMode) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
                     )
                 }
 
