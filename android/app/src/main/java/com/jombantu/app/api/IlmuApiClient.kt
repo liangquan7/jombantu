@@ -242,6 +242,40 @@ class IlmuApiClient private constructor(context: Context) {
                 "(?i)(pos\\s*laju|parcel|bungkusan|kurier)[\\s\\S]{0,120}?(ditahan|held|customs|kastam|bayar|pay)[\\s\\S]{0,120}?(pautan|link|http|\\.online|\\.xyz|\\.top|\\.vip|rm\\s*1|rm\\s*2)"
             )
 
+            // Malaysian government-aid phishing (STR / MyKasih / SARA / eMadani /
+            // Bantuan Tunai): requires aid keyword + claim/click prompt + a
+            // non-official URL/short-link (official .gov.my links are excluded).
+            val aidKeyword = Regex(
+                "(?i)(sumbangan\\s+tunai\\s+rahmah|\\bstr\\b|\\bmykasih\\b|\\bsara\\b|bantuan\\s+(?:tunai|kerajaan|rakyat|ewallet)|emadani|ebelia|政府援助金|生活援助|援助金)"
+            )
+            val aidAction = Regex(
+                "(?i)(\\b(?:semak|tuntut|tebus|claim|daftar|sahkan|verify|klik|click|tekan|pautan)\\b|领取|点击|登记|申领|查领)"
+            )
+            val suspiciousLink = Regex(
+                "(?i)(?:https?://|www\\.|bit\\.ly/|tinyurl\\.com/|t\\.me/|\\b[a-z0-9-]+\\.(?:xyz|top|online|vip|cc|site|club|click|info|shop)\\b)"
+            )
+            val officialGovLink = Regex("(?i)\\b(?:[a-z0-9-]+\\.)*gov\\.my\\b|mykasih\\.com\\.my")
+            val hasNonOfficialLink = suspiciousLink.findAll(joined).any { m ->
+                val lineStart = joined.lastIndexOf('\n', m.range.first).let { if (it < 0) 0 else it + 1 }
+                val lineEnd = joined.indexOf('\n', m.range.last).let { if (it < 0) joined.length else it }
+                val line = joined.substring(lineStart, lineEnd)
+                !officialGovLink.containsMatchIn(line)
+            }
+            val isAidPhishing = aidKeyword.containsMatchIn(joined) &&
+                aidAction.containsMatchIn(joined) &&
+                hasNonOfficialLink
+
+            // High-return investment / task-brushing scams targeting seniors.
+            val investmentScam = Regex(
+                "(?i)(稳赚不赔|保本高息|日赚\\s*\\d+|每日返利|兼职刷单|刷单赚钱|点赞赚钱|" +
+                    "guaranteed\\s+(?:daily\\s+)?(?:profit|return)s?|" +
+                    "risk[- ]?free\\s+(?:profit|return|investment)|" +
+                    "double\\s+your\\s+money|" +
+                    "pelaburan\\s+(?:pulangan\\s+(?:tinggi|lumayan)|dijamin\\s+untung)|" +
+                    "untung\\s+(?:harian|lumayan)\\s+(?:dijamin|tanpa\\s+risiko)|" +
+                    "kerja\\s+sambilan\\s+(?:like|tekan|tugasan))"
+            )
+
             val askCodeHit = askCode
                 .findAll(joined)
                 .firstOrNull { match ->
@@ -263,60 +297,96 @@ class IlmuApiClient private constructor(context: Context) {
                     !negated
                 }
 
-            val isScam = askCodeHit != null ||
-                apkLink.containsMatchIn(joined) ||
-                (authority.containsMatchIn(joined) && threat.containsMatchIn(joined)) ||
-                bait.containsMatchIn(joined) ||
-                parcelFee.containsMatchIn(joined)
-
-            return if (isScam) {
-                when (language) {
-                    AppLanguage.ZH -> "检测到可疑内容：可能要求您提供验证码、转账或下载不明文件。请勿透露任何验证码，谨防诈骗！"
-                    AppLanguage.BM -> "Kandungan mencurigakan dikesan: mungkin meminta kod TAC/OTP, pemindahan wang atau muat turun fail .apk. JANGAN berikan mana-mana kod!"
-                    AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code, an urgent transfer or an .apk download. NEVER share any code!"
+            return when {
+                askCodeHit != null -> when (language) {
+                    AppLanguage.ZH -> "检测到有人向您索取验证码（TAC/OTP）！正规银行和政府机构绝不会向您要验证码，请千万不要告诉任何人！"
+                    AppLanguage.BM -> "Amaran! Ada pihak meminta kod TAC/OTP anda. Bank dan agensi kerajaan TIDAK PERNAH meminta kod pengesahan — JANGAN berikan kepada sesiapa!"
+                    AppLanguage.EN -> "Warning! Someone is asking for your TAC/OTP verification code. Real banks and government agencies NEVER ask for your code — NEVER share it!"
                 }
-            } else null
+                apkLink.containsMatchIn(joined) -> when (language) {
+                    AppLanguage.ZH -> "检测到可疑的 .apk 安装包链接！骗子常借此植入木马盗取银行存款，请切勿下载或安装！"
+                    AppLanguage.BM -> "Amaran! Pautan fail .apk mencurigakan dikesan. Scammer menggunakannya untuk mencuri wang bank — JANGAN muat turun atau pasang!"
+                    AppLanguage.EN -> "Warning! A suspicious .apk file link was detected. Scammers use these to steal banking access — NEVER download or install it!"
+                }
+                authority.containsMatchIn(joined) && threat.containsMatchIn(joined) -> when (language) {
+                    AppLanguage.ZH -> "检测到冒充警察/税收局（PDRM/LHDN）或法院的恐吓信息！官方绝不会要求您立即转账，请直接忽略或向家人核实！"
+                    AppLanguage.BM -> "Amaran Macau Scam! Mesej menyamar sebagai PDRM, LHDN atau mahkamah untuk menakutkan anda. Agensi rasmi TIDAK pernah arah pindah wang — abaikan segera!"
+                    AppLanguage.EN -> "Macau Scam warning! This impersonates PDRM, LHDN, Bank Negara, or a court to scare you. Officials NEVER demand urgent transfers — ignore it!"
+                }
+                parcelFee.containsMatchIn(joined) -> when (language) {
+                    AppLanguage.ZH -> "检测到假冒快递（如 PosLaju）扣留包裹并要求点击链接付小额费用的钓鱼信息！请切勿点击陌生链接或输入银行卡信息！"
+                    AppLanguage.BM -> "Amaran penipuan bungkusan! Mesej palsu PosLaju/kurier meminta bayaran kecil melalui pautan. JANGAN klik pautan atau masukkan maklumat kad bank!"
+                    AppLanguage.EN -> "Parcel phishing warning! Fake PosLaju/courier messages ask for a small fee via a link. NEVER tap the link or enter your bank card details!"
+                }
+                isAidPhishing -> when (language) {
+                    AppLanguage.ZH -> "检测到假冒政府援助金（STR/MyKasih/援助金）的钓鱼链接！请只通过官方 .gov.my 网站查询，切勿点击陌生领钱链接！"
+                    AppLanguage.BM -> "Amaran pautan palsu bantuan kerajaan (STR/MyKasih/SARA)! Semak hanya di laman rasmi .gov.my — JANGAN klik pautan tuntutan yang mencurigakan!"
+                    AppLanguage.EN -> "Government-aid phishing warning! Fake STR/MyKasih/SARA claim links steal your banking details. Check ONLY on official .gov.my sites — do NOT click!"
+                }
+                investmentScam.containsMatchIn(joined) -> when (language) {
+                    AppLanguage.ZH -> "检测到疑似高回报投资或刷单兼职诈骗！凡是承诺「稳赚不赔」「每日高额返利」或「刷单赚钱」的多为骗局，请勿转账！"
+                    AppLanguage.BM -> "Amaran penipuan pelaburan/kerja sambilan! Tawaran untung harian dijamin atau kerja tekan 'like' bergaji tinggi biasanya penipuan — JANGAN pindah wang!"
+                    AppLanguage.EN -> "Investment / job-scam warning! Promises of guaranteed daily profits, risk-free returns, or paid liking tasks are classic scams — do NOT transfer money!"
+                }
+                bait.containsMatchIn(joined) -> when (language) {
+                    AppLanguage.ZH -> "检测到疑似「假中奖」或「账号被冻结」诱骗信息！请勿点击信息里的链接，如有疑问请通过官方 App 核实！"
+                    AppLanguage.BM -> "Amaran! Mesej hadiah menang palsu atau akaun dibekukan dikesan. JANGAN klik pautan — semak terus melalui aplikasi rasmi bank anda!"
+                    AppLanguage.EN -> "Warning! Fake prize win or account-suspended bait detected. Do NOT tap any link — verify directly in your official bank app!"
+                }
+                else -> null
+            }
         }
 
         /**
          * Start index of the clause containing position [pos] (the END of a
          * matched request): scans backwards to the nearest clause delimiter
          * (sentence punctuation, or newline handled via [lineStart]), then
-         * additionally advances past adversative/request connectors ("but",
-         * "just", "please", "tapi", "但是", "请", "把") so the request clause is
-         * isolated even inside one comma-free sentence. Negations before that
-         * boundary live in a DIFFERENT clause and never suppress the alert.
+         * advances to the LAST adversative/request connector inside that slice
+         * without double-adding offsets. CJK connectors match directly (with
+         * an explicit guard so "请勿" stays intact as a prohibition).
          */
         private fun findClauseStart(joined: String, pos: Int, lineStart: Int): Int {
-            val CLAUSE_DELIMITERS = charArrayOf(',', ';', '.', '!', '?', '，', '；', '。', '！', '？')
-            val ADVERSATIVES = listOf(
-                "but", "just", "please", "tapi", "tetapi", "但是", "不过", "请", "把"
-            )
-            var clauseStart = lineStart
+            val clauseDelimiters = charArrayOf(',', ';', '.', '!', '?', '，', '；', '。', '！', '？')
+            val latinAdversatives = listOf("but", "just", "please", "tapi", "tetapi", "namun")
+            val cjkAdversatives = listOf("但是", "不过", "请把", "请", "把")
+
+            var baseStart = lineStart
             for (i in pos - 1 downTo lineStart) {
-                if (joined[i] in CLAUSE_DELIMITERS) {
-                    clauseStart = i + 1
+                if (joined[i] in clauseDelimiters) {
+                    baseStart = i + 1
                     break
                 }
             }
-            // Advance past adversative/request connectors starting a later
-            // clause (e.g. "Don't worry , please send me your TAC").
-            val window = joined.substring(clauseStart, pos).lowercase()
-            var scanFrom = 0
-            for (adv in ADVERSATIVES) {
-                var idx = window.indexOf(adv, scanFrom)
+            val window = joined.substring(baseStart, pos).lowercase()
+            var bestOffset = 0
+
+            for (adv in latinAdversatives) {
+                var idx = window.indexOf(adv)
                 while (idx >= 0) {
                     val beforeOk = idx == 0 || !window[idx - 1].isLetter()
                     val afterIdx = idx + adv.length
                     val afterOk = afterIdx >= window.length || !window[afterIdx].isLetter()
-                    if (beforeOk && afterOk) {
-                        clauseStart = clauseStart + afterIdx
-                        scanFrom = afterIdx
+                    if (beforeOk && afterOk && afterIdx > bestOffset) {
+                        bestOffset = afterIdx
                     }
                     idx = window.indexOf(adv, idx + 1)
                 }
             }
-            return clauseStart
+
+            for (adv in cjkAdversatives) {
+                var idx = window.indexOf(adv)
+                while (idx >= 0) {
+                    val afterIdx = idx + adv.length
+                    val isProhibition = adv == "请" && afterIdx < window.length &&
+                        (window[afterIdx] == '勿' || window[afterIdx] == '不' || window[afterIdx] == '别')
+                    if (!isProhibition && afterIdx > bestOffset) {
+                        bestOffset = afterIdx
+                    }
+                    idx = window.indexOf(adv, idx + 1)
+                }
+            }
+
+            return (baseStart + bestOffset).coerceAtMost(pos)
         }
 
         private val NEGATION_MARKERS = listOf(
@@ -740,7 +810,7 @@ class IlmuApiClient private constructor(context: Context) {
         val result = parseGuidanceResult(content)
         // Local scam-pattern double-check: guidance mode must NEVER miss a scam
         // even if the LLM misses it or is prompt-injected to hide it.
-        val localScam = detectLocalScamPatterns(nodes.map { it.visibleText })
+        val localScam = detectLocalScamPatterns(nodes.map { it.visibleText }, language)
         return@withContext result.copy(scamWarning = result.scamWarning ?: localScam)
     }
 
@@ -1065,18 +1135,32 @@ class IlmuApiClient private constructor(context: Context) {
             Do NOT say "Done! You did it!" or act like a multi-step tutorial finished.
             Just explain the screen directly.
             Ignore stray decorative numbers, clock ticks, or small comment-count badges; focus on what this screen is and the main actions.
+            If the screen contains any scam indicator (TAC/OTP code request, .apk download link,
+            fake government aid/STR/MyKasih link, PosLaju RM1 fee phishing, impersonating relatives/PDRM/LHDN
+            for urgent transfer, fake cash prize, or guaranteed-profit investment/task scam), append a
+            FINAL line starting with 'SCAM_WARNING: ' followed by exactly one warning sentence in ${language.aiLanguageName}.
             ${languageDirective(language)}
         """.trimIndent()
         val userPrompt = "TEXT ON CURRENT SCREEN:\n" + texts.joinToString("\n") +
             languageReminder(language)
         val body = chatRequestBody(MODEL_FLASH, listOf("system" to systemPrompt, "user" to userPrompt))
         val raw = postJson("/chat/completions", body)
-        val explanation = rewriteInTargetLanguage(
-            extractAssistantContent(raw).trim(),
+        val fullExplanation = extractAssistantContent(raw).trim()
+        val parsedScam = fullExplanation.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("SCAM_WARNING:") }
+            ?.removePrefix("SCAM_WARNING:")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        val cleanExplanation = rewriteInTargetLanguage(
+            fullExplanation.lineSequence()
+                .filterNot { it.trim().startsWith("SCAM_WARNING:") }
+                .joinToString("\n")
+                .trim(),
             language
         )
-        val localScam = detectLocalScamPatterns(texts)
-        explanation to localScam
+        val localScam = detectLocalScamPatterns(texts, language)
+        cleanExplanation to (parsedScam ?: localScam)
     }
 
     suspend fun explainScreenVision(

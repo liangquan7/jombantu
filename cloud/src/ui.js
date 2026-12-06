@@ -563,15 +563,20 @@ function clearTranslations(){
 // non-CJK characters, so Chinese terms are plain alternations with no \\b.
 // Regex literals (not new RegExp(string)) avoid double-escaping \\b inside the template.
 var SCAM_SHARE_RE=/(?:(?:\\b(?:tac|otp|verification\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码)[^.]{0,40}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)|(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)[^.]{0,40}(?:\\b(?:tac|otp|verification\\s+code|kod\\s+(?:tac|otp|pengesahan))\\b|验证码))/i;
-// .apk links, Macau-scam PDRM/LHDN/Bank Negara concrete threats, fake prizes
-// and account-suspended / 账户被冻结 threats.
-var SCAM_RE=/\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}(?:\\b(?:arrest|warrant|freeze|frozen|transfer|tahanan|waran|dibekukan)\\b|冻结|通缉|转账)|tahniah!?\\s+anda\\s+(?:telah\\s+)?(?:menang|memenangi)|congratulations\\s+you\\s+have\\s+won|anda\\s+telah\\s+menang|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended/i;
+// .apk links, Macau-scam PDRM/LHDN/Bank Negara concrete threats, PosLaju
+// parcel-fee phishing, guaranteed-profit investment/task scams, fake cash
+// prizes, and account-suspended / 账户被冻结 threats.
+var SCAM_RE=/\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,60}(?:\\b(?:arrest|warrant|freeze|frozen|transfer|tahanan|waran|dibekukan)\\b|冻结|通缉|转账)|(?:pos\\s*laju|parcel|bungkusan|kurier)[\\s\\S]{0,120}?(?:ditahan|held|customs|kastam|bayar|pay)[\\s\\S]{0,120}?(?:pautan|link|http|\\.online|\\.xyz|\\.top|\\.vip|rm\\s*1|rm\\s*2)|(?:稳赚不赔|保本高息|日赚\\s*\\d+|每日返利|兼职刷单|刷单赚钱|点赞赚钱|guaranteed\\s+(?:daily\\s+)?(?:profit|return)s?|risk[- ]?free\\s+(?:profit|return|investment)|pelaburan\\s+(?:pulangan\\s+(?:tinggi|lumayan)|dijamin\\s+untung)|kerja\\s+sambilan\\s+(?:like|tekan|tugasan))|tahniah!?\\s+anda\\s+(?:telah\\s+)?(?:menang|memenangi)|congratulations\\s+you\\s+have\\s+won\\s+(?:a\\s+)?(?:cash|prize|rm\\s|myr|gift|reward|lottery|jackpot)|anda\\s+(?:telah\\s+)?menang\\s+.{0,30}\\b(?:hadiah|wang|tunai|rm\\s*\\d)|akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+(?:dibekukan|disekat)|恭喜中奖|账户被冻结|账号被冻结|your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended/i;
+var SCAM_AID_KW_RE=/sumbangan\\s+tunai\\s+rahmah|\\bstr\\b|\\bmykasih\\b|\\bsara\\b|bantuan\\s+(?:tunai|kerajaan|rakyat|ewallet)|emadani|ebelia|政府援助金|生活援助|援助金/i;
+var SCAM_AID_ACT_RE=/\\b(?:semak|tuntut|tebus|claim|daftar|sahkan|verify|klik|click|tekan|pautan)\\b|领取|点击|登记|申领|查领/i;
+var SCAM_LINK_RE=/(?:https?:\\/\\/|www\\.|bit\\.ly\\/|tinyurl\\.com\\/|t\\.me\\/|\\b[a-z0-9-]+\\.(?:xyz|top|online|vip|cc|site|club|click|info|shop)\\b)/i;
+var OFFICIAL_GOV_RE=/\\b(?:[a-z0-9-]+\\.)*gov\\.my\\b|mykasih\\.com\\.my/i;
 // A negation shortly before the sharing verb ("Do not share", "Jangan
 // kongsi", "切勿告诉") marks a legitimate bank reminder, not a scam.
 var SCAM_NEG_RE=/(?:do\\s+not|don['’]t|never|jangan|切勿|不要|请勿)[\\s\\S]{0,28}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)/i;
 // Clause separators: punctuation plus adversative words — "Do not worry, BUT
-// send me your TAC" must not be exempted by the leading negation.
-var CLAUSE_SPLIT_RE=/[,;.!?，；。！？]|\\b(?:but|however|tetapi|tapi|namun)\\b|但是|不过/g;
+// send me your TAC" or "不要怕把验证码发给我" must not be exempted by leading negation.
+var CLAUSE_SPLIT_RE=/[,;.!?，；。！？]|\\b(?:but|just|please|however|tetapi|tapi|namun)\\b|但是|不过|请把|把/g;
 function looksLikeScam(text){
   text=String(text||'');
   // Line-by-line AND clause-by-clause: a negation in an earlier clause
@@ -582,6 +587,7 @@ function looksLikeScam(text){
   for(var i=0;i<lines.length;i++){
     var line=lines[i];
     if(SCAM_RE.test(line))return true;
+    if(SCAM_AID_KW_RE.test(line)&&SCAM_AID_ACT_RE.test(line)&&SCAM_LINK_RE.test(line)&&!OFFICIAL_GOV_RE.test(line))return true;
     var clauses=line.split(CLAUSE_SPLIT_RE);
     for(var c=0;c<clauses.length;c++){
       var clause=clauses[c];

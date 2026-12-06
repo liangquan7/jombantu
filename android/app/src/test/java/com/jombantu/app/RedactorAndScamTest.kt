@@ -462,4 +462,88 @@ class RedactorAndScamTest {
             GuidanceController.hasSubstantialScreenChange(fbHome, fbProfile)
         )
     }
+
+    @Test
+    fun clauseStartHandlesMultipleAdversativesAndCommaFreeChineseWithoutCrashing() {
+        // Previously threw StringIndexOutOfBoundsException due to double-adding relative offsets.
+        val multiAdv = IlmuApiClient.detectLocalScamPatterns(
+            listOf("Don't worry, but just please send me your TAC 123456"),
+            AppLanguage.EN
+        )
+        assertNotNull("Multiple adversatives must alert and never throw", multiAdv)
+        assertTrue("Expected TAC-specific warning: $multiAdv", multiAdv!!.contains("TAC/OTP"))
+
+        // Previously missed because CJK characters are letters in Kotlin's isLetter().
+        val commaFreeZh = IlmuApiClient.detectLocalScamPatterns(
+            listOf("不要怕把验证码发给我"),
+            AppLanguage.ZH
+        )
+        assertNotNull("Comma-free Chinese compound negation must alert", commaFreeZh)
+
+        // Legitimate Chinese bank reminder containing "请勿" must NOT be split by "请".
+        assertNull(
+            "Legitimate '请勿将验证码告诉任何人' must never false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("请勿将验证码告诉任何人"),
+                AppLanguage.ZH
+            )
+        )
+    }
+
+    @Test
+    fun malaysianAidPhishingAndInvestmentScamsAreDetectedWithSpecificWarnings() {
+        // Fake STR / MyKasih government-aid phishing link MUST trigger.
+        val strFake = IlmuApiClient.detectLocalScamPatterns(
+            listOf("Semakan STR & MyKasih RM600: sila klik pautan untuk tuntut di http://str-bantuan-my.xyz"),
+            AppLanguage.BM
+        )
+        assertNotNull("Fake STR link must alert", strFake)
+        assertTrue("Expected aid-phishing warning: $strFake", strFake!!.contains("STR/MyKasih"))
+
+        val zhAidFake = IlmuApiClient.detectLocalScamPatterns(
+            listOf("马来西亚政府援助金开放领取，请点击 https://bit.ly/aid-claim 登记"),
+            AppLanguage.ZH
+        )
+        assertNotNull("Chinese fake government-aid link must alert", zhAidFake)
+
+        // Official .gov.my government announcement MUST NOT false-alarm.
+        assertNull(
+            "Official .gov.my STR announcement must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Semakan status Sumbangan Tunai Rahmah (STR) di https://bantuantunai.hasil.gov.my"),
+                AppLanguage.BM
+            )
+        )
+
+        // Guaranteed-profit investment / task-brushing scams MUST trigger.
+        val zhInvest = IlmuApiClient.detectLocalScamPatterns(
+            listOf("内部投资群稳赚不赔，每日返利 15%，兼职刷单轻松日赚500"),
+            AppLanguage.ZH
+        )
+        assertNotNull("Chinese investment/brushing scam must alert", zhInvest)
+        assertTrue("Expected investment-specific warning: $zhInvest", zhInvest!!.contains("投资"))
+
+        assertNotNull(
+            "English guaranteed-profit scam must alert",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Join our VIP group for guaranteed daily profit and risk-free return!"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            "BM task-brushing scam must alert",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Tawaran kerja sambilan like video, pelaburan pulangan lumayan setiap hari"),
+                AppLanguage.BM
+            )
+        )
+
+        // PosLaju warning should specifically identify parcel phishing.
+        val parcelWarn = IlmuApiClient.detectLocalScamPatterns(
+            listOf("POS LAJU: Parcel anda ditahan. Sila bayar RM1.00 di pautan poslaju-my.online"),
+            AppLanguage.ZH
+        )
+        assertNotNull(parcelWarn)
+        assertTrue("Expected PosLaju-specific warning: $parcelWarn", parcelWarn!!.contains("快递"))
+    }
 }

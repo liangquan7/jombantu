@@ -451,8 +451,23 @@ class GuidanceController(
                 return@launch
             }
 
+            val language = LanguageManager.language.value
+            // Offline-first scam check BEFORE any cloud call so Explain Screen
+            // still catches high-risk scams immediately even when offline or
+            // when cloud privacy consent is revoked.
+            val localScam = IlmuApiClient.detectLocalScamPatterns(
+                snapshot.nodes.map { it.visibleText },
+                language
+            )
+            if (localScam != null) {
+                if (myToken != sessionToken.get()) return@launch
+                val warnText = "${strings.scamWarningTitle} $localScam"
+                overlay.showBanner(BannerKind.SCAM, warnText, isLoading = false)
+                speak(warnText)
+                return@launch
+            }
+
             try {
-                val language = LanguageManager.language.value
                 val snapGen = service.windowGeneration.get()
                 val snapPkg = snapshot.packageName
                 val meaningful = snapshot.nodes.count { it.visibleText.isNotBlank() }

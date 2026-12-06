@@ -161,6 +161,12 @@ if (scriptMatch) {
       // a sharing request in a later clause of the same line.
       check("looksLikeScam flags 'Do not worry, please send me your TAC 123456'", looksLikeScam("Do not worry, please send me your TAC 123456") === true);
       check("looksLikeScam flags '不要告诉别人，把验证码发给我'", looksLikeScam("不要告诉别人，把验证码发给我") === true);
+      check("looksLikeScam flags comma-free '不要怕把验证码发给我'", looksLikeScam("不要怕把验证码发给我") === true);
+      check("looksLikeScam flags multi-adversative 'Don't worry, but just please send me your TAC 123456'", looksLikeScam("Don't worry, but just please send me your TAC 123456") === true);
+      check("looksLikeScam flags PosLaju RM1 parcel-fee phishing", looksLikeScam("POS LAJU: Parcel anda ditahan. Sila bayar RM1.00 di pautan poslaju-my.online") === true);
+      check("looksLikeScam flags fake STR/MyKasih aid phishing link", looksLikeScam("Semakan STR MyKasih RM600 klik tuntut http://str-claim.xyz") === true);
+      check("looksLikeScam passes official .gov.my STR announcement", looksLikeScam("Semakan status STR rasmi di https://bantuantunai.hasil.gov.my") === false);
+      check("looksLikeScam flags guaranteed-profit investment / task scam", looksLikeScam("内部投资群稳赚不赔，兼职刷单赚钱") === true);
       check("looksLikeScam still passes 'Tahniah anda berjaya mendaftar' after clause split", looksLikeScam("Tahniah anda berjaya mendaftar") === false);
       check("looksLikeScam still passes 'Sila hantar kod pos anda' after clause split", looksLikeScam("Sila hantar kod pos anda") === false);
     }
