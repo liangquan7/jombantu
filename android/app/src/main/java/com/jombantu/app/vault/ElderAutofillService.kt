@@ -1,7 +1,7 @@
 package com.jombantu.app.vault
 
-import android.app.assist.AssistStructure
 import android.app.PendingIntent
+import android.app.assist.AssistStructure
 import android.content.Intent
 import android.os.Build
 import android.os.CancellationSignal
@@ -21,14 +21,17 @@ import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
 import androidx.annotation.RequiresApi
 import com.jombantu.app.R
+import com.jombantu.app.accessibility.ElderAccessibilityService
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Mode A of the dual-mode offline password assistant: the official Android
- * AutofillService. Detects login/registration fields by inputType / hint
- * heuristics, offers a one-tap "generate strong new password & save locally"
- * prompt whenever the user is creating an account, offers saved vault entries
- * when unlocked, and stores newly submitted credentials into the hardware-encrypted
- * [KeystoreVaultRepository] via onSaveRequest — 100% on-device, zero cloud.
+ * AutofillService. Strictly binds credentials to verified app package IDs or
+ * per-field web domains inside verified browser packages (never falling back to
+ * display names), blocks native and web banking logins consistently on both
+ * fill and save, returns SaveInfo even on first-time logins when the vault is
+ * empty, and authenticates locked vaults via [AutofillAuthActivity] returning
+ * EXTRA_AUTHENTICATION_RESULT. 100% on-device, zero cloud.
  */
 @RequiresApi(Build.VERSION_CODES.O)
 class ElderAutofillService : AutofillService() {
@@ -37,71 +40,238 @@ class ElderAutofillService : AutofillService() {
         private const val HINT_NEW_PASSWORD = "newPassword"
         private const val HINT_NEW_USERNAME = "newUsername"
 
-        // Packages where fill targets are websites, not apps — credentials are
-        // keyed per web domain instead of per browser package.
-        private val BROWSER_PACKAGE_MARKERS = listOf(
-            "chrome", "firefox", "mozilla", "edge", "emmx", "brave",
-            "opera", "sbrowser", "browser", "duckduckgo"
+        private val authRequestCode = AtomicInteger(1000)
+
+        // Explicit allowlist of verified browser packages where webDomain from
+        // AssistStructure is trusted to key credentials as web:<domain>.
+        // Untrusted packages containing "browser"/"chrome" substrings are NOT
+        // treated as browsers and stay bound strictly to their own package ID.
+        internal val VERIFIED_BROWSER_PACKAGES = setOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+            "org.mozilla.firefox",
+            "org.mozilla.fenix",
+            "org.mozilla.focus",
+            "com.microsoft.emmx",
+            "com.sec.android.app.sbrowser",
+            "com.brave.browser",
+            "com.opera.browser",
+            "com.opera.mini.native",
+            "com.duckduckgo.mobile.android",
+            "com.vivaldi.browser",
+            "com.kiwibrowser.browser"
         )
+
         private const val UNLOCK_DATASET_LABEL =
             "🔓 解锁 JomBantu 密码箱 / Buka Peti Kunci / Unlock Vault"
 
-        // Mirrors ElderAccessibilityService.BANKING_DOMAINS: banking logins
-        // opened inside a mobile browser must never be auto-saved.
-        private val BANKING_DOMAIN_MARKERS = listOf(
-            "maybank2u", "cimbclicks", "pbebank", "hlb.com.my", "hongleongconnect",
-            "rhbgroup", "ambank", "bankislam", "affinonline", "allianceonline",
-            "uob.com.my", "ocbc.com.my", "mybsn", "touchngo", "tngdigital", "gxbank"
-        )
+        fun isVerifiedBrowser(packageName: String): Boolean =
+            packageName.lowercase() in VERIFIED_BROWSER_PACKAGES
+
+        /**
+         * Resolves the strict vault lookup/save key for [targetPackage] and
+         * [webDomain]. Verified browsers MUST supply a non-blank domain and
+         * return `web:<domain>` — if domain is missing, returns `null` so
+         * unrelated websites never share the browser's package bucket.
+         */
+        fun resolveLookupKey(targetPackage: String, webDomain: String?): String? {
+            if (targetPackage.isBlank()) return null
+            if (isVerifiedBrowser(targetPackage)) {
+                val cleanDomain = webDomain?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                return cleanDomain?.let { "web:$it" }
+            }
+            return targetPackage
+        }
+
+        /**
+         * Returns the single normalized web domain when all non-blank domains
+         * bound to detected fields agree, or `null` if none exist or multiple
+         * conflicting domains are present (fail closed on mixed-domain forms).
+         */
+        fun resolveSingleConsistentDomain(domains: List<String?>): String? {
+            val normalized = domains
+                .mapNotNull { it?.trim()?.lowercase()?.takeIf { d -> d.isNotBlank() } }
+                .distinct()
+            return if (normalized.size == 1) normalized.first() else null
+        }
+
+        /**
+         * Pure-Kotlin registration form classifier that avoids misclassifying
+         * standard login pages with a "Don't have an account? Sign up" link or
+         * change-password forms containing a "Current password" field.
+         */
+        fun isLikelyRegistrationForm(
+            hasNewPasswordHint: Boolean,
+            passwordFieldCount: Int,
+            allTexts: List<String>
+        ): Boolean {
+            if (hasNewPasswordHint) return true
+
+            val changePasswordMarkers = listOf(
+                "current password", "old password", "existing password",
+                "kata laluan lama", "kata laluan semasa",
+                "当前密码", "旧密码", "原密码", "舊密碼"
+            )
+            val isChangePassword = allTexts.any { text ->
+                val lower = text.lowercase()
+                changePasswordMarkers.any { lower.contains(it) }
+            }
+            if (isChangePassword) return false
+
+            if (passwordFieldCount == 2) return true
+
+            val registrationKeywords = listOf(
+                "sign up", "signup", "create account", "create your account",
+                "register", "registration", "daftar", "pendaftaran",
+                "注册", "创建账号", "註冊", "創建賬號"
+            )
+            val footerLinkExclusions = listOf(
+                "don't have", "don’t have", "no account", "already have",
+                "forgot", "还没有", "沒有賬號", "没有账号", "忘记", "忘記",
+                "belum ada", "tiada akaun", "lupa"
+            )
+            val loginMarkers = listOf(
+                "log in", "login", "sign in", "signin", "log masuk", "登录", "登入"
+            )
+
+            val hasDedicatedRegistrationCta = allTexts.any { raw ->
+                val trimmed = raw.trim()
+                val lower = trimmed.lowercase()
+                trimmed.length <= 36 &&
+                    registrationKeywords.any { lower.contains(it) } &&
+                    footerLinkExclusions.none { lower.contains(it) }
+            }
+            val hasLoginHeading = allTexts.any { raw ->
+                val trimmed = raw.trim()
+                val lower = trimmed.lowercase()
+                trimmed.length <= 24 &&
+                    loginMarkers.any { lower == it || lower.startsWith("$it ") }
+            }
+            return hasDedicatedRegistrationCta && !hasLoginHeading
+        }
+
+        /** Saved-credential login fills only the first password field on multi-field screens. */
+        internal fun loginPasswordTargetIds(passwordIds: List<AutofillId>): List<AutofillId> =
+            if (passwordIds.size >= 2) listOf(passwordIds.first()) else passwordIds
+
+        /**
+         * Generated passwords prefer explicitly marked `newPassword` fields;
+         * on 3-field change-password forms (current/new/confirm) they target
+         * only the last two fields so the current password is never clobbered.
+         */
+        internal fun generatedPasswordTargetIds(
+            passwordIds: List<AutofillId>,
+            newPasswordIds: List<AutofillId>
+        ): List<AutofillId> = when {
+            newPasswordIds.isNotEmpty() -> newPasswordIds
+            passwordIds.size >= 3 -> passwordIds.takeLast(2)
+            else -> passwordIds
+        }
+
+        internal fun buildDatasetFromIds(
+            packageName: String,
+            usernameIds: List<AutofillId>,
+            passwordIds: List<AutofillId>,
+            presentationText: String,
+            usernameValue: String?,
+            passwordValue: String?
+        ): Dataset? {
+            val builder = Dataset.Builder()
+            var added = false
+            val presentation = RemoteViews(packageName, R.layout.autofill_dataset_item).apply {
+                setTextViewText(R.id.autofill_dataset_label, presentationText)
+            }
+
+            if (!usernameValue.isNullOrBlank()) {
+                usernameIds.distinct().forEach { id ->
+                    builder.setValue(id, AutofillValue.forText(usernameValue), presentation)
+                    added = true
+                }
+            }
+            passwordValue?.takeIf { it.isNotBlank() }?.let { pwd ->
+                passwordIds.distinct().forEach { id ->
+                    builder.setValue(id, AutofillValue.forText(pwd), presentation)
+                    added = true
+                }
+            }
+            return if (added) builder.build() else null
+        }
     }
 
+    private data class BoundField(
+        val node: AssistStructure.ViewNode,
+        val webDomain: String?,
+        val isNewPassword: Boolean = false
+    )
+
     private data class DetectedFields(
-        val usernameFields: List<AssistStructure.ViewNode>,
-        val passwordFields: List<AssistStructure.ViewNode>,
+        val usernameFields: List<BoundField>,
+        val passwordFields: List<BoundField>,
         val allTexts: List<String>,
         val webDomain: String?
     ) {
         val hasUsername: Boolean get() = usernameFields.isNotEmpty()
         val hasPassword: Boolean get() = passwordFields.isNotEmpty()
+        val usernameIds: List<AutofillId> get() = usernameFields.mapNotNull { it.node.autofillId }.distinct()
+        val passwordIds: List<AutofillId> get() = passwordFields.mapNotNull { it.node.autofillId }.distinct()
+        val newPasswordIds: List<AutofillId>
+            get() = passwordFields.filter { it.isNewPassword }.mapNotNull { it.node.autofillId }.distinct()
+        val hasNewPasswordHint: Boolean get() = passwordFields.any { it.isNewPassword }
     }
 
     private fun detectFields(context: FillContext): DetectedFields {
-        val username = mutableListOf<AssistStructure.ViewNode>()
-        val password = mutableListOf<AssistStructure.ViewNode>()
+        val username = mutableListOf<BoundField>()
+        val password = mutableListOf<BoundField>()
         val texts = mutableListOf<String>()
-        var webDomain: String? = null
+        val fallbackWindowDomains = mutableListOf<String>()
         val structure = context.structure
 
         for (i in 0 until structure.windowNodeCount) {
-            webDomain = walk(
-                structure.getWindowNodeAt(i).rootViewNode,
-                username,
-                password,
-                texts
-            ) ?: webDomain
+            walk(
+                node = structure.getWindowNodeAt(i).rootViewNode,
+                inheritedDomain = null,
+                username = username,
+                password = password,
+                texts = texts,
+                allDomains = fallbackWindowDomains
+            )
         }
-        return DetectedFields(username, password, texts, webDomain?.takeIf { it.isNotBlank() })
+        // Prefer the domain bound directly to the detected credential fields.
+        // If fields span multiple distinct domains, fail closed with null.
+        val credentialDomains = (username + password).map { it.webDomain }
+        val resolvedDomain = if (credentialDomains.any { !it.isNullOrBlank() }) {
+            resolveSingleConsistentDomain(credentialDomains)
+        } else {
+            resolveSingleConsistentDomain(fallbackWindowDomains)
+        }
+        return DetectedFields(username, password, texts, resolvedDomain)
     }
 
-    /** Returns a web domain found on this node (browsers attach it to web-content nodes). */
+    /**
+     * Unconditionally traverses the entire view subtree while propagating
+     * [inheritedDomain] downwards so child username/password inputs inherit
+     * their enclosing WebView/frame's `webDomain`.
+     */
     private fun walk(
         node: AssistStructure.ViewNode?,
-        username: MutableList<AssistStructure.ViewNode>,
-        password: MutableList<AssistStructure.ViewNode>,
-        texts: MutableList<String>
-    ): String? {
-        node ?: return null
+        inheritedDomain: String?,
+        username: MutableList<BoundField>,
+        password: MutableList<BoundField>,
+        texts: MutableList<String>,
+        allDomains: MutableList<String>
+    ) {
+        node ?: return
 
-        // Never return early: a web-content node with webDomain may wrap the
-        // username/password fields as its children, so we must keep walking.
-        var foundDomain: String? = node.webDomain?.takeIf { it.isNotBlank() }
+        val ownDomain = node.webDomain?.trim()?.takeIf { it.isNotBlank() }
+        if (ownDomain != null) allDomains.add(ownDomain)
+        val effectiveDomain = ownDomain ?: inheritedDomain
+
         node.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
         node.hint?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
 
-        // Only real text fields can hold credentials — buttons and links
-        // (e.g. "forgot_password") must never be misclassified as inputs,
-        // though we still recurse into their children.
         val inputType = node.inputType
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val klass = inputType and InputType.TYPE_MASK_CLASS
@@ -112,17 +282,18 @@ class ElderAutofillService : AutofillService() {
         } ?: false
 
         val hints = node.autofillHints
+        val isNewPwd = hints?.contains(HINT_NEW_PASSWORD) == true
         if (node.autofillType == View.AUTOFILL_TYPE_TEXT &&
             (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
-            hints?.contains(HINT_NEW_PASSWORD) == true ||
-            (klass == InputType.TYPE_CLASS_TEXT &&
-                (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) ||
-            isPasswordHtml ||
-            looksLikePasswordById(node.idEntry))
+                isNewPwd ||
+                (klass == InputType.TYPE_CLASS_TEXT &&
+                    (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                        variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                        variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) ||
+                isPasswordHtml ||
+                looksLikePasswordById(node.idEntry))
         ) {
-            password.add(node)
+            password.add(BoundField(node, effectiveDomain, isNewPassword = isNewPwd))
         } else if (node.autofillType == View.AUTOFILL_TYPE_TEXT &&
             (hints?.any {
                 it == View.AUTOFILL_HINT_USERNAME ||
@@ -133,39 +304,14 @@ class ElderAutofillService : AutofillService() {
                 variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
                     variation == InputType.TYPE_TEXT_VARIATION_URI
                 )) ||
-            looksLikeUsernameById(node.idEntry))
+                looksLikeUsernameById(node.idEntry))
         ) {
-            username.add(node)
+            username.add(BoundField(node, effectiveDomain))
         }
 
+        // Always visit every child — never short-circuit on webDomain!
         for (i in 0 until node.childCount) {
-            foundDomain = foundDomain ?: walk(node.getChildAt(i), username, password, texts)
-        }
-        return foundDomain
-    }
-
-    /**
-     * True when the screen looks like a Sign-Up / Registration form (not a
-     * plain login): a newPassword hint, password + confirm-password fields,
-     * or registration keywords in labels/buttons (EN / BM / ZH).
-     */
-    private fun isLikelyRegistrationForm(
-        fields: DetectedFields,
-        allTexts: List<String>
-    ): Boolean {
-        if (fields.passwordFields.any { node ->
-                node.autofillHints?.contains(HINT_NEW_PASSWORD) == true
-            }
-        ) return true
-        if (fields.passwordFields.size >= 2) return true
-
-        val registrationKeywords = listOf(
-            "sign up", "signup", "create account", "register", "registration",
-            "daftar", "pendaftaran", "注册", "创建账号", "註冊", "創建賬號"
-        )
-        return allTexts.any { text ->
-            val lower = text.lowercase()
-            registrationKeywords.any { keyword -> lower.contains(keyword) }
+            walk(node.getChildAt(i), effectiveDomain, username, password, texts, allDomains)
         }
     }
 
@@ -182,11 +328,6 @@ class ElderAutofillService : AutofillService() {
         return lower.contains("password") || lower.contains("passwd") || lower.contains("kata_laluan")
     }
 
-    private fun isBankingDomain(domain: String): Boolean {
-        val lower = domain.lowercase()
-        return BANKING_DOMAIN_MARKERS.any { lower.contains(it) }
-    }
-
     override fun onFillRequest(
         request: FillRequest,
         cancellationSignal: CancellationSignal,
@@ -196,51 +337,60 @@ class ElderAutofillService : AutofillService() {
             callback.onSuccess(null)
             return
         }
+        val targetPackage = context.structure.activityComponent?.packageName
+            ?: applicationContext.packageName
+        if (targetPackage == applicationContext.packageName ||
+            ElderAccessibilityService.isBankingPackage(targetPackage)
+        ) {
+            callback.onSuccess(null)
+            return
+        }
+
         val fields = detectFields(context)
         if (!fields.hasPassword && !fields.hasUsername) {
             callback.onSuccess(null)
             return
         }
 
-        val targetPackage = context.structure.activityComponent?.packageName
-            ?: applicationContext.packageName
-        if (targetPackage == applicationContext.packageName ||
-            com.jombantu.app.accessibility.ElderAccessibilityService.isBankingPackage(targetPackage)
-        ) {
+        // Consistent banking-domain block on BOTH fill and save: banking web
+        // portals opened in Chrome/Edge/Firefox never get autofill or auto-save.
+        val webDomain = fields.webDomain
+        if (webDomain != null && ElderAccessibilityService.isBankingDomain(webDomain)) {
+            callback.onSuccess(null)
+            return
+        }
+
+        // Verified browsers MUST have a resolved webDomain; otherwise fail closed.
+        val lookupKey = resolveLookupKey(targetPackage, webDomain) ?: run {
             callback.onSuccess(null)
             return
         }
 
         val vault = KeystoreVaultRepository.get(applicationContext)
-        // Browser web-domain keying: inside a browser, credentials belong to
-        // the website (web:<domain>), not the browser package — so Chrome and
-        // Firefox share the same site login, and sites never collide.
-        val isBrowser = BROWSER_PACKAGE_MARKERS.any { targetPackage.contains(it, ignoreCase = true) }
-        val webDomain = fields.webDomain?.takeIf { it.isNotBlank() }
-        val lookupKey = if (isBrowser && webDomain != null) {
-            "web:${webDomain.lowercase()}"
-        } else {
-            targetPackage
-        }
-        val appLabel = if (isBrowser && webDomain != null) webDomain else appLabelFor(targetPackage)
+        val isRegistration = isLikelyRegistrationForm(
+            hasNewPasswordHint = fields.hasNewPasswordHint,
+            passwordFieldCount = fields.passwordFields.size,
+            allTexts = fields.allTexts
+        )
+
         val builder = FillResponse.Builder()
         var offered = false
+        var hasSaveInfo = false
 
-        // Locked-vault unlock dataset: seniors can unlock the vault right from
-        // any login screen instead of digging through the app.
         if (!vault.isUnlocked) {
-            if (fields.usernameFields.isNotEmpty() || fields.passwordFields.isNotEmpty()) {
-                buildUnlockDataset(fields, lookupKey)?.let {
-                    builder.addDataset(it)
-                    offered = true
-                }
+            buildUnlockDataset(fields, lookupKey, isRegistration)?.let {
+                builder.addDataset(it)
+                offered = true
             }
         } else {
-            // Offer existing saved credentials once the senior has unlocked the Vault in-app.
-            findEntriesForApp(vault, lookupKey, appLabel).forEach { entry ->
-                buildDataset(
-                    fields = fields,
-                    presentationText = getString(R.string.autofill_fill_saved) + " ${entry.username}",
+            // Strict exact-identity lookup ONLY — never fall back to display name.
+            val fillPrefix = getString(R.string.autofill_fill_saved)
+            vault.findEntriesForPackage(lookupKey).forEach { entry ->
+                buildDatasetFromIds(
+                    packageName = packageName,
+                    usernameIds = fields.usernameIds,
+                    passwordIds = loginPasswordTargetIds(fields.passwordIds),
+                    presentationText = "$fillPrefix ${entry.username.ifBlank { entry.appLabel }}",
                     usernameValue = entry.username,
                     passwordValue = entry.password
                 )?.let {
@@ -250,13 +400,14 @@ class ElderAutofillService : AutofillService() {
             }
         }
 
-        // One-tap strong password generation & local encrypted save — ONLY on
-        // registration/sign-up forms; never spam login screens while locked.
-        // RANDOM mode because the system types it.
-        if (isLikelyRegistrationForm(fields, fields.allTexts) && fields.passwordFields.isNotEmpty()) {
+        // One-tap strong password generation ONLY on verified registration forms.
+        if (isRegistration && fields.passwordIds.isNotEmpty()) {
+            val targetPwdIds = generatedPasswordTargetIds(fields.passwordIds, fields.newPasswordIds)
             val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
-            buildDataset(
-                fields = fields,
+            buildDatasetFromIds(
+                packageName = packageName,
+                usernameIds = emptyList(),
+                passwordIds = targetPwdIds,
                 presentationText = getString(R.string.autofill_generate_new),
                 usernameValue = null,
                 passwordValue = generatedPwd
@@ -266,115 +417,79 @@ class ElderAutofillService : AutofillService() {
             }
         }
 
-        // Offer to save whatever credentials the user submits on password forms.
-        if (fields.hasPassword) {
-            val ids = fieldIds(fields)
-            if (ids.isNotEmpty()) {
-                val saveTypes = if (fields.hasUsername) {
-                    SaveInfo.SAVE_DATA_TYPE_USERNAME or SaveInfo.SAVE_DATA_TYPE_PASSWORD
-                } else {
-                    SaveInfo.SAVE_DATA_TYPE_PASSWORD
-                }
-                builder.setSaveInfo(SaveInfo.Builder(saveTypes, ids).build())
+        // Offer SaveInfo on password forms even when no dataset was offered
+        // (e.g., unlocked empty vault on first normal login!).
+        if (fields.passwordIds.isNotEmpty()) {
+            val requiredIds = fields.passwordIds.toTypedArray()
+            val optionalIds = fields.usernameIds.filterNot { it in requiredIds }.toTypedArray()
+            val saveTypes = if (fields.usernameIds.isNotEmpty()) {
+                SaveInfo.SAVE_DATA_TYPE_USERNAME or SaveInfo.SAVE_DATA_TYPE_PASSWORD
+            } else {
+                SaveInfo.SAVE_DATA_TYPE_PASSWORD
             }
+            val saveBuilder = SaveInfo.Builder(saveTypes, requiredIds)
+            if (optionalIds.isNotEmpty()) {
+                saveBuilder.setOptionalIds(optionalIds)
+            }
+            builder.setSaveInfo(saveBuilder.build())
+            hasSaveInfo = true
         }
 
-        if (offered) {
+        if (offered || hasSaveInfo) {
             callback.onSuccess(builder.build())
         } else {
             callback.onSuccess(null)
         }
     }
 
-    private fun fieldIds(fields: DetectedFields): Array<AutofillId> =
-        (fields.usernameFields + fields.passwordFields)
-            .mapNotNull { it.autofillId }
-            .distinct()
-            .toTypedArray()
-
-    private fun findEntriesForApp(
-        vault: KeystoreVaultRepository,
-        packageName: String,
-        appLabel: String
-    ): List<VaultEntry> {
-        val byPackage = vault.findEntriesForPackage(packageName)
-        if (byPackage.isNotEmpty()) return byPackage
-        return vault.entries.value.filter { it.appLabel.equals(appLabel, ignoreCase = true) }
-    }
-
     /**
-     * Dataset shown when the vault is locked: tapping it opens MainActivity
-     * with ACTION_OPEN_VAULT so the senior can unlock (fingerprint/PIN) right
-     * from the login screen, then re-focus the field to autofill. Anchored to
-     * the first fillable field with a null value (the standard
-     * authentication-dataset pattern — Android resolves the field after unlock).
+     * Authentication dataset shown when the vault is locked. Bound to EVERY
+     * detected username and password AutofillId (so focusing only the password
+     * field still surfaces the prompt) and launches [AutofillAuthActivity],
+     * which returns EXTRA_AUTHENTICATION_RESULT directly to the autofill system.
      */
-    private fun buildUnlockDataset(fields: DetectedFields, lookupKey: String): Dataset? {
-        val anchorId = fields.usernameFields.firstOrNull()?.autofillId
-            ?: fields.passwordFields.firstOrNull()?.autofillId
-            ?: return null
-        val intent = Intent(
-            applicationContext,
-            com.jombantu.app.MainActivity::class.java
-        ).apply {
-            action = com.jombantu.app.MainActivity.ACTION_OPEN_VAULT
-            putExtra(com.jombantu.app.MainActivity.EXTRA_VAULT_PACKAGE, lookupKey)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    private fun buildUnlockDataset(
+        fields: DetectedFields,
+        lookupKey: String,
+        isRegistration: Boolean
+    ): Dataset? {
+        val allFieldIds = (fields.usernameIds + fields.passwordIds).distinct()
+        if (allFieldIds.isEmpty()) return null
+
+        val intent = Intent(applicationContext, AutofillAuthActivity::class.java).apply {
+            putExtra(AutofillAuthActivity.EXTRA_LOOKUP_KEY, lookupKey)
+            putParcelableArrayListExtra(
+                AutofillAuthActivity.EXTRA_USERNAME_IDS,
+                ArrayList(fields.usernameIds)
+            )
+            putParcelableArrayListExtra(
+                AutofillAuthActivity.EXTRA_PASSWORD_IDS,
+                ArrayList(fields.passwordIds)
+            )
+            putParcelableArrayListExtra(
+                AutofillAuthActivity.EXTRA_NEW_PASSWORD_IDS,
+                ArrayList(fields.newPasswordIds)
+            )
+            putExtra(AutofillAuthActivity.EXTRA_IS_REGISTRATION, isRegistration)
         }
+        val reqCode = authRequestCode.incrementAndGet()
         val pendingIntent = PendingIntent.getActivity(
             applicationContext,
-            0,
+            reqCode,
             intent,
-            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return try {
-            Dataset.Builder()
+            val presentation = datasetPresentation(UNLOCK_DATASET_LABEL)
+            val dsBuilder = Dataset.Builder()
                 .setAuthentication(pendingIntent.intentSender)
-                .setValue(anchorId, null, datasetPresentation(UNLOCK_DATASET_LABEL))
-                .build()
+            allFieldIds.forEach { id ->
+                dsBuilder.setValue(id, null, presentation)
+            }
+            dsBuilder.build()
         } catch (e: Exception) {
             null
         }
-    }
-
-    private fun buildDataset(
-        fields: DetectedFields,
-        presentationText: String,
-        usernameValue: String?,
-        passwordValue: String?
-    ): Dataset? {
-        val builder = Dataset.Builder()
-        var added = false
-
-        // Blank strings must never fill a field — a dataset value of "" would
-        // clear whatever the user already typed.
-        if (!usernameValue.isNullOrBlank()) {
-            fields.usernameFields.forEach { node ->
-                node.autofillId?.let {
-                    builder.setValue(
-                        it,
-                        AutofillValue.forText(usernameValue),
-                        datasetPresentation(presentationText)
-                    )
-                    added = true
-                }
-            }
-        }
-        passwordValue?.takeIf { it.isNotBlank() }?.let { pwd ->
-            fields.passwordFields.forEach { node ->
-                node.autofillId?.let {
-                    builder.setValue(
-                        it,
-                        AutofillValue.forText(pwd),
-                        datasetPresentation(presentationText)
-                    )
-                    added = true
-                }
-            }
-        }
-        // Dataset.Builder.build() throws IllegalStateException when no values
-        // were added — only offer a dataset that actually fills something.
-        return if (added) builder.build() else null
     }
 
     private fun datasetPresentation(label: String): RemoteViews =
@@ -399,74 +514,85 @@ class ElderAutofillService : AutofillService() {
             return
         }
 
-        var username: String? = null
-        var usernameScore = -1
-        var password: String? = null
         val targetPackage = structure.activityComponent?.packageName
             ?: applicationContext.packageName
-
-        // Banking passwords must never be auto-saved silently.
-        if (com.jombantu.app.accessibility.ElderAccessibilityService.isBankingPackage(targetPackage)) {
+        if (targetPackage == applicationContext.packageName ||
+            ElderAccessibilityService.isBankingPackage(targetPackage)
+        ) {
             callback.onSuccess()
             return
         }
 
-        val appLabel = appLabelFor(targetPackage)
-        // Mirror the fill-side keying so browser credentials are saved under
-        // web:<domain> and later found by the same lookup key.
-        val isBrowser = BROWSER_PACKAGE_MARKERS.any { targetPackage.contains(it, ignoreCase = true) }
-        var webDomain: String? = null
+        // Collect all filled credential nodes with their inherited per-node webDomain.
+        var username: String? = null
+        // Require positive username likelihood (> 0) so unrelated score-0 text
+        // inputs (search bars, notes, full-name fields) never become usernames.
+        var usernameScore = 0
+        var password: String? = null
+        var preferredNewPassword: String? = null
+        val credentialDomains = mutableListOf<String?>()
+        val windowDomains = mutableListOf<String>()
+
         for (i in 0 until structure.windowNodeCount) {
-            collectSavedValues(structure.getWindowNodeAt(i).rootViewNode) { node ->
-                if (webDomain == null) {
-                    node.webDomain?.takeIf { it.isNotBlank() }?.let { webDomain = it }
+            collectSavedValues(
+                node = structure.getWindowNodeAt(i).rootViewNode,
+                inheritedDomain = null
+            ) { node, effectiveDomain ->
+                if (!node.webDomain.isNullOrBlank()) {
+                    windowDomains.add(node.webDomain!!.trim())
                 }
-            }
-            if (webDomain != null) break
-        }
-        val resolvedDomain = webDomain
-        // Banking passwords entered on a bank's website inside Chrome/Edge
-        // must never be auto-saved, exactly like native banking apps.
-        if (resolvedDomain != null && isBankingDomain(resolvedDomain)) {
-            callback.onSuccess()
-            return
-        }
-        val saveKey = if (isBrowser && resolvedDomain != null) {
-            "web:${resolvedDomain.lowercase()}"
-        } else {
-            targetPackage
-        }
-        val saveLabel = if (isBrowser && resolvedDomain != null) resolvedDomain else appLabel
-
-        for (i in 0 until structure.windowNodeCount) {
-            collectSavedValues(structure.getWindowNodeAt(i).rootViewNode) { node ->
-                // Only real TEXT fields can hold credentials — skipping other
-                // types avoids reading toggles, sliders, dates, etc.
                 if (node.autofillType != View.AUTOFILL_TYPE_TEXT) return@collectSavedValues
                 val value = node.autofillValue?.textValue?.toString()
                 if (!value.isNullOrBlank()) {
-                    if (isPasswordNode(node)) password = value
-                    else {
-                        // Prefer nodes that actually look like the username
-                        // (hint/id) so "Full Name" doesn't win over an email
-                        // field; first-seen order breaks score ties.
+                    if (isPasswordNode(node)) {
+                        credentialDomains.add(effectiveDomain)
+                        if (node.autofillHints?.contains(HINT_NEW_PASSWORD) == true) {
+                            preferredNewPassword = value
+                        } else {
+                            password = value
+                        }
+                    } else {
                         val score = usernameLikelihood(node)
                         if (score > usernameScore) {
                             usernameScore = score
                             username = value
+                            credentialDomains.add(effectiveDomain)
                         }
                     }
                 }
             }
         }
 
-        val finalPassword = password
+        val resolvedDomain = if (credentialDomains.any { !it.isNullOrBlank() }) {
+            resolveSingleConsistentDomain(credentialDomains)
+        } else {
+            resolveSingleConsistentDomain(windowDomains)
+        }
+
+        if (resolvedDomain != null && ElderAccessibilityService.isBankingDomain(resolvedDomain)) {
+            callback.onSuccess()
+            return
+        }
+
+        val saveKey = resolveLookupKey(targetPackage, resolvedDomain)
+        if (saveKey == null) {
+            callback.onSuccess()
+            return
+        }
+
+        val finalPassword = preferredNewPassword ?: password
         if (finalPassword.isNullOrBlank()) {
             callback.onSuccess()
             return
         }
 
-        return try {
+        val saveLabel = if (isVerifiedBrowser(targetPackage) && resolvedDomain != null) {
+            resolvedDomain
+        } else {
+            appLabelFor(targetPackage)
+        }
+
+        try {
             val vault = KeystoreVaultRepository.get(applicationContext)
             vault.saveEntryFromAutofill(
                 appLabel = saveLabel,
@@ -482,12 +608,15 @@ class ElderAutofillService : AutofillService() {
 
     private fun collectSavedValues(
         node: AssistStructure.ViewNode?,
-        visit: (AssistStructure.ViewNode) -> Unit
+        inheritedDomain: String?,
+        visit: (AssistStructure.ViewNode, String?) -> Unit
     ) {
         node ?: return
-        visit(node)
+        val ownDomain = node.webDomain?.trim()?.takeIf { it.isNotBlank() }
+        val effectiveDomain = ownDomain ?: inheritedDomain
+        visit(node, effectiveDomain)
         for (i in 0 until node.childCount) {
-            collectSavedValues(node.getChildAt(i), visit)
+            collectSavedValues(node.getChildAt(i), effectiveDomain, visit)
         }
     }
 
@@ -510,17 +639,17 @@ class ElderAutofillService : AutofillService() {
             )) || looksLikePasswordById(node.idEntry)
     }
 
-    /**
-     * Heuristic username score: nodes whose autofill hints or id look like
-     * username/email/phone rank higher than a generic text field such as a
-     * "Full Name" input, so registration forms save the right username.
-     */
     private fun usernameLikelihood(node: AssistStructure.ViewNode): Int {
         val hints = node.autofillHints
         if (hints != null) {
             if (hints.contains(View.AUTOFILL_HINT_USERNAME) || hints.contains(HINT_NEW_USERNAME)) return 3
             if (hints.contains(View.AUTOFILL_HINT_EMAIL_ADDRESS)) return 2
             if (hints.contains(View.AUTOFILL_HINT_PHONE)) return 2
+        }
+        val klass = node.inputType and InputType.TYPE_MASK_CLASS
+        val variation = node.inputType and InputType.TYPE_MASK_VARIATION
+        if (klass == InputType.TYPE_CLASS_TEXT && variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS) {
+            return 2
         }
         val idEntry = node.idEntry?.lowercase() ?: return 0
         return when {

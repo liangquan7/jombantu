@@ -96,6 +96,10 @@ class FloatingOverlayService : Service() {
         val runningState: StateFlow<Boolean> = _runningState
 
         fun start(context: Context) {
+            // Android 12+ throws ForegroundServiceDidNotStartInTimeException /
+            // crashes when a foreground service is started without the overlay
+            // permission: never enqueue the start at all when it is missing.
+            if (!Settings.canDrawOverlays(context)) return
             val intent = Intent(context, FloatingOverlayService::class.java)
             intent.action = ACTION_START
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -201,11 +205,15 @@ class FloatingOverlayService : Service() {
         super.onCreate()
         // Overlay permission can be revoked while the service is being started:
         // adding overlay windows without it throws BadTokenException and crashes.
-        // Bail out cleanly without ever marking the service as running.
+        // Bail out cleanly WITHOUT ever marking the service as running — but
+        // still satisfy the foreground-service contract (startForeground within
+        // the ANR window) when the race happens after startForegroundService().
         if (!Settings.canDrawOverlays(this)) {
             _isRunning = false
             _runningState.value = false
             serviceInstance = null
+            createNotificationChannel()
+            startInForeground()
             stopSelf()
             return
         }
@@ -225,10 +233,14 @@ class FloatingOverlayService : Service() {
                 notifyLanguageChanged()
             }
         }
-        // Any scroll by the user makes on-screen translation badges stale.
+        // Any scroll by the user makes on-screen translation badges stale AND
+        // clears a stale guidance red box so it never floats over scrolled-away
+        // content.
         serviceScope.launch {
             ElderAccessibilityService.scrollEvents.drop(1).collect {
                 clearTranslationOverlay()
+                highlightView?.clearHighlight()
+                guidanceController.onUserScrolled()
             }
         }
         // Navigating to a new page (tap/window switch) also invalidates old
@@ -252,6 +264,7 @@ class FloatingOverlayService : Service() {
 
     override fun onDestroy() {
         topCardAnimator?.cancel()
+        voiceHelper.stopSpeaking()
         serviceScope.cancel()
         guidanceController.shutdown()
         screenTranslator.shutdown()
@@ -969,12 +982,26 @@ class FloatingOverlayService : Service() {
     }
 
     private fun statusBarHeightPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars())
+            if (insets.top > 0) return insets.top
+            return (24 * resources.displayMetrics.density).toInt()
+        }
+        @SuppressLint("InternalInsetResource", "DiscouragedApi")
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (resId > 0) resources.getDimensionPixelSize(resId)
         else (24 * resources.displayMetrics.density).toInt()
     }
 
     private fun navigationBarHeightPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars())
+            if (insets.bottom > 0) return insets.bottom
+            return 0
+        }
+        @SuppressLint("InternalInsetResource", "DiscouragedApi")
         val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
         return if (resId > 0) resources.getDimensionPixelSize(resId)
         else 0

@@ -212,6 +212,14 @@ class ElderAccessibilityService : AccessibilityService() {
     var currentShieldState: PrivacyShieldState = PrivacyShieldState.ACTIVE
         private set
 
+    /**
+     * Monotonic generation counter bumped on every REAL window/screen change
+     * (window switch, user tap, non-carousel user scroll). Async callers
+     * (guidance, translation) capture it before a network call and compare
+     * afterwards so results from a STALE screen are never rendered or spoken.
+     */
+    val windowGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -252,6 +260,7 @@ class ElderAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 lastInteractionEventAt = System.currentTimeMillis()
                 lastNavigationEventAt = lastInteractionEventAt
+                windowGeneration.incrementAndGet()
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 // Horizontal auto-scrolling ad carousels (Touch 'n Go / Shopee /
@@ -260,6 +269,7 @@ class ElderAccessibilityService : AccessibilityService() {
                 // scroll events, or disturb guidance.
                 if (!isAutoCarouselScroll(event)) {
                     lastInteractionEventAt = System.currentTimeMillis()
+                    windowGeneration.incrementAndGet()
                 }
             }
             else -> { /* TYPE_WINDOW_CONTENT_CHANGED etc. stay non-interactions */ }
@@ -327,16 +337,50 @@ class ElderAccessibilityService : AccessibilityService() {
 
     /**
      * Evaluates the Privacy Shield against the active window: banking package,
-     * focused password field, or a password-entry screen pauses all reading.
+     * browser banking page, focused password field, or a password-entry screen
+     * pauses all reading.
      */
     private fun refreshShieldState(pkg: String) {
-        val bankingBlocked = isBankingPackage(pkg) && !isBankingAssistAllowed(this)
+        val root = rootInActiveWindow
+        val bankingBlocked = isBankingWindow(root, pkg) && !isBankingAssistAllowed(this)
         val passwordFocused = findFocusedPasswordNode() != null
         currentShieldState = if (bankingBlocked || passwordFocused) {
             PrivacyShieldState.PAUSED
         } else {
             PrivacyShieldState.ACTIVE
         }
+    }
+
+    /**
+     * Unified banking-window detection covering BOTH native banking apps
+     * (package blocklist) and browser banking pages (banking domains in the
+     * visible UI tree — Maybank2u/CIMB/HLB open in Chrome are treated exactly
+     * like native banking apps).
+     */
+    private fun isBankingWindow(root: AccessibilityNodeInfo?, rootPkg: String): Boolean {
+        if (isBankingPackage(rootPkg)) return true
+        if (root != null && containsBankingDomain(root)) return true
+        return false
+    }
+
+    /** Shallow visible-node scan for banking-domain strings in the tree. */
+    private fun containsBankingDomain(root: AccessibilityNodeInfo): Boolean {
+        var scanned = 0
+        var matched = false
+        walkNodeTree(root) { node ->
+            if (scanned >= MAX_NODES || matched) return@walkNodeTree false
+            if (!node.isVisibleToUser) return@walkNodeTree true
+            scanned++
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            val lower = (text + desc).lowercase()
+            if (lower.isNotBlank() && isBankingDomain(lower)) {
+                matched = true
+                return@walkNodeTree false
+            }
+            true
+        }
+        return matched
     }
 
     private fun findFocusedPasswordNode(): AccessibilityNodeInfo? {
@@ -381,9 +425,11 @@ class ElderAccessibilityService : AccessibilityService() {
         if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return null
         if (isImePackage(rootPkg)) return null
 
-        // Banking windows are fully blocked unless the user explicitly opted in
-        // to the redacted financial-assist mode (still never screenshotted).
-        val isBanking = isBankingPackage(rootPkg)
+        // Banking windows — native apps AND browser banking pages (Chrome
+        // showing maybank2u.com etc.) — are fully blocked unless the user
+        // explicitly opted in to the redacted financial-assist mode (still
+        // never screenshotted).
+        val isBanking = isBankingWindow(root, rootPkg)
         if (isBanking && !isBankingAssistAllowed(this)) {
             currentShieldState = PrivacyShieldState.PAUSED
             return null
@@ -547,9 +593,12 @@ class ElderAccessibilityService : AccessibilityService() {
 
     /**
      * Strict live-window safety gate for screenshots: false when the live
-     * root is missing/unknown, belongs to us, is pure noise, is a banking app,
-     * or has a focused password field. Also pauses the shield when sensitive
-     * content is detected so all reading stops immediately.
+     * root is missing/unknown, belongs to us, is pure noise, is a banking
+     * window (native app OR browser banking page), or has a focused password
+     * field. ALL visible interactive windows are inspected (split-screen /
+     * picture-in-picture) so a banking window ANYWHERE on screen blocks the
+     * capture. Also pauses the shield when sensitive content is detected so
+     * all reading stops immediately.
      */
     private fun isCurrentWindowSafeToCapture(): Boolean {
         val root = rootInActiveWindow ?: return false
@@ -557,11 +606,11 @@ class ElderAccessibilityService : AccessibilityService() {
         if (rootPkg.isNullOrBlank()) return false
         if (rootPkg == packageName || rootPkg in NOISE_PACKAGES) return false
 
-        // HARD GUARDRAIL: screenshots are NEVER allowed inside banking/e-wallet
-        // apps, even when the user opted into redacted assist. When opted in,
-        // return false cleanly so the Vision fallback is skipped without
+        // HARD GUARDRAIL: screenshots are NEVER allowed on banking/e-wallet
+        // windows, even when the user opted into redacted assist. When opted
+        // in, return false cleanly so the Vision fallback is skipped without
         // falsely pausing the (redacted) UI-tree guidance.
-        if (isBankingPackage(rootPkg)) {
+        if (isBankingWindow(root, rootPkg)) {
             if (!isBankingAssistAllowed(this)) {
                 currentShieldState = PrivacyShieldState.PAUSED
             }
@@ -573,24 +622,63 @@ class ElderAccessibilityService : AccessibilityService() {
         }
         // Browser banking pages: Chrome/Samsung Internet/Edge show a bank
         // website inside a non-banking package, with no focused password field.
-        // A quick shallow scan of visible text/content descriptions for banking
-        // domains or sensitive screen text (Secure2u, PIN prompts) blocks the
-        // screenshot — a bank site open in a browser is NEVER captured.
-        if (containsBankingBrowserContent(root)) {
-            if (!isBankingAssistAllowed(this)) {
-                currentShieldState = PrivacyShieldState.PAUSED
-            }
+        // A quick shallow scan of visible text/content descriptions for
+        // sensitive screen text (Secure2u, PIN prompts) blocks the screenshot —
+        // a bank site open in a browser is NEVER captured.
+        if (containsSensitiveScreenText(root)) {
+            currentShieldState = PrivacyShieldState.PAUSED
             return false
+        }
+
+        // Multi-window hardening (split screen, freeform, PiP): if ANY visible
+        // application window is a banking window or has a focused password
+        // node, the screenshot would leak it — block the capture.
+        val windows = windows
+        if (windows != null && windows.isNotEmpty()) {
+            for (window in windows) {
+                val winRoot = window.root ?: continue
+                val winPkg = winRoot.packageName?.toString().orEmpty()
+                if (winPkg.isBlank() || winPkg == packageName || winPkg in NOISE_PACKAGES) continue
+                val winBounds = Rect().also { window.getBoundsInScreen(it) }
+                if (!winBounds.isEmpty) {
+                    if (isBankingWindow(winRoot, winPkg)) {
+                        if (!isBankingAssistAllowed(this)) {
+                            currentShieldState = PrivacyShieldState.PAUSED
+                        }
+                        return false
+                    }
+                    if (windowHasFocusedPasswordNode(window)) {
+                        currentShieldState = PrivacyShieldState.PAUSED
+                        return false
+                    }
+                }
+            }
         }
         return true
     }
 
+    /** True when [window]'s tree contains a visible focused password node. */
+    private fun windowHasFocusedPasswordNode(window: android.view.accessibility.AccessibilityWindowInfo): Boolean {
+        val root = window.root ?: return false
+        var found = false
+        walkNodeTree(root) { node ->
+            if (found) return@walkNodeTree false
+            if (!node.isVisibleToUser) return@walkNodeTree true
+            if (node.isPassword && node.isFocused) {
+                found = true
+                return@walkNodeTree false
+            }
+            true
+        }
+        return found
+    }
+
     /**
-     * Shallow visible-node scan (capped at 80 nodes) for banking-domain strings
-     * or sensitive screen text, so banking websites opened inside browsers are
+     * Shallow visible-node scan (capped at 80 nodes) for sensitive screen text
+     * (Secure2u, PIN prompts), so banking websites opened inside browsers are
      * treated exactly like native banking apps.
      */
-    private fun containsBankingBrowserContent(root: AccessibilityNodeInfo): Boolean {
+    private fun containsSensitiveScreenText(root: AccessibilityNodeInfo): Boolean {
         var scanned = 0
         var matched = false
         walkNodeTree(root) { node ->
@@ -600,9 +688,7 @@ class ElderAccessibilityService : AccessibilityService() {
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
             val lower = (text + desc).lowercase()
-            if (lower.isNotBlank() &&
-                (isBankingDomain(lower) || isSensitiveScreenText(lower))
-            ) {
+            if (lower.isNotBlank() && isSensitiveScreenText(lower)) {
                 matched = true
                 return@walkNodeTree false
             }
@@ -640,18 +726,34 @@ class ElderAccessibilityService : AccessibilityService() {
             // switched to a banking/password window during the 130ms gap.
             if (!isCurrentWindowSafeToCapture()) return null
 
+            // Collect privacy mask rects BEFORE the capture: every visible
+            // filled editable node (typed user input), every visible password
+            // field, and every TYPE_SYSTEM window (heads-up notifications)
+            // gets painted over in the bitmap so its content NEVER leaks into
+            // the fallback vision screenshot.
+            val sourceBounds = screenBounds()
+            val maskRects = collectPrivacyMaskRects(sourceBounds)
+
             val hardwareBuffer = takeScreenshotOnCallbackExecutor()
             if (hardwareBuffer != null) {
                 try {
-                    val bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, null)
-                    if (bitmap != null) {
-                        val softwareBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
-                        try {
-                            base64 = encodeJpegBase64(softwareBitmap)
-                        } finally {
-                            runCatching { softwareBitmap.recycle() }
+                    // Heavy bitmap copy/scaling/JPEG compression runs off the
+                    // main thread so the overlay restore is never janked.
+                    withContext(Dispatchers.Default) {
+                        val bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, null)
+                        if (bitmap != null) {
+                            val softwareBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+                            try {
+                                base64 = encodeJpegBase64(
+                                    softwareBitmap,
+                                    maskRects,
+                                    sourceBounds
+                                )
+                            } finally {
+                                runCatching { softwareBitmap.recycle() }
+                            }
+                            runCatching { bitmap.recycle() }
                         }
-                        runCatching { bitmap.recycle() }
                     }
                 } finally {
                     hardwareBuffer.close()
@@ -673,7 +775,48 @@ class ElderAccessibilityService : AccessibilityService() {
         return base64
     }
 
+    /**
+     * Screen-coordinate rects that must be painted over in the screenshot:
+     * visible filled editable nodes (typed input), visible password nodes,
+     * and visible TYPE_SYSTEM window bounds (e.g. heads-up notifications).
+     */
+    private fun collectPrivacyMaskRects(sourceBounds: Rect): List<Rect> {
+        val masks = mutableListOf<Rect>()
+        val root = rootInActiveWindow ?: return masks
+        walkNodeTree(root) { node ->
+            if (!node.isVisibleToUser) return@walkNodeTree true
+            val needsMask = (node.isEditable && !node.text.isNullOrBlank()) || node.isPassword
+            if (needsMask) {
+                val bounds = Rect().also { node.getBoundsInScreen(it) }
+                if (bounds.width() > MIN_NODE_SIZE && bounds.height() > MIN_NODE_SIZE &&
+                    Rect.intersects(bounds, sourceBounds)
+                ) {
+                    masks.add(bounds)
+                }
+            }
+            true
+        }
+        runCatching {
+            for (window in windows.orEmpty()) {
+                if (window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM) {
+                    val bounds = Rect()
+                    window.getBoundsInScreen(bounds)
+                    // Mask compact system windows (heads-up notifications, toasts)
+                    // without accidentally blanking the whole screen on a full-screen scrim.
+                    if (!bounds.isEmpty &&
+                        bounds.height() < (sourceBounds.height() * 0.45f) &&
+                        Rect.intersects(bounds, sourceBounds)
+                    ) {
+                        masks.add(bounds)
+                    }
+                }
+            }
+        }
+        return masks
+    }
+
     /** Runs AccessibilityService.takeScreenshot (API 30+) and awaits its callback. */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
     private suspend fun takeScreenshotOnCallbackExecutor(): HardwareBuffer? =
         suspendCancellableCoroutine { cont ->
             takeScreenshot(
@@ -681,17 +824,26 @@ class ElderAccessibilityService : AccessibilityService() {
                 callbackExecutor,
                 object : android.accessibilityservice.AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(screenshot: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
-                        cont.resume(screenshot.hardwareBuffer)
+                        val buf = screenshot.hardwareBuffer
+                        if (cont.isActive) {
+                            cont.resume(buf) { buf.close() }
+                        } else {
+                            buf.close()
+                        }
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        cont.resume(null)
+                        if (cont.isActive) cont.resume(null)
                     }
                 }
             )
         }
 
-    private fun encodeJpegBase64(source: Bitmap?): String? {
+    private fun encodeJpegBase64(
+        source: Bitmap?,
+        maskRects: List<Rect> = emptyList(),
+        sourceScreenBounds: Rect? = null
+    ): String? {
         if (source == null) return null
         val maxWidth = 720
         val bitmap = if (source.width > maxWidth) {
@@ -707,21 +859,41 @@ class ElderAccessibilityService : AccessibilityService() {
         // normalized Vision bounding-box y coordinates stay perfectly aligned
         // with real screen coordinates, while incoming bank TAC heads-up
         // notifications and status bar contents are fully hidden.
-        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-        val statusBarPx = if (resId > 0) {
-            resources.getDimensionPixelSize(resId)
+        val statusBarPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+                .currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
+            if (insets > 0) insets else (32 * resources.displayMetrics.density).toInt()
         } else {
             (32 * resources.displayMetrics.density).toInt()
         }
         val scaleFactor = bitmap.width.toFloat() / source.width.toFloat()
         val bandHeight = ((statusBarPx * scaleFactor).toInt() + 8)
             .coerceAtMost((bitmap.height * 0.07f).toInt())
+        val maskPaint = Paint().apply { color = Color.rgb(16, 16, 16) }
         if (bandHeight > 0 && bitmap.height > bandHeight) {
             val canvas = Canvas(bitmap)
             canvas.drawRect(
                 0f, 0f, bitmap.width.toFloat(), bandHeight.toFloat(),
-                Paint().apply { color = Color.rgb(16, 16, 16) }
+                maskPaint
             )
+        }
+        // Paint solid dark rectangles over filled inputs, password fields and
+        // system windows (heads-up notifications) so they never leak into the
+        // vision fallback. Rects are screen coordinates, scaled to the bitmap.
+        if (maskRects.isNotEmpty() && sourceScreenBounds != null) {
+            val canvas = Canvas(bitmap)
+            val sx = bitmap.width.toFloat() / sourceScreenBounds.width().coerceAtLeast(1)
+            val sy = bitmap.height.toFloat() / sourceScreenBounds.height().coerceAtLeast(1)
+            maskRects.forEach { rect ->
+                val left = (rect.left * sx).toInt().coerceIn(0, bitmap.width)
+                val top = (rect.top * sy).toInt().coerceIn(0, bitmap.height)
+                val right = (rect.right * sx).toInt().coerceIn(0, bitmap.width)
+                val bottom = (rect.bottom * sy).toInt().coerceIn(0, bitmap.height)
+                if (right > left && bottom > top) {
+                    canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), maskPaint)
+                }
+            }
         }
         val bytes = ByteArrayOutputStream().use { stream ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 60, stream)

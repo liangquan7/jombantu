@@ -15,10 +15,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import com.jombantu.app.api.IlmuApiClient
+import com.jombantu.app.api.PrivacyConsentRequiredException
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.LanguageManager
+
+/** Outcome of stopping a voice recording and transcribing via ILMU ASR. */
+sealed class TranscribeResult {
+    data class Success(val text: String) : TranscribeResult()
+    object Empty : TranscribeResult()
+    object ConsentRequired : TranscribeResult()
+    object NetworkError : TranscribeResult()
+}
 
 /**
  * Records voice to a cache .m4a (MediaRecorder AAC) and transcribes it via ilmu-asr-v4.2.
@@ -73,6 +84,42 @@ class VoiceHelper private constructor(private val context: Context) {
             val hasCjk = normalized.any { it.code in 0x4E00..0x9FFF }
             return if (hasCjk) normalized.length < 2 else normalized.length < 4
         }
+
+        /**
+         * Splits long text into sentence-boundary chunks of at most [maxChars]
+         * so ILMU TTS (600-char proxy cap) never truncates long guidance or
+         * explanations mid-sentence.
+         */
+        fun splitIntoTtsChunks(text: String, maxChars: Int = 550): List<String> {
+            val cleaned = text.trim()
+            if (cleaned.isEmpty()) return emptyList()
+            if (cleaned.length <= maxChars) return listOf(cleaned)
+            val result = mutableListOf<String>()
+            var start = 0
+            while (start < cleaned.length) {
+                val end = (start + maxChars).coerceAtMost(cleaned.length)
+                if (end == cleaned.length) {
+                    val tail = cleaned.substring(start).trim()
+                    if (tail.isNotEmpty()) result.add(tail)
+                    break
+                }
+                val window = cleaned.substring(start, end)
+                val boundary = listOf('。', '！', '？', '\n', '.', '!', '?')
+                    .map { window.lastIndexOf(it) }
+                    .filter { it >= maxChars / 3 }
+                    .maxOrNull()
+                val splitAt = if (boundary != null) {
+                    start + boundary + 1
+                } else {
+                    val spaceIdx = window.lastIndexOf(' ')
+                    if (spaceIdx >= maxChars / 2) start + spaceIdx + 1 else end
+                }
+                val chunk = cleaned.substring(start, splitAt).trim()
+                if (chunk.isNotEmpty()) result.add(chunk)
+                start = splitAt
+            }
+            return result
+        }
     }
 
     interface SpeechListener {
@@ -122,10 +169,15 @@ class VoiceHelper private constructor(private val context: Context) {
             if (status == TextToSpeech.SUCCESS) {
                 ttsReady.set(true)
                 applyTtsLanguage()
-                pendingSpeakJob?.let { job ->
-                    pendingSpeakJob = null
+                val job = pendingSpeakJob
+                pendingSpeakJob = null
+                if (job != null) {
                     mainHandler.post(job)
                 }
+            } else {
+                ttsReady.set(false)
+                pendingSpeakJob = null
+                notifyListener { onSpeechFailed() }
             }
         }
     }
@@ -260,9 +312,13 @@ class VoiceHelper private constructor(private val context: Context) {
         }
     }
 
-    /** Stops the recording and transcribes it with ilmu-asr-v4.2. Returns spoken text or null. */
-    suspend fun stopRecordingAndTranscribe(): String? {
-        if (!isRecording.get()) return null
+    /**
+     * Stops the recording and transcribes via ilmu-asr-v4.2, preserving the
+     * distinction between silence, revoked consent, and network errors so the
+     * UI never blames a network outage on "no voice detected".
+     */
+    suspend fun stopRecordingAndTranscribeDetailed(): TranscribeResult {
+        if (!isRecording.get()) return TranscribeResult.Empty
         val file = recordingFile
         isRecording.set(false)
         try {
@@ -277,22 +333,31 @@ class VoiceHelper private constructor(private val context: Context) {
                 recordingFile?.delete()
                 recordingFile = null
             }
-            return null
+            return TranscribeResult.Empty
         }
         return try {
             withContext(Dispatchers.IO) {
                 val text = apiClient.transcribeAudio(file).trim()
-                if (text.isEmpty()) null else text
+                if (text.isEmpty()) TranscribeResult.Empty else TranscribeResult.Success(text)
             }
+        } catch (e: PrivacyConsentRequiredException) {
+            TranscribeResult.ConsentRequired
         } catch (e: Exception) {
             android.util.Log.e("JomBantuVoice", "transcribeAudio failed", e)
-            null
+            TranscribeResult.NetworkError
         } finally {
             file.delete()
             // Never clobber a NEWER recording started while transcription ran.
             if (recordingFile == file) recordingFile = null
         }
     }
+
+    /** Stops the recording and transcribes it with ilmu-asr-v4.2. Returns spoken text or null. */
+    suspend fun stopRecordingAndTranscribe(): String? =
+        when (val res = stopRecordingAndTranscribeDetailed()) {
+            is TranscribeResult.Success -> res.text
+            else -> null
+        }
 
     fun cancelRecording() {
         if (!isRecording.get()) return
@@ -307,93 +372,188 @@ class VoiceHelper private constructor(private val context: Context) {
         recordingFile = null
     }
 
-    /** Speaks via ILMU TTS; on any failure falls back instantly to Android offline TTS. */
+    /** Speaks via ILMU TTS (sentence-chunked); falls back to offline Android TTS on failure or revoked consent. */
     suspend fun speak(text: String, language: AppLanguage) {
         if (text.isBlank()) return
         stopSpeaking()
         val myGeneration = speakGeneration.incrementAndGet()
-        try {
-            val cached = withContext(Dispatchers.IO) { cachedTtsFile(language, text) }
-            val audio: ByteArray
-            if (cached != null && cached.length() > 0) {
-                audio = withContext(Dispatchers.IO) { cached.readBytes() }
-            } else {
-                audio = withContext(Dispatchers.IO) {
-                    apiClient.synthesizeSpeech(text)
+
+        // When cloud consent is revoked, skip ILMU TTS completely and strictly
+        // prefer offline Android TTS voices so nothing leaves the device.
+        if (!IlmuApiClient.isPrivacyConsentAccepted(context)) {
+            speakWithAndroidTts(
+                text = text,
+                language = language,
+                requireOffline = true,
+                failClosedSecret = false,
+                expectedGeneration = myGeneration
+            )
+            return
+        }
+
+        val chunks = splitIntoTtsChunks(text, maxChars = 550)
+        if (chunks.isEmpty()) return
+
+        for (index in chunks.indices) {
+            if (myGeneration != speakGeneration.get()) return
+            val chunk = chunks[index]
+            try {
+                val cached = withContext(Dispatchers.IO) { cachedTtsFile(language, chunk) }
+                val audio: ByteArray
+                if (cached != null && cached.length() > 0) {
+                    audio = withContext(Dispatchers.IO) { cached.readBytes() }
+                } else {
+                    audio = withContext(Dispatchers.IO) {
+                        apiClient.synthesizeSpeech(chunk)
+                    }
+                    if (myGeneration != speakGeneration.get()) return
+                    if (chunk.length <= TTS_CACHE_MAX_PHRASE_LEN) {
+                        storeTtsCache(language, chunk, audio)
+                    }
                 }
                 if (myGeneration != speakGeneration.get()) return
-                if (text.length <= TTS_CACHE_MAX_PHRASE_LEN) {
-                    storeTtsCache(language, text, audio)
+                val playedOk = playIlmuAudioAwait(
+                    audio = audio,
+                    myGeneration = myGeneration,
+                    isFirst = index == 0,
+                    isLast = index == chunks.lastIndex
+                )
+                if (!playedOk) {
+                    if (myGeneration != speakGeneration.get()) return
+                    val remaining = chunks.drop(index).joinToString(" ")
+                    speakWithAndroidTts(
+                        text = remaining,
+                        language = language,
+                        requireOffline = false,
+                        failClosedSecret = false,
+                        expectedGeneration = myGeneration
+                    )
+                    return
                 }
+            } catch (e: Exception) {
+                if (myGeneration != speakGeneration.get()) return
+                val remaining = chunks.drop(index).joinToString(" ")
+                val consentRevoked = e is PrivacyConsentRequiredException ||
+                    !IlmuApiClient.isPrivacyConsentAccepted(context)
+                speakWithAndroidTts(
+                    text = remaining,
+                    language = language,
+                    requireOffline = consentRevoked,
+                    failClosedSecret = false,
+                    expectedGeneration = myGeneration
+                )
+                return
             }
-            if (myGeneration != speakGeneration.get()) return
-            playIlmuAudio(audio, text, language)
-        } catch (e: Exception) {
-            if (myGeneration != speakGeneration.get()) return
-            speakWithAndroidTts(text, language)
         }
     }
 
     /**
      * Speaks via the offline Android TTS only — zero network/ILMU API calls,
-     * used for secrets like spelled-out vault passwords.
+     * used for secrets like spelled-out vault passwords (fails closed if no
+     * verified offline voice pack is available).
      */
     fun speakLocalOnly(text: String, language: AppLanguage) {
         if (text.isBlank()) return
         stopSpeaking()
-        speakWithAndroidTts(text, language, requireOffline = true)
+        val myGeneration = speakGeneration.incrementAndGet()
+        speakWithAndroidTts(
+            text = text,
+            language = language,
+            requireOffline = true,
+            failClosedSecret = true,
+            expectedGeneration = myGeneration
+        )
     }
 
-    private suspend fun playIlmuAudio(audio: ByteArray, fallbackText: String, language: AppLanguage) {
+    /**
+     * Plays a single ILMU MP3 audio chunk and suspends until playback finishes
+     * or is cancelled by a newer [speakGeneration]. Returns false on player
+     * error so the caller can fall back cleanly to Android TTS.
+     */
+    private suspend fun playIlmuAudioAwait(
+        audio: ByteArray,
+        myGeneration: Long,
+        isFirst: Boolean,
+        isLast: Boolean
+    ): Boolean {
         val file = File.createTempFile("speech_", ".mp3", context.cacheDir)
         currentTempAudioFile = file
-        val gen = speakGeneration.get()
         try {
             withContext(Dispatchers.IO) { file.writeBytes(audio) }
-            if (gen != speakGeneration.get()) {
+            if (myGeneration != speakGeneration.get()) {
                 file.delete()
-                return
+                return true
             }
-            withContext(Dispatchers.Main) {
-                if (gen != speakGeneration.get()) return@withContext
-                val newPlayer = MediaPlayer()
-                player = newPlayer
-                newPlayer.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                newPlayer.setDataSource(file.absolutePath)
-                newPlayer.setOnPreparedListener {
-                    notifyListener { onSpeechStarted() }
-                    it.start()
-                }
-                newPlayer.setOnCompletionListener {
-                    it.release()
-                    if (player === newPlayer) player = null
-                    if (currentTempAudioFile === file) currentTempAudioFile = null
+            return withContext(Dispatchers.Main) {
+                if (myGeneration != speakGeneration.get()) {
                     file.delete()
-                    notifyListener { onSpeechFinished() }
+                    return@withContext true
                 }
-                newPlayer.setOnErrorListener { mp, _, _ ->
-                    mp.release()
-                    if (player === newPlayer) player = null
-                    if (currentTempAudioFile === file) currentTempAudioFile = null
-                    file.delete()
-                    // Fail over to offline TTS WITHOUT reporting failure —
-                    // the utterance still gets spoken, just via the fallback.
-                    speakWithAndroidTts(fallbackText, language)
-                    true
+                suspendCancellableCoroutine { cont ->
+                    val newPlayer = MediaPlayer()
+                    player = newPlayer
+                    cont.invokeOnCancellation {
+                        runCatching {
+                            if (newPlayer.isPlaying) newPlayer.stop()
+                            newPlayer.release()
+                        }
+                        if (player === newPlayer) player = null
+                        if (currentTempAudioFile === file) currentTempAudioFile = null
+                        runCatching { file.delete() }
+                    }
+                    try {
+                        newPlayer.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        newPlayer.setDataSource(file.absolutePath)
+                        newPlayer.setOnPreparedListener { mp ->
+                            if (myGeneration != speakGeneration.get() || !cont.isActive) {
+                                runCatching { mp.release() }
+                                if (player === newPlayer) player = null
+                                runCatching { file.delete() }
+                                if (cont.isActive) cont.resume(true)
+                                return@setOnPreparedListener
+                            }
+                            if (isFirst) notifyListener { onSpeechStarted() }
+                            mp.start()
+                        }
+                        newPlayer.setOnCompletionListener { mp ->
+                            runCatching { mp.release() }
+                            if (player === newPlayer) player = null
+                            if (currentTempAudioFile === file) currentTempAudioFile = null
+                            runCatching { file.delete() }
+                            if (isLast && myGeneration == speakGeneration.get()) {
+                                notifyListener { onSpeechFinished() }
+                            }
+                            if (cont.isActive) cont.resume(true)
+                        }
+                        newPlayer.setOnErrorListener { mp, _, _ ->
+                            runCatching { mp.release() }
+                            if (player === newPlayer) player = null
+                            if (currentTempAudioFile === file) currentTempAudioFile = null
+                            runCatching { file.delete() }
+                            if (cont.isActive) cont.resume(false)
+                            true
+                        }
+                        newPlayer.prepareAsync()
+                    } catch (e: Exception) {
+                        runCatching { newPlayer.release() }
+                        if (player === newPlayer) player = null
+                        if (currentTempAudioFile === file) currentTempAudioFile = null
+                        runCatching { file.delete() }
+                        if (cont.isActive) cont.resume(false)
+                    }
                 }
-                newPlayer.prepareAsync()
             }
         } catch (e: Exception) {
             runCatching { player?.release() }
             player = null
             if (currentTempAudioFile === file) currentTempAudioFile = null
-            file.delete()
-            speakWithAndroidTts(fallbackText, language)
+            runCatching { file.delete() }
+            return false
         }
     }
 
@@ -441,23 +601,42 @@ class VoiceHelper private constructor(private val context: Context) {
         }
     }
 
-    private fun speakWithAndroidTts(text: String, language: AppLanguage, requireOffline: Boolean = false) {
+    private fun speakWithAndroidTts(
+        text: String,
+        language: AppLanguage,
+        requireOffline: Boolean = false,
+        failClosedSecret: Boolean = requireOffline,
+        expectedGeneration: Long = speakGeneration.get()
+    ) {
+        if (expectedGeneration != speakGeneration.get()) return
         if (!ttsReady.get()) {
-            pendingSpeakJob = { speakWithAndroidTts(text, language, requireOffline) }
+            pendingSpeakJob = {
+                if (expectedGeneration == speakGeneration.get()) {
+                    speakWithAndroidTts(
+                        text = text,
+                        language = language,
+                        requireOffline = requireOffline,
+                        failClosedSecret = failClosedSecret,
+                        expectedGeneration = expectedGeneration
+                    )
+                }
+            }
             return
         }
         applyTtsLanguage()
         if (requireOffline) {
             if (!applyPreferredAndroidTtsVoice(requireOffline = true)) {
-                // Fail closed: never route a spoken secret through a voice that
-                // may require a network connection.
+                // Fail closed: never route a secret OR consent-revoked speech
+                // through a network-backed TTS voice.
                 notifyListener { onSpeechFailed() }
-                mainHandler.post {
-                    android.widget.Toast.makeText(
-                        context,
-                        "Offline voice pack required to read passwords aloud / 需要离线语音包才能朗读密码",
-                        android.widget.Toast.LENGTH_LONG
-                    ).show()
+                if (failClosedSecret) {
+                    mainHandler.post {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Offline voice pack required to read passwords aloud / 需要离线语音包才能朗读密码",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
                 return
             }
@@ -484,6 +663,8 @@ class VoiceHelper private constructor(private val context: Context) {
 
     fun stopSpeaking() {
         speakGeneration.incrementAndGet()
+        // Clear any queued pre-init utterance so delayed TTS init never speaks cancelled text.
+        pendingSpeakJob = null
         try {
             player?.let { p ->
                 if (p.isPlaying) p.stop()

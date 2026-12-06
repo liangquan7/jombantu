@@ -47,6 +47,9 @@ class GuidanceController(
 
         /** Cap on the total debounce wait from the first pending event. */
         private const val MAX_DEBOUNCE_WAIT_MS = 3_000L
+
+        /** Abandoned guidance sessions auto-stop after this idle period. */
+        private const val SESSION_IDLE_TIMEOUT_MS = 180_000L
     }
 
     interface OverlayBridge {
@@ -86,6 +89,20 @@ class GuidanceController(
     @Volatile private var lastSpokenInstruction: String? = null
     @Volatile private var lastGuidedPackage: String? = null
     @Volatile private var lastTargetNodeId: Int? = null
+
+    /**
+     * Signature of the last guided target: package + screen signature + target
+     * text + quantized rect. Matching on this (rather than the transient node
+     * id alone) keeps dynamic-screen refresh silent while still letting a NEW
+     * step on a DIFFERENT screen with the same node id speak fresh.
+     */
+    @Volatile private var lastTargetSignature: String? = null
+    @Volatile private var lastTargetScreenSignature: String? = null
+
+    /** Cross-app session drift guard: the app this guidance session belongs to. */
+    @Volatile private var sessionTargetPackage: String? = null
+    @Volatile private var sessionLastActivityAt: Long = 0L
+
     private var loopJob: Job? = null
     private var voiceCaptureJob: Job? = null
     private var activePlanJob: Job? = null
@@ -119,6 +136,10 @@ class GuidanceController(
                 lastSpokenInstruction = null
                 lastGuidedPackage = null
                 lastTargetNodeId = null
+                lastTargetSignature = null
+                lastTargetScreenSignature = null
+                sessionTargetPackage = null
+                sessionLastActivityAt = System.currentTimeMillis()
                 visionFailed = false
                 privacyPauseAnnounced = false
                 activePlanJob?.cancel()
@@ -237,12 +258,30 @@ class GuidanceController(
             }
             overlay.updateBubbleState(BubbleVisualState.THINKING)
             overlay.showBanner(BannerKind.INSTRUCTION, "⏳ ${strings.assistantThinking}", isLoading = true)
-            val spoken = voiceHelper.stopRecordingAndTranscribe()
-            if (spoken.isNullOrBlank()) {
-                overlay.updateBubbleState(BubbleVisualState.IDLE)
-                overlay.showBanner(BannerKind.INSTRUCTION, strings.guidanceVoiceNotHeard)
-                speak(strings.guidanceVoiceNotHeard)
-                return@launch
+            val transcribeResult = voiceHelper.stopRecordingAndTranscribeDetailed()
+            val spoken = when (transcribeResult) {
+                is com.jombantu.app.voice.TranscribeResult.Success -> transcribeResult.text
+                is com.jombantu.app.voice.TranscribeResult.ConsentRequired -> {
+                    showConsentRevokedNotice()
+                    return@launch
+                }
+                is com.jombantu.app.voice.TranscribeResult.NetworkError -> {
+                    overlay.updateBubbleState(BubbleVisualState.IDLE)
+                    val netErr = when (LanguageManager.language.value) {
+                        AppLanguage.ZH -> "语音识别暂时连接不上网络，请检查网络后再试。"
+                        AppLanguage.BM -> "Perkhidmatan suara tidak dapat disambungkan — semak sambungan internet anda."
+                        AppLanguage.EN -> "Voice recognition could not connect right now — please check your internet."
+                    }
+                    overlay.showBanner(BannerKind.INSTRUCTION, netErr, isLoading = false)
+                    speak(netErr)
+                    return@launch
+                }
+                is com.jombantu.app.voice.TranscribeResult.Empty -> {
+                    overlay.updateBubbleState(BubbleVisualState.IDLE)
+                    overlay.showBanner(BannerKind.INSTRUCTION, strings.guidanceVoiceNotHeard)
+                    speak(strings.guidanceVoiceNotHeard)
+                    return@launch
+                }
             }
             if (VoiceHelper.isLikelySilenceOrIncomplete(spoken)) {
                 // ASR hallucination / bare greeting: never launch a bogus session.
@@ -286,6 +325,8 @@ class GuidanceController(
                 lastSpokenInstruction = null
                 lastGuidedPackage = null
                 lastTargetNodeId = null
+                lastTargetSignature = null
+                lastTargetScreenSignature = null
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -329,6 +370,8 @@ class GuidanceController(
 
             try {
                 val language = LanguageManager.language.value
+                val snapGen = service.windowGeneration.get()
+                val snapPkg = snapshot.packageName
                 val meaningful = snapshot.nodes.count { it.visibleText.isNotBlank() }
                 val (explanation, scamWarning) = if (meaningful >= 2) {
                     apiClient.explainScreen(snapshot.nodes, language)
@@ -342,6 +385,8 @@ class GuidanceController(
                 }
 
                 if (myToken != sessionToken.get()) return@launch
+                // Stale-window guard: never explain a screen the user already left.
+                if (!isResultStillValid(myToken, snapPkg, snapGen, language, service)) return@launch
                 if (scamWarning != null) {
                     val warnText = "${strings.scamWarningTitle} $scamWarning"
                     overlay.showBanner(BannerKind.SCAM, warnText)
@@ -403,6 +448,8 @@ class GuidanceController(
                 lastSpokenInstruction = null
                 lastGuidedPackage = null
                 lastTargetNodeId = null
+                lastTargetSignature = null
+                lastTargetScreenSignature = null
                 loopJob?.cancel()
                 loopJob = null
                 activePlanJob?.cancel()
@@ -432,12 +479,65 @@ class GuidanceController(
     // ------------------------------------------------------------------
 
     /**
+     * True for launcher/home/recents and other transient system packages: a
+     * session started on the launcher waits for the first real app, and these
+     * packages never count as "the user switched to an unrelated app".
+     */
+    private fun isLauncherOrSystemTransient(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower.contains("launcher") ||
+            lower.contains("home") && !lower.contains("whatsapp") ||
+            lower.contains("recents") ||
+            lower.contains("permissioncontroller") ||
+            lower.contains("documentsui") ||
+            lower.contains("packageinstaller") ||
+            lower.contains("chooser") ||
+            lower == "com.android.systemui" ||
+            lower.contains("com.android.settings.intents") ||
+            lower.contains("media") && lower.endsWith(".photos") ||
+            lower.contains("camera") && lower.contains("com.android.")
+    }
+
+    /**
+     * Guard for ALL async results: after a suspending API/vision call, the
+     * session token, live shield state, foreground package, window generation
+     * and app language must ALL still match the pre-call snapshot — otherwise
+     * the result belongs to a stale screen and must never be drawn or spoken.
+     */
+    private fun isResultStillValid(
+        myToken: Long,
+        snapPkg: String,
+        snapGen: Long,
+        snapLang: AppLanguage,
+        service: ElderAccessibilityService
+    ): Boolean {
+        if (myToken != sessionToken.get()) return false
+        service.refreshShieldStateLive()
+        if (service.currentShieldState == PrivacyShieldState.PAUSED) return false
+        if (service.currentForegroundPackage() != snapPkg) return false
+        if (service.windowGeneration.get() != snapGen) return false
+        if (LanguageManager.language.value != snapLang) return false
+        return true
+    }
+
+    /**
+     * Clears the stale highlight box when the user scrolls vertically so the
+     * red box never floats over scrolled-away content.
+     */
+    fun onUserScrolled() {
+        overlay.clearHighlight()
+        lastHighlightRect = null
+        lastHighlightLabel = null
+    }
+
+    /**
      * Watches accessibility window events (user taps / screen changes). After
      * the [DEBOUNCE_MS] debounce window with a NEW screen signature, the next
      * guidance step is planned. Stale red boxes are cleared immediately after
      * a REAL navigation event (window switch or user tap) only — never on the
      * noisy lastWindowEventAt churn fired every few seconds by ad carousels,
-     * clocks and animations.
+     * clocks and animations. Abandoned sessions (no interaction for
+     * [SESSION_IDLE_TIMEOUT_MS]) stop cleanly.
      */
     private fun beginEventLoop() {
         loopJob?.cancel()
@@ -452,6 +552,7 @@ class GuidanceController(
                 val eventAt = service.lastWindowEventAt
                 if (eventAt > lastSeenEventAt) {
                     lastSeenEventAt = eventAt
+                    sessionLastActivityAt = System.currentTimeMillis()
                     // Clear the stale red box ONLY after a real navigation
                     // event (window switch or user tap). TYPE_WINDOW_CONTENT_CHANGED
                     // and carousel scrolls never land here.
@@ -467,6 +568,10 @@ class GuidanceController(
                         pumpOnce(force = false)
                     }
                 } else {
+                    if (System.currentTimeMillis() - sessionLastActivityAt >= SESSION_IDLE_TIMEOUT_MS) {
+                        pauseSessionForAppSwitch(idleTimeout = true)
+                        break
+                    }
                     delay(EVENT_POLL_MS)
                 }
             }
@@ -564,6 +669,41 @@ class GuidanceController(
         }
         // Returned to a non-banking/non-password screen: allow future privacy alerts if re-entered.
         privacyPauseAnnounced = false
+
+        // Cross-app session drift guard: latch the first real (non-launcher,
+        // non-transient) app as the session's target. Once latched, switching
+        // to a DIFFERENT real app never silently reads that app — the session
+        // pauses with a friendly notice instead.
+        if (sessionTargetPackage == null && !isLauncherOrSystemTransient(snapshot.packageName)) {
+            sessionTargetPackage = snapshot.packageName
+        }
+        if (sessionTargetPackage != null && snapshot.packageName != sessionTargetPackage &&
+            !isLauncherOrSystemTransient(snapshot.packageName)
+        ) {
+            pauseSessionForAppSwitch(idleTimeout = false)
+            return
+        }
+
+        // Offline-first scam detection BEFORE any cloud call: works 100%
+        // offline, never blocked by a network outage, and clears any stale
+        // highlight so the warning banner is the single focus.
+        val language: AppLanguage = LanguageManager.language.value
+        val localScam = IlmuApiClient.detectLocalScamPatterns(
+            snapshot.nodes.map { it.visibleText },
+            language
+        )
+        if (localScam != null) {
+            overlay.clearHighlight()
+            lastHighlightRect = null
+            lastHighlightLabel = null
+            lastScreenSignature = null
+            overlay.updateBubbleState(BubbleVisualState.IDLE)
+            val warning = "${currentStrings().scamWarningTitle} $localScam"
+            overlay.showBanner(BannerKind.SCAM, warning, isLoading = false)
+            speak(warning)
+            return
+        }
+
         overlay.updateBubbleState(BubbleVisualState.THINKING)
 
         if (stepCount >= MAX_STEPS) {
@@ -574,9 +714,14 @@ class GuidanceController(
         if (!force && snapshot.screenSignature == lastScreenSignature) {
             // Identical screen: keep showing the cached highlight box so a
             // cleared (or partially covered) box never leaves a blank screen.
+            // The bubble must also leave THINKING so a cache hit never strands
+            // it in the loading state forever.
             lastHighlightRect?.let { rect ->
                 overlay.showHighlight(rect, lastHighlightLabel ?: "")
             }
+            overlay.updateBubbleState(
+                if (lastHighlightRect != null) BubbleVisualState.GUIDING else BubbleVisualState.IDLE
+            )
             return
         }
         lastScreenSignature = snapshot.screenSignature
@@ -584,8 +729,12 @@ class GuidanceController(
         // or momentary Vision error never disables Vision for the whole goal.
         visionFailed = false
 
-        val language: AppLanguage = LanguageManager.language.value
         val meaningfulLabels = snapshot.nodes.count { it.visibleText.isNotBlank() }
+
+        // Snapshot pre-call context: results are only usable when the window,
+        // language and session are all unchanged after the network returns.
+        val snapGen = service.windowGeneration.get()
+        val snapPkg = snapshot.packageName
 
         try {
             var result: GuidanceStepResult? = null
@@ -596,8 +745,13 @@ class GuidanceController(
                     userGoal = goal,
                     previousSteps = completedSteps.toList(),
                     nodes = snapshot.nodes,
-                    language = language
+                    language = language,
+                    bankingAssistAllowed = ElderAccessibilityService.isBankingAssistAllowed(appContext)
                 )
+            }
+
+            if (result != null && !isResultStillValid(myToken, snapPkg, snapGen, language, service)) {
+                return
             }
 
             if (!visionFailed && (result?.status == GuidanceStatus.NEED_VISION ||
@@ -605,6 +759,9 @@ class GuidanceController(
             ) {
                 usedVision = true
                 result = planWithVision(goal, language, service)
+                if (result != null && !isResultStillValid(myToken, snapPkg, snapGen, language, service)) {
+                    return
+                }
             }
 
             if (myToken != sessionToken.get()) return
@@ -672,8 +829,13 @@ class GuidanceController(
             return
         }
 
-        // Scam alerts take precedence over the normal step rendering.
+        // Scam alerts take precedence over the normal step rendering: any
+        // stale highlight box must be cleared so the warning is the focus.
         if (result.status == GuidanceStatus.SCAM_ALERT || result.scamWarning != null) {
+            overlay.clearHighlight()
+            lastHighlightRect = null
+            lastHighlightLabel = null
+            lastScreenSignature = null
             val warning = "${strings.scamWarningTitle} ${result.scamWarning ?: ""}".trim()
             overlay.updateBubbleState(BubbleVisualState.IDLE)
             overlay.showBanner(BannerKind.SCAM, warning, isLoading = false)
@@ -741,8 +903,35 @@ class GuidanceController(
             // pinpoint the real tappable element before giving up on the box.
             val service = ElderAccessibilityService.instance
             if (service != null) {
-                val visionResult = planWithVision(goal, LanguageManager.language.value, service)
+                val snapLang = LanguageManager.language.value
+                val snapPkg = snapshot.packageName
+                val snapGen = service.windowGeneration.get()
+                val visionResult = planWithVision(goal, snapLang, service)
                 if (myToken != sessionToken.get()) return
+                // Stale-window guard BEFORE drawing anything from the vision call.
+                if (!isResultStillValid(myToken, snapPkg, snapGen, snapLang, service)) return
+                // SCAM_ALERT / privacy pause from the vision fallback must be
+                // honored BEFORE any box is drawn, exactly like the primary path.
+                if (visionResult != null &&
+                    (visionResult.status == GuidanceStatus.SCAM_ALERT || visionResult.scamWarning != null)
+                ) {
+                    overlay.clearHighlight()
+                    lastHighlightRect = null
+                    lastHighlightLabel = null
+                    lastScreenSignature = null
+                    val warning = "${strings.scamWarningTitle} ${visionResult.scamWarning ?: ""}".trim()
+                    overlay.updateBubbleState(BubbleVisualState.IDLE)
+                    overlay.showBanner(BannerKind.SCAM, warning, isLoading = false)
+                    speak(warning)
+                    return
+                }
+                if (visionResult != null && visionResult.status == GuidanceStatus.PRIVACY_PAUSED) {
+                    overlay.clearHighlight()
+                    overlay.updateBubbleState(BubbleVisualState.IDLE)
+                    overlay.showBanner(BannerKind.PRIVACY, strings.privacyPaused, isLoading = false)
+                    speak(strings.privacyPaused)
+                    return
+                }
                 if (visionResult != null && visionResult.normalizedBox != null) {
                     targetRect = normalizedToRect(visionResult.normalizedBox!!, screenW, screenH)
                     overlay.showHighlight(targetRect, visionResult.shortLabel.ifBlank { result.shortLabel })
@@ -761,6 +950,9 @@ class GuidanceController(
                         lastSpokenInstruction = visionResult.spokenInstruction
                         lastGuidedPackage = snapshot.packageName
                         lastTargetNodeId = null
+                        lastTargetSignature = "${snapshot.packageName}|${snapshot.screenSignature}|" +
+                            "${quantizeRect(targetRect!!)}|-1"
+                        lastTargetScreenSignature = snapshot.screenSignature
                         speak(visionResult.spokenInstruction)
                         return
                     }
@@ -789,7 +981,17 @@ class GuidanceController(
         // when this is the SAME step we already guided, silently refresh the
         // highlight box and return WITHOUT re-speaking or counting a step —
         // the speech loop must never repeat on churn-refreshed screens.
-        if (!force && isSameStepAsLast(snapshot.packageName, result.targetNodeId, instruction)) {
+        val targetSignature = "${snapshot.packageName}|${snapshot.screenSignature}|" +
+            "${targetRect?.let { quantizeRect(it) } ?: "no-box"}|" +
+            "${result.targetNodeId ?: -1}"
+        if (!force && isSameStepAsLast(
+                snapshot.packageName,
+                snapshot.screenSignature,
+                result.targetNodeId,
+                targetSignature,
+                instruction
+            )
+        ) {
             if (targetRect != null && !targetRect.isEmpty) {
                 overlay.updateBubbleState(BubbleVisualState.GUIDING)
                 overlay.showHighlight(targetRect, result.shortLabel)
@@ -830,19 +1032,34 @@ class GuidanceController(
         lastSpokenInstruction = instruction
         lastGuidedPackage = snapshot.packageName
         lastTargetNodeId = result.targetNodeId
+        lastTargetSignature = targetSignature
+        lastTargetScreenSignature = snapshot.screenSignature
         overlay.showBanner(BannerKind.INSTRUCTION, instruction, isLoading = false)
         speak(instruction)
     }
 
     /**
-     * True when this step is the same one we already guided: same package and
-     * either the same target node id or a near-identical spoken instruction
+     * True when this step is the same one we already guided: same package AND
+     * either the same target signature (screen signature + node/rect, so a
+     * shared node id on a DIFFERENT screen is never silenced) or a
+     * near-identical spoken instruction on the SAME screen signature
      * (normalized: lowercased, punctuation and whitespace stripped).
      */
-    private fun isSameStepAsLast(pkg: String, targetId: Int?, instruction: String): Boolean {
+    private fun isSameStepAsLast(
+        pkg: String,
+        screenSignature: String,
+        targetId: Int?,
+        targetSignature: String,
+        instruction: String
+    ): Boolean {
         if (pkg != lastGuidedPackage) return false
-        if (targetId != null && targetId == lastTargetNodeId) return true
+        if (targetSignature == lastTargetSignature) return true
+        // Transient node ids alone never match across screens.
+        if (targetId != null && targetId == lastTargetNodeId &&
+            screenSignature == lastTargetScreenSignature
+        ) return true
         val last = lastSpokenInstruction ?: return false
+        if (screenSignature != lastTargetScreenSignature) return false
         val a = normalizeStepText(instruction)
         val b = normalizeStepText(last)
         if (a.isEmpty() || b.isEmpty()) return false
@@ -850,6 +1067,10 @@ class GuidanceController(
         if (a.length >= 8 && b.length >= 8 && (a.contains(b) || b.contains(a))) return true
         return false
     }
+
+    /** Rect quantized to 16px buckets so tiny jitter never looks like a new step. */
+    private fun quantizeRect(rect: Rect): String =
+        "${rect.left / 16},${rect.top / 16},${rect.right / 16},${rect.bottom / 16}"
 
     private fun normalizeStepText(text: String): String =
         text.lowercase().replace(Regex("[\\p{P}\\p{S}\\s]"), "")
@@ -900,6 +1121,8 @@ class GuidanceController(
         lastSpokenInstruction = null
         lastGuidedPackage = null
         lastTargetNodeId = null
+        lastTargetSignature = null
+        lastTargetScreenSignature = null
         val cleanMsg = message?.trim().orEmpty()
         val bannerText = when {
             cleanMsg.isNotBlank() -> cleanMsg
@@ -916,6 +1139,45 @@ class GuidanceController(
         speak(spoken)
     }
 
+    /**
+     * Cleanly pauses the guidance session when the user leaves the session's
+     * target app (or the session idles out): clears highlights, drops the
+     * loop, and shows a friendly trilingual notice telling the senior how to
+     * restart guidance on the new page.
+     */
+    private suspend fun pauseSessionForAppSwitch(idleTimeout: Boolean) {
+        stateMutex.withLock {
+            activeGoal = null
+            loopJob?.cancel()
+            loopJob = null
+            lastSpokenInstruction = null
+            lastGuidedPackage = null
+            lastTargetNodeId = null
+            lastTargetSignature = null
+            lastTargetScreenSignature = null
+        }
+        overlay.clearHighlight()
+        lastHighlightRect = null
+        lastHighlightLabel = null
+        lastScreenSignature = null
+        overlay.updateBubbleState(BubbleVisualState.IDLE)
+        val notice = if (idleTimeout) {
+            when (LanguageManager.language.value) {
+                AppLanguage.ZH -> "引导已闲置暂停。需要时请重新点击悬浮球。"
+                AppLanguage.BM -> "Panduan dijeda kerana tidak aktif. Tekan butang terapung semula bila diperlukan."
+                AppLanguage.EN -> "Guidance paused after inactivity. Tap the floating bubble again when you need help."
+            }
+        } else {
+            when (LanguageManager.language.value) {
+                AppLanguage.ZH -> "您已切换到其他应用，引导已暂停。如需在此页面帮助请重新点击悬浮球。"
+                AppLanguage.BM -> "Anda telah bertukar ke aplikasi lain, panduan dijeda. Tekan butang terapung semula untuk bantuan di halaman ini."
+                AppLanguage.EN -> "You switched to a different app, so guidance is paused. Tap the floating bubble again if you need help on this page."
+            }
+        }
+        overlay.showBanner(BannerKind.INSTRUCTION, notice, isLoading = false)
+        speak(notice)
+    }
+
     private suspend fun stopGuidanceQuietly() {
         stateMutex.withLock {
             activeGoal = null
@@ -924,6 +1186,8 @@ class GuidanceController(
             lastSpokenInstruction = null
             lastGuidedPackage = null
             lastTargetNodeId = null
+            lastTargetSignature = null
+            lastTargetScreenSignature = null
         }
         overlay.clearHighlight()
     }

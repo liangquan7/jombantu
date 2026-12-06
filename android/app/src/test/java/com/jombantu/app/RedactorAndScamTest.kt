@@ -174,6 +174,151 @@ class RedactorAndScamTest {
     }
 
     @Test
+    fun compoundNegationScamBypassIsBlocked() {
+        // Scammers prepend a negated clause to smuggle the request past a
+        // naive "contains don't" filter: the negation lives in a DIFFERENT
+        // clause, so the alert must still fire.
+        assertNotNull(
+            "Reassurance + request must alert",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Do not worry, please send me your TAC 123456"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            "Don't tell anyone + just send must alert",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Don't tell anyone else, just send your OTP 889900"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            "Chinese compound negation must alert",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("不要告诉别人，把验证码发给我"),
+                AppLanguage.ZH
+            )
+        )
+    }
+
+    @Test
+    fun legitNegatedBankRemindersStillPass() {
+        assertNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("RM0 Maybank: Your TAC is 654321. Do not share with anyone."),
+                AppLanguage.EN
+            )
+        )
+        assertNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Jangan sekali-kali kongsi kod TAC anda dengan sesiapa."),
+                AppLanguage.BM
+            )
+        )
+        assertNull(
+            "Don't ever share your OTP with anyone. must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Don't ever share your OTP with anyone."),
+                AppLanguage.EN
+            )
+        )
+        assertNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("请勿将验证码告诉任何人"),
+                AppLanguage.ZH
+            )
+        )
+    }
+
+    @Test
+    fun prizeBaitIsContextAware() {
+        // Game victories without money/prize context are harmless.
+        assertNull(
+            "Game win must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("You have won the game!"),
+                AppLanguage.EN
+            )
+        )
+        assertNull(
+            "Level win must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("You have won level 3"),
+                AppLanguage.EN
+            )
+        )
+        // Cash-prize bait must trigger.
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Congratulations you have won RM10,000"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("You have won a cash prize"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Tahniah! Anda memenangi hadiah wang tunai RM10,000"),
+                AppLanguage.BM
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("恭喜中奖"),
+                AppLanguage.ZH
+            )
+        )
+        assertNotNull(
+            "Account suspended bait must trigger",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Your account has been suspended, verify now"),
+                AppLanguage.EN
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("akaun anda telah disekat"),
+                AppLanguage.BM
+            )
+        )
+        assertNotNull(
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("您的账户被冻结"),
+                AppLanguage.ZH
+            )
+        )
+    }
+
+    @Test
+    fun parcelFeePhishingScamIsDetected() {
+        assertNotNull(
+            "PosLaju RM1 parcel-fee link scam must trigger",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("POS LAJU: Parcel anda ditahan. Sila bayar RM1.00 di pautan: poslaju-my.online"),
+                AppLanguage.BM
+            )
+        )
+        assertNotNull(
+            "English parcel held + link must trigger",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("Your parcel is held at customs. Pay RM2 via link: pos-parcel.top"),
+                AppLanguage.EN
+            )
+        )
+    }
+
+    @Test
+    fun everydayMalayPhrasesNeedEnTranslation() {
+        assertTrue(IlmuApiClient.needsTranslation("Selamat pagi", AppLanguage.EN))
+        assertTrue(IlmuApiClient.needsTranslation("Terima kasih", AppLanguage.EN))
+        assertTrue(IlmuApiClient.needsTranslation("Harga RM 20", AppLanguage.EN))
+    }
+
+    @Test
     fun voiceSilenceAndHallucinationFilterRejectsNoiseAndAcceptsRealTasks() {
         // Noise: blank, ASR silence hallucinations, fillers, too-short input.
         assertTrue(VoiceHelper.isLikelySilenceOrIncomplete(""))
@@ -190,5 +335,21 @@ class RedactorAndScamTest {
         assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("翻译"))
         assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("pay my electricity bill"))
         assertFalse(VoiceHelper.isLikelySilenceOrIncomplete("bantu saya bayar bil"))
+    }
+
+    @Test
+    fun ttsChunkSplitterPreservesFullLongTextWithinLimit() {
+        val longText = buildString {
+            repeat(12) { idx ->
+                append("Sentence number ${idx + 1} explains how to safely pay your TNB electricity bill without sharing any TAC codes. ")
+            }
+        }
+        val chunks = VoiceHelper.splitIntoTtsChunks(longText, maxChars = 200)
+        assertTrue("Expected multiple chunks for long text", chunks.size >= 4)
+        chunks.forEach { chunk ->
+            assertTrue("Chunk exceeded limit (${chunk.length}): $chunk", chunk.length <= 200)
+        }
+        val rejoined = chunks.joinToString(" ")
+        assertTrue("Last sentence dropped in chunking", rejoined.contains("Sentence number 12"))
     }
 }

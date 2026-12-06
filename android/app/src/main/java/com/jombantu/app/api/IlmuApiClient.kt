@@ -164,7 +164,14 @@ class IlmuApiClient private constructor(context: Context) {
                         "pengenalan|kembali|batal|sahkan|tetapan|profil|mesej|panggilan|muat|" +
                         "turun|kemaskini|rujukan|resit|penyata|segera|amaran|perhatian|" +
                         "sambung|pilih|tukar|bahasa|kod|pengesahan|nombor|telefon|alamat|nama|" +
-                        "penuh|masukkan|selesai|berjaya|gagal|cuba|lagi|bil|bawa|buku)\\b",
+                        "penuh|masukkan|selesai|berjaya|gagal|cuba|lagi|bil|bawa|buku|" +
+                        "selamat|pagi|petang|malam|terima|kasih|harga|maaf|tolong|tunggu|" +
+                        "hari|bulan|tahun|waktu|masa|tempat|jalan|rumah|kedai|doktor|ubat|" +
+                        "percuma|diskaun|promosi|penghantaran|bungkusan|kurier|pos|kerajaan|" +
+                        "bantuan|pejabat|borang|syarat|maklumat|hubungi|talian|" +
+                        "pemberitahuan|utama|keluar|saya|awak|kamu|ini|itu|tidak|tak|" +
+                        "sudah|belum|mahu|hendak|semua|baru|lama|tetapi|kerana|jika|kalau|" +
+                        "sebelum|selepas)\\b",
                     RegexOption.IGNORE_CASE
                 )
                 if (!malayKeyword.containsMatchIn(trimmed)) return false
@@ -179,7 +186,9 @@ class IlmuApiClient private constructor(context: Context) {
          * The TAC/OTP rule requires a request/sharing verb nearby, and negated
          * requests ("Jangan kongsi kod TAC", "Don't share your OTP") are ignored
          * so legitimate bank reminders never false-alarm, while "please send me
-         * the TAC" does.
+         * the TAC" does. The negation check is CLAUSE-scoped: a negation in a
+         * DIFFERENT clause ("Don't worry, please send me your TAC") never
+         * suppresses the alert.
          */
         fun detectLocalScamPatterns(
             texts: List<String>,
@@ -210,13 +219,27 @@ class IlmuApiClient private constructor(context: Context) {
                 RegexOption.IGNORE_CASE
             )
 
-            // Fake prize / account suspended bait.
+            // Fake prize / account suspended bait. Bare "you have won" / "menang
+            // hadiah" never match — the win must carry a prize/money/claim
+            // context (RM amount, cash prize, 恭喜中奖) so "You have won the
+            // game!" never false-alarms.
             val bait = Regex(
-                "(congratulations\\s+you\\s+have\\s+won|you\\s+have\\s+won|tahniah!?\\s+anda\\s+(?:telah\\s+)?(?:menang|memenangi)|menang\\s+hadiah|hadiah\\s+utama|" +
+                "(congratulations\\b.{0,40}(?:won|menang|memenangi)|" +
+                    "you\\s+have\\s+won\\s+(?:a\\s+)?(?:cash|prize|rm\\s|myr|gift|reward|lottery|jackpot)|" +
+                    "you\\s+have\\s+won\\s+[\\w,\\s]{0,20}\\b(?:rm|myr)\\s*\\d|" +
+                    "tahniah!?\\s+anda\\s+(?:telah\\s+)?(?:menang|memenangi)|" +
+                    "anda\\s+(?:telah\\s+)?(?:menang|memenangi)\\s+.{0,30}\\b(?:hadiah|wang|tunai|rm\\s*\\d)|" +
+                    "menang\\s+hadiah\\s+.{0,30}\\b(?:wang|tunai|rm\\s*\\d)|hadiah\\s+utama|" +
                     "your\\s+account\\s+has\\s+been\\s+suspended|account\\s+suspended|" +
                     "akaun\\s+anda\\s+telah\\s+disekat|akaun\\s+dibekukan|" +
                     "恭喜中奖|账户被冻结|账号被冻结)",
                 RegexOption.IGNORE_CASE
+            )
+
+            // Malaysian parcel-fee phishing: courier + held/payment + cheap
+            // link/RM1 fee (PosLaju RM1 scam texts).
+            val parcelFee = Regex(
+                "(?i)(pos\\s*laju|parcel|bungkusan|kurier)[\\s\\S]{0,120}?(ditahan|held|customs|kastam|bayar|pay)[\\s\\S]{0,120}?(pautan|link|http|\\.online|\\.xyz|\\.top|\\.vip|rm\\s*1|rm\\s*2)"
             )
 
             val askCodeHit = askCode
@@ -224,18 +247,18 @@ class IlmuApiClient private constructor(context: Context) {
                 .firstOrNull { match ->
                     // Official bank reminders ("Jangan sekali-kali kongsi kod TAC",
                     // "Don't ever share your OTP") must NEVER false-alarm: inspect
-                    // the 28 characters before the match ON THE SAME LINE (plus
-                    // the matched span, since the code-first word order puts the
-                    // negation between the two keywords) for a negation marker.
-                    // Stopping at the line boundary keeps an unrelated line's
-                    // "Do not" from suppressing a scam on a different line.
+                    // the negation markers within the SAME CLAUSE as the matched
+                    // request (the clause containing the code word / request end).
+                    // A negation in a PRECEDING clause ("Do not worry, please send
+                    // me your TAC", "Don't tell anyone else, just send your OTP",
+                    // "不要告诉别人，把验证码发给我") must NOT suppress the alert —
+                    // scammers abuse exactly that compound structure.
                     val lineStart = joined.lastIndexOf('\n', match.range.first).let {
                         if (it < 0) 0 else it + 1
                     }
-                    val beforeStart = (match.range.first - 28).coerceAtLeast(lineStart)
-                    val context = (
-                        joined.substring(beforeStart, match.range.first) + " " + match.value
-                        ).lowercase()
+                    val contextEnd = match.range.last + 1
+                    val clauseStart = findClauseStart(joined, contextEnd, lineStart)
+                    val context = joined.substring(clauseStart, contextEnd).lowercase()
                     val negated = NEGATION_MARKERS.any { context.contains(it) }
                     !negated
                 }
@@ -243,7 +266,8 @@ class IlmuApiClient private constructor(context: Context) {
             val isScam = askCodeHit != null ||
                 apkLink.containsMatchIn(joined) ||
                 (authority.containsMatchIn(joined) && threat.containsMatchIn(joined)) ||
-                bait.containsMatchIn(joined)
+                bait.containsMatchIn(joined) ||
+                parcelFee.containsMatchIn(joined)
 
             return if (isScam) {
                 when (language) {
@@ -252,6 +276,47 @@ class IlmuApiClient private constructor(context: Context) {
                     AppLanguage.EN -> "Suspicious content detected: this may ask for your TAC/OTP code, an urgent transfer or an .apk download. NEVER share any code!"
                 }
             } else null
+        }
+
+        /**
+         * Start index of the clause containing position [pos] (the END of a
+         * matched request): scans backwards to the nearest clause delimiter
+         * (sentence punctuation, or newline handled via [lineStart]), then
+         * additionally advances past adversative/request connectors ("but",
+         * "just", "please", "tapi", "但是", "请", "把") so the request clause is
+         * isolated even inside one comma-free sentence. Negations before that
+         * boundary live in a DIFFERENT clause and never suppress the alert.
+         */
+        private fun findClauseStart(joined: String, pos: Int, lineStart: Int): Int {
+            val CLAUSE_DELIMITERS = charArrayOf(',', ';', '.', '!', '?', '，', '；', '。', '！', '？')
+            val ADVERSATIVES = listOf(
+                "but", "just", "please", "tapi", "tetapi", "但是", "不过", "请", "把"
+            )
+            var clauseStart = lineStart
+            for (i in pos - 1 downTo lineStart) {
+                if (joined[i] in CLAUSE_DELIMITERS) {
+                    clauseStart = i + 1
+                    break
+                }
+            }
+            // Advance past adversative/request connectors starting a later
+            // clause (e.g. "Don't worry , please send me your TAC").
+            val window = joined.substring(clauseStart, pos).lowercase()
+            var scanFrom = 0
+            for (adv in ADVERSATIVES) {
+                var idx = window.indexOf(adv, scanFrom)
+                while (idx >= 0) {
+                    val beforeOk = idx == 0 || !window[idx - 1].isLetter()
+                    val afterIdx = idx + adv.length
+                    val afterOk = afterIdx >= window.length || !window[afterIdx].isLetter()
+                    if (beforeOk && afterOk) {
+                        clauseStart = clauseStart + afterIdx
+                        scanFrom = afterIdx
+                    }
+                    idx = window.indexOf(adv, idx + 1)
+                }
+            }
+            return clauseStart
         }
 
         private val NEGATION_MARKERS = listOf(
@@ -456,7 +521,11 @@ class IlmuApiClient private constructor(context: Context) {
         cont.invokeOnCancellation { cancel() }
         enqueue(object : Callback {
             override fun onResponse(call: Call, response: Response) {
-                cont.resume(response)
+                if (cont.isActive) {
+                    cont.resume(response) { response.close() }
+                } else {
+                    response.close()
+                }
             }
 
             override fun onFailure(call: Call, e: IOException) {
@@ -477,8 +546,8 @@ class IlmuApiClient private constructor(context: Context) {
         client.newCall(request).await().use { response ->
             val bytes = response.body?.bytes() ?: ByteArray(0)
             if (!response.isSuccessful) {
-                val preview = bytes.toString(Charsets.UTF_8).take(300)
-                throw IOException("ILMU API ${response.code}: $preview")
+                val preview = bytes.toString(Charsets.UTF_8).take(200)
+                throw IOException("ILMU API ${response.code}:${if (BuildConfig.DEBUG) " $preview" else ""}")
             }
             return bytes
         }
@@ -488,7 +557,7 @@ class IlmuApiClient private constructor(context: Context) {
         client.newCall(request).await().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw IOException("ILMU API ${response.code}: ${body.take(300)}")
+                throw IOException("ILMU API ${response.code}:${if (BuildConfig.DEBUG) " ${body.take(200)}" else ""}")
             }
             return body
         }
@@ -589,7 +658,8 @@ class IlmuApiClient private constructor(context: Context) {
         userGoal: String,
         previousSteps: List<String>,
         nodes: List<UiNodeItem>,
-        language: AppLanguage
+        language: AppLanguage,
+        bankingAssistAllowed: Boolean = false
     ): GuidanceStepResult = withContext(Dispatchers.IO) {
         bearerToken()
         val activePackage = nodes.firstOrNull()?.packageName.orEmpty()
@@ -630,7 +700,14 @@ class IlmuApiClient private constructor(context: Context) {
             - Choose the single most likely next element to tap toward the goal.
             - If the goal appears completed, return status DONE.
             - If text nodes are insufficient to decide (icon-only screen), return NEED_VISION.
-            - If a password field is focused or the screen belongs to a banking app, return PRIVACY_PAUSED.
+            - ${if (bankingAssistAllowed) {
+                "The user explicitly enabled Redacted Financial Assist for button navigation only: " +
+                    "you MAY guide them to non-sensitive navigation buttons (e.g., Bills, Reload, Scan, " +
+                    "History), but you MUST STILL return PRIVACY_PAUSED if a password/PIN/OTP/Secure2u " +
+                    "or final transfer-confirmation screen appears."
+            } else {
+                "If a password field is focused or the screen belongs to a banking app, return PRIVACY_PAUSED."
+            }}
             - Never invent node ids that are not in the list.
             - spoken_instruction must be simple, patient, and respectful.
             - ${languageDirective(language)}
@@ -644,7 +721,7 @@ class IlmuApiClient private constructor(context: Context) {
                 append("ACTIVE APP PACKAGE: ").append(activePackage).append('\n')
             }
             if (previousSteps.isNotEmpty()) {
-                append("STEPS ALREADY COMPLETED:\n")
+                append("PREVIOUSLY SUGGESTED STEPS:\n")
                 previousSteps.forEachIndexed { i, s -> append(i + 1).append(". ").append(s).append('\n') }
             }
             append("SCREEN ELEMENTS:\n").append(nodeList.toString())
@@ -870,7 +947,7 @@ class IlmuApiClient private constructor(context: Context) {
                     // translations array is empty/unparseable.
                     combinedScamWarning = json.optStringOrNull("scam_warning") ?: combinedScamWarning
                     val translations = json.optJSONArray("translations") ?: JSONArray()
-                    if (translations.length() == 0) return false
+                    if (translations.length() == 0) return combinedScamWarning != null
                     val byId = mutableMapOf<Int, String>()
                     for (i in 0 until translations.length()) {
                         val entry = translations.getJSONObject(i)
@@ -897,7 +974,10 @@ class IlmuApiClient private constructor(context: Context) {
                     }
                     items.addAll(batch)
                     combinedScamWarning = json.optStringOrNull("scam_warning") ?: combinedScamWarning
-                    true
+                    // Success only when at least one node id actually resolved:
+                    // a translations array matching ZERO node ids (or blank text)
+                    // must fail so the MODEL_FLASH fallback gets its turn.
+                    batch.isNotEmpty() || combinedScamWarning != null
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to parse translation JSON: ${e.message}")
                     false

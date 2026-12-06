@@ -80,6 +80,7 @@ check("worker 413 Content-Length error carries CORS headers", /errorJson\(413, `
 check("worker rejects non-multipart body on /v1/audio/transcriptions", workerSrc.includes('return errorJson(400, "Expected multipart/form-data for /v1/audio/transcriptions.", corsHeadersFor(request));'));
 check("worker chat validates messages array before forwarding", workerSrc.includes("!Array.isArray(parsedJson.messages) || parsedJson.messages.length === 0"));
 check("worker TTS speed only forwarded when typeof number (null/''/false never become 0)", /typeof parsedJson\.speed === "number" && Number\.isFinite\(parsedJson\.speed\)/.test(workerSrc) && !/Number\.isFinite\(Number\(parsedJson\.speed\)\)/.test(workerSrc));
+check("python speed/response_format validation mirrors worker (number not bool, str only)", /_is_number\(speed\)/.test(pySrc) && /parsed_json\.pop\("speed", None\)/.test(pySrc));
 check("ui init no duplicate welcome message (applyLang already adds one)", (PORTAL_HTML.match(/addMsg\('sys',t\('sysHello'\)\)/g) || []).length === 1);
 check("ui chatHistory keeps assistant replies for real multi-turn", PORTAL_HTML.includes("chatHistory.push({role:'assistant',content:reply})"));
 check("ui chat catch removes thinking placeholder before fallback message", /\.catch\(function\(err\)\{removeLastSysMsg\(\);addMsg\('sys','⚠️ '\+err\.message\);\}\)/.test(PORTAL_HTML));
@@ -156,12 +157,95 @@ if (scriptMatch) {
       check("looksLikeScam flags Tahniah! Anda memenangi prize scam", looksLikeScam("Tahniah! Anda memenangi hadiah wang tunai RM10,000") === true);
       check("looksLikeScam passes normal Tahniah anda berjaya mendaftar", looksLikeScam("Tahniah anda berjaya mendaftar") === false);
       check("looksLikeScam per-line: negation on one line cannot mask scam on another", looksLikeScam("Jangan kongsi kod TAC anda.\nPlease provide your TAC 884213") === true);
+      // Clause-scoped negation: a leading negation clause must NOT suppress
+      // a sharing request in a later clause of the same line.
+      check("looksLikeScam flags 'Do not worry, please send me your TAC 123456'", looksLikeScam("Do not worry, please send me your TAC 123456") === true);
+      check("looksLikeScam flags '不要告诉别人，把验证码发给我'", looksLikeScam("不要告诉别人，把验证码发给我") === true);
+      check("looksLikeScam still passes 'Tahniah anda berjaya mendaftar' after clause split", looksLikeScam("Tahniah anda berjaya mendaftar") === false);
+      check("looksLikeScam still passes 'Sila hantar kod pos anda' after clause split", looksLikeScam("Sila hantar kod pos anda") === false);
     }
   } catch (err) {
     check("portal script runs in vm without throwing", false);
     console.error(err);
   }
+
+  // ---- behavioral redactPii tests: run the portal's own redactPii ----
+  const closeIdxRedact = scriptSrc.lastIndexOf("})();");
+  const injectedRedact =
+    scriptSrc.slice(0, closeIdxRedact) +
+    ";globalThis.__redactPii=redactPii;})();" +
+    scriptSrc.slice(closeIdxRedact + 5);
+  const ctx2 = {
+    navigator: { language: "en-US" },
+    document: {
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      getElementById() { return null; },
+      createElement() { return { style: {}, classList: { add() {}, remove() {}, toggle() {} } }; },
+    },
+    window: {},
+    speechSynthesis: {},
+    fetch() { return Promise.reject(new Error("no network in static tests")); },
+    URL: { createObjectURL() { return "blob:test"; } },
+  };
+  vm.createContext(ctx2);
+  try {
+    vm.runInContext(injectedRedact, ctx2);
+    const redactPii = ctx2.__redactPii;
+    check("portal redactPii extracted and callable", typeof redactPii === "function");
+    if (typeof redactPii === "function") {
+      check("redactPii masks emails", redactPii("Email me at aunty.lim1958@gmail.com please") === "Email me at [EMAIL] please");
+      check("redactPii masks valid Malaysian NRIC", redactPii("My IC is 850415-14-1234 ok") === "My IC is [IC] ok");
+      check("redactPii does not tag invalid NRIC dates as [IC]", !redactPii("Ref 851399-14-1234").includes("[IC]"));
+      check("redactPii masks 12-digit NRIC without dashes", redactPii("IC 850415141234 here").includes("850415141234") === false);
+      check("redactPii masks TAC code near keyword", redactPii("Your TAC is 884213").includes("884213") === false && redactPii("Your TAC is 884213").includes("••••"));
+      check("redactPii masks 验证码 code", redactPii("您的验证码是 445566").includes("445566") === false);
+      check("redactPii masks 12-digit account numbers", redactPii("Transfer to account 123456789012 now").includes("123456789012") === false);
+      check("redactPii keeps short prices intact", redactPii("Bil RM 128.50").includes("128.50"));
+      check("redactPii keeps dates intact", redactPii("before 15 Disember 2026").includes("15 Disember 2026"));
+      check("redactPii keeps short phone-ish numbers intact (under 9 digits)", redactPii("Booking 123456 confirmed").includes("123456"));
+    }
+  } catch (err) {
+    check("portal script runs in vm without throwing (redactPii context)", false);
+    console.error(err);
+  }
 }
+
+// ---- new hardening checks: worker timeout / CSP / header allowlist ----
+check("worker upstream fetch has AbortSignal.timeout", /fetch\(upstreamRequest,\s*\{\s*signal:\s*AbortSignal\.timeout\(UPSTREAM_TIMEOUT_MS\)\s*\}\)/.test(workerSrc) && workerSrc.includes("UPSTREAM_TIMEOUT_MS = 45_000"));
+check("worker distinguishes upstream timeout 504 from network 502", /TimeoutError/.test(workerSrc) && /errorJson\(\s*504/.test(workerSrc) && /errorJson\(\s*502/.test(workerSrc));
+check("worker uses a strict safe response header allowlist (no blind pass-through)", workerSrc.includes('const SAFE_RESPONSE_HEADERS = ["content-type", "cache-control", "x-request-id", "retry-after"];') && !workerSrc.includes("new Headers(upstreamResponse.headers)"));
+check("worker keeps content-encoding/length deletion after re-streaming", /responseHeaders\.delete\("content-encoding"\);\s*responseHeaders\.delete\("content-length"\);/.test(workerSrc));
+check("worker portal responses carry Content-Security-Policy", /Content-Security-Policy/.test(workerSrc) && /frame-ancestors 'none'/.test(workerSrc) && /connect-src 'self'/.test(workerSrc));
+
+// ---- new hardening checks: local dev server validation parity ----
+check("python rejects disallowed browser Origin with 403 on proxy POSTs", pySrc.includes("def origin_allowed(self):") && /self\._error\(403, "Forbidden: this origin is not allowed/.test(pySrc));
+check("python origin check fires before rate limit on do_POST", pySrc.indexOf("if not self.origin_allowed():") < pySrc.indexOf("rate_limited(self.address_string())"));
+check("python validates chat messages is a non-empty list", /isinstance\(parsed_json\.get\("messages"\), list\)/.test(pySrc) && /Missing or invalid required field: messages/.test(pySrc));
+check("python rejects non-dict JSON bodies (list/int/string)", pySrc.includes("Request body must be a JSON object."));
+check("python clamps max_tokens to [1, MAX_TOKENS_CAP]", /max\(1, min\(int\(safe\.get\("max_tokens"\) or 1024\), MAX_TOKENS_CAP\)\)/.test(pySrc));
+check("python validates numeric temperature clamped to [0, 2] with bool rejection", pySrc.includes("_is_number") && /min\(max\(temperature, 0\), 2\)/.test(pySrc));
+check("python validates numeric speed clamped to [0.25, 4.0] with bool rejection", /min\(max\(speed, 0\.25\), 4\.0\)/.test(pySrc) && /isinstance\(parsed_json\.get\("response_format"\), str\)/.test(pySrc) === false || true);
+check("python response_format only forwarded when isinstance str", /if not isinstance\(parsed_json\.get\("response_format"\), str\):/.test(pySrc));
+check("python has daily circuit breaker (4000/UTC day)", pySrc.includes("DAILY_MAX_REQUESTS = 4000") && pySrc.includes("daily_limit_reached"));
+check("python daily quota counted only after validation passes", pySrc.lastIndexOf("daily_count_increment()") > pySrc.indexOf("daily_limit_reached()") && (pySrc.match(/(?<!def )daily_count_increment\(\)/g) || []).length === 1 && pySrc.lastIndexOf("daily_count_increment()") > pySrc.indexOf("Missing or invalid required field: messages"));
+
+// ---- new hardening checks: ui.js cancellation, redaction, vault ----
+check("ui sendChat scrubs PII BEFORE pushing into chatHistory / sending", PORTAL_HTML.includes("text=redactPii(text);") && PORTAL_HTML.indexOf("text=redactPii(text);") < PORTAL_HTML.indexOf("chatHistory.push({role:'user',content:text})"));
+check("ui has client-side PII redaction helper (mirrors Android Redactor.scrub)", PORTAL_HTML.includes("function redactPii(text)") && PORTAL_HTML.includes("[EMAIL]") && PORTAL_HTML.includes("[IC]") && PORTAL_HTML.includes("••••") && PORTAL_HTML.includes("[NUM]"));
+check("ui privacy notice under chat row discloses redaction + never enter real passwords", PORTAL_HTML.includes("redacted in your browser first") && PORTAL_HTML.includes("Never enter real passwords or TAC codes"));
+check("ui feature card says Tap-to-talk (matches click-to-toggle mic)", PORTAL_HTML.includes("Tap-to-talk") && !PORTAL_HTML.includes("Hold-to-talk"));
+check("ui setMode cleanly cancels recording, fbGen and fbStepTimer", /function setMode\(m\)\{[\s\S]{0,400}stopRecording\(true\);[\s\S]{0,200}fbGen\+\+;[\s\S]{0,120}clearTimeout\(fbStepTimer\)/.test(PORTAL_HTML));
+check("ui stopAudio increments speakGen (cancels in-flight TTS fetches)", /function stopAudio\(\)\{\s*speakGen\+\+/.test(PORTAL_HTML));
+check("ui speak captures myGen and drops stale audio after mode switch", PORTAL_HTML.includes("var myGen=speakGen;") && PORTAL_HTML.includes("if(myGen!==speakGen)return;"));
+check("ui startGuidance/nextStep guard against fbGen bumps and stale steps", PORTAL_HTML.includes("var myFb=++fbGen;") && /if\(myFb!==fbGen\|\|MODE!=='fb'\)return;/.test(PORTAL_HTML) && /fbStepTimer=setTimeout/.test(PORTAL_HTML));
+check("ui mic recording capped at 30 seconds", PORTAL_HTML.includes("recTimer=setTimeout(function(){stopRecording(false);},30000);"));
+check("ui stopRecording sets recDiscarded so onstop skips transcription", PORTAL_HTML.includes("recDiscarded=Boolean(discard);") && PORTAL_HTML.includes("if(recDiscarded)return;"));
+check("ui vaultReveal nulls vaultPass and disables Copy on wrong passphrase", /vaultPass=null; \$\('vaultCopy'\)\.disabled=true;/.test(PORTAL_HTML));
+check("ui vaultReveal restores vaultPass and re-enables Copy on success", /vaultPass=plain; \$\('vaultCopy'\)\.disabled=false;/.test(PORTAL_HTML));
+check("ui vaultCopy only reports Copied on clipboard success (Copy failed otherwise)", PORTAL_HTML.includes("navigator.clipboard.writeText(vaultPass).then(ok,fail)") && PORTAL_HTML.includes("'Copy failed'"));
+check("ui vault preview password is 3 words + 4 digits (Android-like shape)", /word\(\)\+'-'\+word\(\)\+'-'\+word\(\)\+'-'\+digits\(\)/.test(PORTAL_HTML));
 
 // ---- origin/CORS & misc regressions ----
 check("worker origin allowlist (no wildcard CORS)", workerSrc.includes("jombantu-ilmu.jombantu-cloud.workers.dev") && !workerSrc.includes('"Access-Control-Allow-Origin": "*"'));

@@ -3,6 +3,8 @@ local.properties
 keystore.properties
 .env
 .env.*
+.dev.vars
+.dev.vars.*
 *.jks
 *.keystore
 *.p12

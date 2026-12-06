@@ -66,6 +66,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun PermissionsScreen(strings: AppStrings) {
     val context = LocalContext.current
+    val language by LanguageManager.language.collectAsState()
 
     var micGranted by remember {
         mutableStateOf(
@@ -108,10 +109,24 @@ fun PermissionsScreen(strings: AppStrings) {
         mutableStateOf(IlmuApiClient.isPrivacyConsentAccepted(context))
     }
 
-    val privacyConsentReviewLabel = when (LanguageManager.language.value) {
+    val privacyConsentReviewLabel = when (language) {
         com.jombantu.app.ui.i18n.AppLanguage.ZH -> "查看 / 撤回隐私同意"
         com.jombantu.app.ui.i18n.AppLanguage.BM -> "Semak / Tarik Balik Persetujuan Privasi"
         com.jombantu.app.ui.i18n.AppLanguage.EN -> "Review / Revoke Privacy Consent"
+    }
+
+    // Dynamic sequential step numbering so hiding Restricted Settings on
+    // Android 8-12 never leaves a confusing gap (Step 2 -> Step 4).
+    fun stepTitle(number: Int, rawTitle: String): String {
+        val body = rawTitle
+            .replace(Regex("^(?:Step|Langkah)\\s*\\d+\\s*[:\\-–—]?\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^第\\s*\\d+\\s*步[：: ]*"), "")
+            .trim()
+        return when (language) {
+            com.jombantu.app.ui.i18n.AppLanguage.ZH -> "第 $number 步：$body"
+            com.jombantu.app.ui.i18n.AppLanguage.BM -> "Langkah $number: $body"
+            com.jombantu.app.ui.i18n.AppLanguage.EN -> "Step $number: $body"
+        }
     }
 
     // Re-check live states whenever we come back from a system Settings page.
@@ -141,9 +156,12 @@ fun PermissionsScreen(strings: AppStrings) {
         Text(strings.setupTitle, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Text(strings.setupSubtitle, style = MaterialTheme.typography.bodyMedium)
 
+        val showRestrictedCard = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        var nextStep = 1
+
         PermissionCard(
             icon = { Icon(Icons.Filled.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-            title = strings.stepMic,
+            title = stepTitle(nextStep++, strings.stepMic),
             description = strings.stepMicDesc,
             granted = micGranted,
             strings = strings,
@@ -162,7 +180,7 @@ fun PermissionsScreen(strings: AppStrings) {
 
         PermissionCard(
             icon = { Icon(Icons.Filled.PictureInPicture, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-            title = strings.stepOverlay,
+            title = stepTitle(nextStep++, strings.stepOverlay),
             description = strings.stepOverlayDesc,
             granted = overlayGranted,
             strings = strings,
@@ -180,12 +198,10 @@ fun PermissionsScreen(strings: AppStrings) {
         )
 
         // Android 13+ Restricted Settings unlock — manual guide + App Info deep link.
-        // Android 8–12 never restricts sideloaded accessibility, so the step is
-        // hidden there to avoid confusing users with an inapplicable wizard.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (showRestrictedCard) {
             PermissionCard(
                 icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-                title = strings.stepRestricted,
+                title = stepTitle(nextStep++, strings.stepRestricted),
                 description = strings.stepRestrictedDesc,
                 granted = false,
                 strings = strings,
@@ -209,7 +225,7 @@ fun PermissionsScreen(strings: AppStrings) {
 
         PermissionCard(
             icon = { Icon(Icons.Filled.Accessibility, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-            title = strings.stepAccessibility,
+            title = stepTitle(nextStep++, strings.stepAccessibility),
             description = strings.stepAccessibilityDesc,
             granted = accessibilityGranted,
             strings = strings,
@@ -219,10 +235,10 @@ fun PermissionsScreen(strings: AppStrings) {
             }
         )
 
-        // Step 5 (optional): make JomBantu the system password autofill provider.
+        // Optional: make JomBantu the system password autofill provider.
         PermissionCard(
             icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-            title = strings.stepAutofill,
+            title = stepTitle(nextStep, strings.stepAutofill),
             description = strings.stepAutofillDesc,
             granted = autofillEnabled,
             strings = strings,
@@ -296,7 +312,7 @@ fun PermissionsScreen(strings: AppStrings) {
         }
 
         if (showPrivacyConsentDialog) {
-            val s = when (LanguageManager.language.value) {
+            val s = when (language) {
                 com.jombantu.app.ui.i18n.AppLanguage.ZH -> PrivacyConsentDialogStrings(
                     title = "隐私同意概要",
                     body = "• 屏幕文字脱敏后才送 AI 翻译（银行/电子钱包默认暂停）\n" +
@@ -345,7 +361,7 @@ fun PermissionsScreen(strings: AppStrings) {
                         if (!consentAccepted) {
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                "⚠️ " + when (LanguageManager.language.value) {
+                                "⚠️ " + when (language) {
                                     com.jombantu.app.ui.i18n.AppLanguage.ZH -> "云端 AI 功能目前已被暂停。"
                                     com.jombantu.app.ui.i18n.AppLanguage.BM -> "Ciri AI awan sedang dijeda."
                                     else -> "Cloud AI features are currently paused."
@@ -361,7 +377,10 @@ fun PermissionsScreen(strings: AppStrings) {
                     if (consentAccepted) {
                         TextButton(onClick = {
                             context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
-                                .edit().putBoolean("privacy_consent_accepted", false).apply()
+                                .edit()
+                                .putBoolean("privacy_consent_accepted", false)
+                                .putBoolean("privacy_consent_decided", true)
+                                .apply()
                             ElderAccessibilityService.setBankingAssistAllowed(context, false)
                             bankingAssistEnabled = false
                             com.jombantu.app.overlay.FloatingOverlayService.stop(context)
@@ -376,7 +395,10 @@ fun PermissionsScreen(strings: AppStrings) {
                     } else {
                         TextButton(onClick = {
                             context.getSharedPreferences("jombantu_prefs", android.content.Context.MODE_PRIVATE)
-                                .edit().putBoolean("privacy_consent_accepted", true).apply()
+                                .edit()
+                                .putBoolean("privacy_consent_accepted", true)
+                                .putBoolean("privacy_consent_decided", true)
+                                .apply()
                             consentAccepted = true
                             showPrivacyConsentDialog = false
                             android.widget.Toast.makeText(

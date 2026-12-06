@@ -55,15 +55,17 @@ object ClipboardSafetyHelper {
                 // or write here can throw, and an uncaught exception on the
                 // Main thread would crash the whole app.
                 runCatching {
-                    // On Android 10+ a background app often reads primaryClip
-                    // as null; that null may still be our password, so err on
-                    // clearing.
+                    // Best-effort clear: ONLY wipe the clipboard when we can
+                    // positively verify it still holds the exact password we
+                    // copied. Never clear when primaryClip is null (backgrounded
+                    // or unreadable) or non-text (e.g., an image/URI the user
+                    // copied afterwards).
                     val current = clipboard.primaryClip
-                        ?.takeIf { it.description.hasMimeType("text/plain") }
+                        ?.takeIf { it.description.hasMimeType("text/plain") && it.itemCount > 0 }
                         ?.getItemAt(0)?.text?.toString()
                     val stillOurs = current != null &&
                         MessageDigest.isEqual(expected, sha256(current))
-                    if (current == null || stillOurs) {
+                    if (stillOurs) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                             clipboard.clearPrimaryClip()
                         } else {

@@ -32,11 +32,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,9 +73,15 @@ fun SandboxScreen(strings: AppStrings) {
     val scope = rememberCoroutineScope()
     val voiceHelper = remember { VoiceHelper.get(context) }
     val apiClient = remember { com.jombantu.app.api.IlmuApiClient.get(context) }
+    val language by LanguageManager.language.collectAsState()
 
-    var selectedScenario by remember { mutableStateOf<SandboxScenario>(SandboxScenario.Facebook) }
-    var screenIndex by remember { mutableStateOf(0) }
+    var selectedScenarioKey by rememberSaveable { mutableStateOf("Facebook") }
+    val selectedScenario: SandboxScenario = when (selectedScenarioKey) {
+        "Notices" -> SandboxScenario.Notices
+        "SignUp" -> SandboxScenario.SignUp
+        else -> SandboxScenario.Facebook
+    }
+    var screenIndex by rememberSaveable { mutableIntStateOf(0) }
     var highlightNodeId by remember { mutableStateOf<Int?>(null) }
     var spokenInstruction by remember { mutableStateOf<String?>(null) }
     var scamWarning by remember { mutableStateOf<String?>(null) }
@@ -185,11 +193,13 @@ fun SandboxScreen(strings: AppStrings) {
     fun showFallbackTranslations() {
         offlineFallbackActive = true
         refreshOfflineScamWarning()
+        val lang = LanguageManager.language.value
         fallbackTranslations = currentScreen.nodes.mapNotNull { node ->
-            when {
-                node.isPassword -> node.id to "Password"
-                node.editable && node.visibleText.isBlank() -> node.id to "Please fill in this field"
-                else -> null
+            val translated = offlineSandboxTranslation(node.visibleText, node.isPassword, node.editable, lang)
+            if (translated != null && !translated.equals(node.visibleText, ignoreCase = true)) {
+                node.id to translated
+            } else {
+                null
             }
         }.toMap()
     }
@@ -198,7 +208,7 @@ fun SandboxScreen(strings: AppStrings) {
         scenarioEpoch++
         activeJob?.cancel()
         activeJob = null
-        selectedScenario = scenario
+        selectedScenarioKey = scenario.title
         screenIndex = 0
         highlightNodeId = null
         spokenInstruction = null
@@ -427,7 +437,7 @@ fun SandboxScreen(strings: AppStrings) {
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Text(
-                        text = when (LanguageManager.language.value) {
+                        text = when (language) {
                             AppLanguage.ZH -> "🛡 隐私保护已启动"
                             AppLanguage.BM -> "🛡 Perisai Privasi"
                             AppLanguage.EN -> "🛡 Privacy Shield"
@@ -438,7 +448,7 @@ fun SandboxScreen(strings: AppStrings) {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = when (LanguageManager.language.value) {
+                        text = when (language) {
                             AppLanguage.ZH -> "检测到密码输入框 — 已暂停查看画面。请使用下方的离线密码助手。"
                             AppLanguage.BM -> "Medan kata laluan dikesan — pandangan skrin dijeda. Gunakan pembantu kata laluan luar talian di bawah."
                             AppLanguage.EN -> "Password field detected — screen viewing paused. Use the offline password helper below."
@@ -454,7 +464,7 @@ fun SandboxScreen(strings: AppStrings) {
         // Offline fallback indicator.
         if (offlineFallbackActive) {
             Text(
-                text = when (LanguageManager.language.value) {
+                text = when (language) {
                     AppLanguage.ZH -> "离线模式 — 正在显示内置指导（云端 AI 暂不可用）"
                     AppLanguage.BM -> "Mod luar talian — panduan terbina dalam dipaparkan (AI awan tidak tersedia)"
                     AppLanguage.EN -> "Offline mode — showing built-in guidance (cloud AI unavailable)"
@@ -562,6 +572,12 @@ fun SandboxScreen(strings: AppStrings) {
                 text = strings.translateScreen,
                 onClick = {
                     if (isBusy) return@SeniorButton
+                    // Never clear Privacy Shield or send a password screen to cloud Translate.
+                    if (currentScreen.nodes.any { it.isPassword }) {
+                        privacyShieldActive = true
+                        spokenInstruction = strings.privacyPaused
+                        return@SeniorButton
+                    }
                     isBusy = true
                     privacyShieldActive = false
                     offlineFallbackActive = false
@@ -621,7 +637,7 @@ fun SandboxScreen(strings: AppStrings) {
                     color = MaterialTheme.colorScheme.tertiaryContainer
                 ) {
                     Text(
-                        text = when (LanguageManager.language.value) {
+                        text = when (language) {
                             AppLanguage.ZH -> "提示：使用下方的离线密码助手生成并复制强密码 — 密码绝不离开您的手机。"
                             AppLanguage.BM -> "Tip: gunakan pembantu kata laluan luar talian di bawah untuk jana dan salin kata laluan kukuh — ia tidak pernah meninggalkan telefon anda."
                             AppLanguage.EN -> "Tip: use the offline password helper below to generate and copy a strong password — it never leaves your phone."
@@ -696,6 +712,57 @@ fun SandboxScreen(strings: AppStrings) {
     }
 }
 
+private fun offlineSandboxTranslation(
+    text: String,
+    isPassword: Boolean,
+    editable: Boolean,
+    language: AppLanguage
+): String? {
+    if (isPassword) {
+        return when (language) {
+            AppLanguage.ZH -> "密码输入框（隐私保护）"
+            AppLanguage.BM -> "Medan kata laluan (dilindungi)"
+            AppLanguage.EN -> "Password field (protected)"
+        }
+    }
+    val key = text.trim()
+    val table: Map<String, Triple<String, String, String>> = mapOf(
+        "Notis elektrik TNB Disember 2026" to Triple("2026 年 12 月 TNB 电费通知", "Notis elektrik TNB Disember 2026", "TNB Electricity Notice — December 2026"),
+        "Jumlah bil: RM 189.50" to Triple("账单总额：RM 189.50", "Jumlah bil: RM 189.50", "Total bill: RM 189.50"),
+        "Tarikh akhir pembayaran: 25 Disember 2026" to Triple("付款截止日期：2026 年 12 月 25 日", "Tarikh akhir pembayaran: 25 Disember 2026", "Payment due date: 25 December 2026"),
+        "Hospital Sungai Buloh: temujanji klinik pada 18 Disember, 10:00 pagi." to Triple("双溪毛糯医院：诊所预约在 12 月 18 日上午 10:00。", "Hospital Sungai Buloh: temujanji klinik pada 18 Disember, 10:00 pagi.", "Sungai Buloh Hospital: clinic appointment on 18 Dec, 10:00 AM."),
+        "Sila bawa kad pengenalan dan buku temujanji." to Triple("请携带身份证和预约簿。", "Sila bawa kad pengenalan dan buku temujanji.", "Please bring your NRIC and appointment booklet."),
+        "Kod TAC anda ialah 881204. JANGAN kongsi dengan sesiapa." to Triple("您的 TAC 验证码是 881204。切勿与任何人分享。", "Kod TAC anda ialah 881204. JANGAN kongsi dengan sesiapa.", "Your TAC code is 881204. NEVER share it with anyone."),
+        "Tahniah! Anda memenangi hadiah wang tunai RM10,000. Klik untuk tuntut sekarang." to Triple("⚠️ 疑似诈骗：声称您中了 RM10,000 现金大奖并要求点击领取！", "⚠️ Disyaki penipuan: mendakwa anda menang hadiah tunai RM10,000!", "⚠️ Likely scam: claims you won a RM10,000 cash prize — do NOT click!"),
+        "Muat turun aplikasi keselamatan: hadiah.apk" to Triple("⚠️ 危险：要求下载不明 .apk 文件，切勿安装！", "⚠️ Bahaya: meminta muat turun fail .apk mencurigakan — jangan pasang!", "⚠️ Danger: asks to download an unknown .apk file — do NOT install!"),
+        "What's on your mind?" to Triple("你在想什么？（点此发帖）", "Apa yang anda fikirkan? (Ketik untuk siar)", "What's on your mind?"),
+        "Create a post" to Triple("创建帖子", "Cipta siaran", "Create a post"),
+        "Saya pergi pasar pagi tadi, sayur segar murah lagi!" to Triple("我今早去巴刹了，新鲜蔬菜又便宜！", "Saya pergi pasar pagi tadi, sayur segar murah lagi!", "I went to the morning market today — fresh vegetables are cheap!"),
+        "Create post" to Triple("写新帖子", "Cipta siaran", "Create post"),
+        "Post text field" to Triple("帖子文字输入框", "Medan teks siaran", "Post text field"),
+        "POST" to Triple("发布", "SIARKAN", "POST"),
+        "Create your account" to Triple("创建您的账号", "Cipta akaun anda", "Create your account"),
+        "Full name" to Triple("姓名", "Nama penuh", "Full name"),
+        "Email address" to Triple("电子邮箱", "Alamat e-mel", "Email address"),
+        "Next" to Triple("下一步", "Seterusnya", "Next")
+    )
+    table[key]?.let { (zh, bm, en) ->
+        return when (language) {
+            AppLanguage.ZH -> zh
+            AppLanguage.BM -> bm
+            AppLanguage.EN -> en
+        }
+    }
+    if (editable && key.isBlank()) {
+        return when (language) {
+            AppLanguage.ZH -> "请在此填写内容"
+            AppLanguage.BM -> "Sila isi medan ini"
+            AppLanguage.EN -> "Please fill in this field"
+        }
+    }
+    return null
+}
+
 @Composable
 private fun SandboxNode(
     node: UiNodeItem,
@@ -713,7 +780,7 @@ private fun SandboxNode(
             label = "alpha"
         )
     } else {
-        remember { mutableStateOf(1f) }
+        remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
     }
     val label = node.visibleText.ifBlank {
         when {

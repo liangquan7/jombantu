@@ -127,6 +127,12 @@ const MAX_JSON_BODY_BYTES = 450_000; // 450 KB — plenty for a 720px JPEG + pro
 const MAX_AUDIO_BODY_BYTES = 5_000_000; // 5 MB
 const MAX_TOKENS_CAP = 2048;
 const MAX_TTS_INPUT_CHARS = 600;
+// Upstream inference must never hang an edge request forever: 45s cap
+// distinguishes a slow upstream (504 on timeout) from a network failure (502).
+const UPSTREAM_TIMEOUT_MS = 45_000;
+// Strict response-header allowlist: blind pass-through of upstream headers
+// could forward set-cookie / CORS / cache directives we never sanctioned.
+const SAFE_RESPONSE_HEADERS = ["content-type", "cache-control", "x-request-id", "retry-after"];
 // All 18 official ILMU TTS voices; unknown voices fall back to "nova"
 // (gentle female) — never "alloy" (male), which silently mismatched the app's
 // voice picker when a stored voice id was retired upstream.
@@ -291,13 +297,24 @@ async function handleProxy(request, env, path) {
 
   let upstreamResponse;
   try {
-    upstreamResponse = await fetch(upstreamRequest);
+    upstreamResponse = await fetch(upstreamRequest, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
   } catch (err) {
+    // Timeout (AbortSignal/TimeoutError) means upstream was too slow — 504;
+    // anything else (DNS, network reset) is a plain upstream failure — 502.
+    if (err && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      return errorJson(504, `Upstream ILMU timed out after ${UPSTREAM_TIMEOUT_MS / 1000}s.`, corsHeadersFor(request));
+    }
     return errorJson(502, `Upstream ILMU request failed: ${err.message}`, corsHeadersFor(request));
   }
 
-  // Stream the upstream response through (works for JSON, audio/mpeg, etc.).
-  const responseHeaders = new Headers(upstreamResponse.headers);
+  // Stream the upstream response through (works for JSON, audio/mpeg, etc.),
+  // copying ONLY headers from SAFE_RESPONSE_HEADERS so upstream set-cookie,
+  // CORS, or encoding directives are never passed through blindly.
+  const responseHeaders = new Headers();
+  for (const name of SAFE_RESPONSE_HEADERS) {
+    const value = upstreamResponse.headers.get(name);
+    if (value !== null) responseHeaders.set(name, value);
+  }
   for (const [key, value] of Object.entries(corsHeadersFor(request))) {
     responseHeaders.set(key, value);
   }
@@ -369,6 +386,8 @@ export default {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "public, max-age=300",
+          "Content-Security-Policy":
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
           "X-Content-Type-Options": "nosniff",
           "X-Frame-Options": "DENY",
           "Referrer-Policy": "no-referrer",

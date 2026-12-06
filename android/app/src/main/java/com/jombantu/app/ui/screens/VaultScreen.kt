@@ -33,6 +33,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -82,10 +83,13 @@ fun VaultScreen(
     val voiceHelper = remember { VoiceHelper.get(context) }
 
     val entries by vault.entries.collectAsState()
+    val language by com.jombantu.app.ui.i18n.LanguageManager.language.collectAsState()
+    val scope = rememberCoroutineScope()
     // Single source of truth: the repository StateFlow drives the lock state,
     // so the 60s background auto-lock can never desync the UI.
     val isUnlocked by vault.isUnlockedState.collectAsState()
     var showUnlockError by remember { mutableStateOf(false) }
+    var existingVaultNeedsAuthNotice by remember { mutableStateOf(false) }
     // True ONLY when decryption actually failed after authentication
     // succeeded — never for a mere biometric sensor error/lockout.
     var showCorruptedVaultReset by remember { mutableStateOf(false) }
@@ -122,10 +126,21 @@ fun VaultScreen(
             showAddDialog = false
         }
     }
+    // Synchronously dismiss all sensitive dialogs and quick-generate UI the
+    // moment the vault locks (including the 60s background auto-lock timer).
+    LaunchedEffect(isUnlocked) {
+        if (!isUnlocked) {
+            showAddDialog = false
+            showBackupDialog = false
+            deleteTarget = null
+            showQuickGenerate = false
+        }
+    }
 
     fun performUnlock() {
         if (vault.unlock()) {
             showUnlockError = false
+            existingVaultNeedsAuthNotice = false
             showCorruptedVaultReset = false
         } else {
             // Authentication succeeded but decryption failed: only this path
@@ -138,8 +153,16 @@ fun VaultScreen(
     fun onBiometricUnavailable() {
         if (BiometricAuthHelper.isVaultPinSet(context)) {
             showPinEnter = true
-        } else {
+        } else if (!vault.hasExistingVault()) {
+            // Fresh device with no biometrics/screen lock and no existing vault:
+            // let the user establish a local 4-digit Vault PIN for the first time.
             showPinSetup = true
+        } else {
+            // Existing vault was created without a registered local PIN (e.g.,
+            // previously protected by system lock): NEVER let a brand-new PIN
+            // unlock existing credentials without prior authentication.
+            existingVaultNeedsAuthNotice = true
+            showUnlockError = true
         }
     }
 
@@ -178,6 +201,13 @@ fun VaultScreen(
             VaultLockedState(
                 strings = strings,
                 showError = showUnlockError,
+                errorOverride = if (existingVaultNeedsAuthNotice) {
+                    when (language) {
+                        com.jombantu.app.ui.i18n.AppLanguage.ZH -> "已有密码箱需要重新开启手机锁屏或生物识别才能解锁，不能通过新建 PIN 绕过验证。"
+                        com.jombantu.app.ui.i18n.AppLanguage.BM -> "Peti Kunci sedia ada memerlukan kunci skrin atau biometrik telefon diaktifkan semula — PIN baharu tidak boleh membuka rekod lama."
+                        com.jombantu.app.ui.i18n.AppLanguage.EN -> "This existing vault requires re-enabling your phone's screen lock or biometrics — a brand-new PIN cannot bypass prior authentication."
+                    }
+                } else null,
                 onUnlock = { tryBiometricUnlock() }
             )
             if (showCorruptedVaultReset) {
@@ -256,28 +286,30 @@ fun VaultScreen(
                 VaultEmptyState(strings)
             } else {
                 visibleEntries.forEach { entry ->
-                    VaultEntryCard(
-                        strings = strings,
-                        entry = entry,
-                        onCopy = {
-                            ClipboardSafetyHelper.copyPassword(
-                                context,
-                                entry.password,
-                                strings.vaultCopiedToast
-                            )
-                        },
-                        onSpeak = {
-                            // Spell out secrets via offline Android TTS only — never a network TTS.
-                            voiceHelper.speakLocalOnly(
-                                PasswordGenerator.spellOut(
+                    key(entry.id) {
+                        VaultEntryCard(
+                            strings = strings,
+                            entry = entry,
+                            onCopy = {
+                                ClipboardSafetyHelper.copyPassword(
+                                    context,
                                     entry.password,
-                                    com.jombantu.app.ui.i18n.LanguageManager.language.value
-                                ),
-                                com.jombantu.app.ui.i18n.LanguageManager.language.value
-                            )
-                        },
-                        onDelete = { deleteTarget = entry }
-                    )
+                                    strings.vaultCopiedToast
+                                )
+                            },
+                            onSpeak = {
+                                // Spell out secrets via offline Android TTS only — never a network TTS.
+                                voiceHelper.speakLocalOnly(
+                                    PasswordGenerator.spellOut(
+                                        entry.password,
+                                        language
+                                    ),
+                                    language
+                                )
+                            },
+                            onDelete = { deleteTarget = entry }
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                 }
             }
@@ -301,26 +333,40 @@ fun VaultScreen(
         Spacer(Modifier.height(24.dp))
     }
 
-    if (showAddDialog) {
+    if (isUnlocked && showAddDialog) {
         AddVaultEntryDialog(
             strings = strings,
             initialAppLabel = packageFilter?.substringAfterLast('.')?.replaceFirstChar { it.uppercase() }
                 ?: "",
             onSave = { appLabel, username, password, notes ->
-                vault.saveOrUpdateEntry(
-                    appLabel = appLabel,
-                    packageName = packageFilter ?: appLabel,
-                    username = username,
-                    password = password,
-                    notes = notes
-                )
-                showAddDialog = false
+                val targetKey = packageFilter?.takeIf { it.isNotBlank() }
+                    ?: "manual:${java.util.UUID.randomUUID()}"
+                scope.launch {
+                    val ok = runCatching {
+                        withContext(Dispatchers.IO) {
+                            vault.saveOrUpdateEntry(
+                                appLabel = appLabel,
+                                packageName = targetKey,
+                                username = username,
+                                password = password,
+                                notes = notes
+                            )
+                        }
+                    }.isSuccess
+                    if (ok) {
+                        showAddDialog = false
+                    } else {
+                        android.widget.Toast.makeText(
+                            context, strings.errorGeneric, android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             },
             onDismiss = { showAddDialog = false }
         )
     }
 
-    if (showBackupDialog) {
+    if (isUnlocked && showBackupDialog) {
         BackupDialog(
             strings = strings,
             vault = vault,
@@ -328,25 +374,39 @@ fun VaultScreen(
         )
     }
 
-    deleteTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text(strings.vaultDeleteConfirmTitle, fontWeight = FontWeight.Bold) },
-            text = { Text("${target.appLabel} — ${target.username}\n${strings.vaultDeleteConfirmDesc}") },
-            confirmButton = {
-                TextButton(onClick = {
-                    vault.deleteEntry(target.id)
-                    deleteTarget = null
-                }) {
-                    Text(strings.vaultConfirm, color = MaterialTheme.colorScheme.error)
+    if (isUnlocked) {
+        deleteTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { deleteTarget = null },
+                title = { Text(strings.vaultDeleteConfirmTitle, fontWeight = FontWeight.Bold) },
+                text = { Text("${target.appLabel} — ${target.username}\n${strings.vaultDeleteConfirmDesc}") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val idToDelete = target.id
+                        scope.launch {
+                            val ok = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    vault.deleteEntry(idToDelete)
+                                }
+                            }.isSuccess
+                            deleteTarget = null
+                            if (!ok) {
+                                android.widget.Toast.makeText(
+                                    context, strings.errorGeneric, android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }) {
+                        Text(strings.vaultConfirm, color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteTarget = null }) {
+                        Text(strings.settingsCancel)
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) {
-                    Text(strings.settingsCancel)
-                }
-            }
-        )
+            )
+        }
     }
 
     if (showResetVaultConfirm) {
@@ -404,6 +464,7 @@ fun VaultScreen(
 private fun VaultLockedState(
     strings: AppStrings,
     showError: Boolean,
+    errorOverride: String? = null,
     onUnlock: () -> Unit
 ) {
     Surface(
@@ -460,7 +521,7 @@ private fun VaultLockedState(
             if (showError) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = strings.vaultUnlockFailed,
+                    text = errorOverride ?: strings.vaultUnlockFailed,
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold
@@ -515,7 +576,7 @@ private fun VaultEntryCard(
     onSpeak: () -> Unit,
     onDelete: () -> Unit
 ) {
-    var visible by remember { mutableStateOf(false) }
+    var visible by remember(entry.id) { mutableStateOf(false) }
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
 
     Surface(
@@ -560,8 +621,7 @@ private fun VaultEntryCard(
                 onValueChange = {},
                 readOnly = true,
                 label = {
-                    if (visible) Text(strings.vaultShowPassword)
-                    else Text(strings.vaultHidePassword)
+                    Text("密码 / Kata laluan / Password")
                 },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(
                     fontFamily = if (visible) FontFamily.Monospace else FontFamily.Default
@@ -736,10 +796,12 @@ private fun QuickGenerateCard(
             ?.takeIf { it.isNotBlank() }
             ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
     }
-    var generated by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    var generated by remember(packageName) { mutableStateOf<String?>(null) }
+    var usernameInput by remember(packageName) { mutableStateOf("") }
     var appLabel by remember(packageName) { mutableStateOf(appName) }
-    var showReplaceConfirm by remember { mutableStateOf(false) }
-    var showPasswords by remember { mutableStateOf(false) }
+    var replaceTarget by remember(packageName) { mutableStateOf<VaultEntry?>(null) }
+    var revealedIds by remember(packageName) { mutableStateOf(setOf<String>()) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -761,55 +823,78 @@ private fun QuickGenerateCard(
             )
             Spacer(Modifier.height(12.dp))
 
-            // Saved credentials come first with 1-tap Copy + Show/Hide —
-            // so the senior's existing password is never silently overwritten.
+            // Saved credentials come first with per-entry Show/Hide, Copy, and
+            // targeted Replace so multi-account apps never overwrite the wrong entry.
             existingEntries.forEach { entry ->
-                // Row is strictly [credential column + show/hide icon] — the
-                // full-width Copy button lives on its own line below so it can
-                // never be crushed by the Row weight.
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = entry.username.ifBlank { entry.appLabel },
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                        Text(
-                            text = if (showPasswords) entry.password else "••••••••",
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontFamily = if (showPasswords) FontFamily.Monospace else FontFamily.Default
-                            ),
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
+                key(entry.id) {
+                    val isEntryVisible = entry.id in revealedIds
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = entry.username.ifBlank { entry.appLabel },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = if (isEntryVisible) entry.password else "••••••••",
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontFamily = if (isEntryVisible) FontFamily.Monospace else FontFamily.Default
+                                ),
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        IconButton(onClick = {
+                            revealedIds = if (isEntryVisible) revealedIds - entry.id
+                            else revealedIds + entry.id
+                        }) {
+                            Icon(
+                                imageVector = if (isEntryVisible) Icons.Filled.VisibilityOff
+                                else Icons.Filled.Visibility,
+                                contentDescription = if (isEntryVisible) strings.vaultHidePassword
+                                else strings.vaultShowPassword,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
                     }
-                    IconButton(onClick = { showPasswords = !showPasswords }) {
-                        Icon(
-                            imageVector = if (showPasswords) Icons.Filled.VisibilityOff
-                            else Icons.Filled.Visibility,
-                            contentDescription = if (showPasswords) strings.vaultHidePassword
-                            else strings.vaultShowPassword,
-                            modifier = Modifier.size(26.dp)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SeniorButton(
+                            text = strings.vaultCopyPassword,
+                            onClick = {
+                                ClipboardSafetyHelper.copyPassword(
+                                    context,
+                                    entry.password,
+                                    strings.vaultCopiedToast
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
                         )
+                        if (generated != null) {
+                            SeniorButton(
+                                text = "替换 / Ganti",
+                                onClick = { replaceTarget = entry },
+                                modifier = Modifier.weight(0.65f),
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
+                    Spacer(Modifier.height(8.dp))
                 }
-                Spacer(Modifier.height(6.dp))
-                SeniorButton(
-                    text = strings.vaultCopyPassword,
-                    onClick = {
-                        ClipboardSafetyHelper.copyPassword(
-                            context,
-                            entry.password,
-                            strings.vaultCopiedToast
-                        )
-                    },
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
-                )
-                Spacer(Modifier.height(8.dp))
             }
 
             generated?.let { pwd ->
+                OutlinedTextField(
+                    value = usernameInput,
+                    onValueChange = { usernameInput = it },
+                    label = { Text(strings.vaultEntryDialogUsername, style = MaterialTheme.typography.bodySmall) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = pwd,
                     onValueChange = {},
@@ -819,94 +904,111 @@ private fun QuickGenerateCard(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(10.dp))
-                SeniorButton(
-                    text = strings.vaultCopyPassword,
-                    onClick = {
-                        ClipboardSafetyHelper.copyPassword(
-                            context,
-                            pwd,
-                            strings.vaultCopiedToast
-                        )
-                    },
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SeniorButton(
+                        text = strings.vaultCopyPassword,
+                        onClick = {
+                            ClipboardSafetyHelper.copyPassword(
+                                context,
+                                pwd,
+                                strings.vaultCopiedToast
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        containerColor = MaterialTheme.colorScheme.secondary,
+                        contentColor = MaterialTheme.colorScheme.onSecondary
+                    )
+                    SeniorButton(
+                        text = strings.vaultSaveButton,
+                        onClick = {
+                            scope.launch {
+                                val ok = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        vault.saveOrUpdateEntry(
+                                            appLabel = appLabel,
+                                            packageName = packageName,
+                                            username = usernameInput.trim(),
+                                            password = pwd,
+                                            notes = ""
+                                        )
+                                    }
+                                }.isSuccess
+                                if (ok) {
+                                    android.widget.Toast.makeText(
+                                        context, strings.vaultQuickSavedToast, android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context, strings.errorGeneric, android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
             }
 
             SeniorButton(
-                text = if (existingEntries.isEmpty()) strings.vaultQuickGenerateButton
-                else "生成并替换密码 / Jana & Ganti / Generate & Replace",
-                containerColor = if (existingEntries.isEmpty()) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.surfaceVariant,
-                contentColor = if (existingEntries.isEmpty()) MaterialTheme.colorScheme.onPrimary
-                else MaterialTheme.colorScheme.onSurfaceVariant,
+                text = strings.vaultQuickGenerateButton,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
                 onClick = {
-                    if (existingEntries.isEmpty()) {
-                        val pwd = PasswordGenerator.generate(PasswordGenerator.Mode.MEMORABLE)
-                        vault.saveOrUpdateEntry(
-                            appLabel = appLabel,
-                            packageName = packageName,
-                            username = "",
-                            password = pwd,
-                            notes = ""
-                        )
-                        generated = pwd
-                        android.widget.Toast.makeText(
-                            context, strings.vaultQuickSavedToast, android.widget.Toast.LENGTH_SHORT
-                        ).show()
-                    } else {
-                        // Overwriting a saved password is destructive — require
-                        // an explicit confirmation first.
-                        showReplaceConfirm = true
-                    }
+                    // Generate a preview first without silently overwriting or
+                    // saving an unapplied password before the senior uses it.
+                    generated = PasswordGenerator.generate(PasswordGenerator.Mode.MEMORABLE)
                 }
             )
         }
     }
 
-    if (showReplaceConfirm) {
-        AlertDialog(
-            onDismissRequest = { showReplaceConfirm = false },
-            title = { Text("替换已保存的密码？ / Ganti kata laluan tersimpan? / Replace saved password?", fontWeight = FontWeight.Bold) },
-            text = { Text("替换后将覆盖您已保存的密码——请确保您同时在应用/网站里更新它！\n\nMengganti akan memadam kata laluan tersimpan anda — pastikan anda juga mengemas kininya dalam app/laman web!\n\nReplacing will overwrite your saved password — make sure you also update it in the app/website!") },
-            confirmButton = {
-                TextButton(onClick = {
-                    val pwd = PasswordGenerator.generate(PasswordGenerator.Mode.MEMORABLE)
-                    val existing = vault.findEntriesForPackage(packageName).firstOrNull()
-                    if (existing != null) {
-                        vault.saveOrUpdateEntry(
-                            appLabel = appLabel,
-                            packageName = packageName,
-                            username = existing.username,
-                            password = pwd,
-                            notes = existing.notes,
-                            existingId = existing.id
-                        )
-                    } else {
-                        vault.saveOrUpdateEntry(
-                            appLabel = appLabel,
-                            packageName = packageName,
-                            username = "",
-                            password = pwd,
-                            notes = ""
-                        )
+    replaceTarget?.let { target ->
+        val pendingPwd = generated
+        if (pendingPwd != null) {
+            AlertDialog(
+                onDismissRequest = { replaceTarget = null },
+                title = { Text("替换已保存的密码？ / Ganti kata laluan? / Replace saved password?", fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "${target.appLabel} (${target.username.ifBlank { "-" }})\n\n" +
+                            "替换后将覆盖此账号已保存的密码——请确保您同时在应用/网站里更新它！\n\n" +
+                            "Replacing will overwrite this account's saved password — make sure you also update it in the app/website!"
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        scope.launch {
+                            val ok = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    vault.saveOrUpdateEntry(
+                                        appLabel = appLabel,
+                                        packageName = packageName,
+                                        username = target.username,
+                                        password = pendingPwd,
+                                        notes = target.notes,
+                                        existingId = target.id
+                                    )
+                                }
+                            }.isSuccess
+                            replaceTarget = null
+                            android.widget.Toast.makeText(
+                                context,
+                                if (ok) strings.vaultQuickSavedToast else strings.errorGeneric,
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }) {
+                        Text(strings.vaultConfirm, color = MaterialTheme.colorScheme.error)
                     }
-                    generated = pwd
-                    showReplaceConfirm = false
-                    android.widget.Toast.makeText(
-                        context, strings.vaultQuickSavedToast, android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                }) {
-                    Text(strings.vaultConfirm, color = MaterialTheme.colorScheme.error)
+                },
+                dismissButton = {
+                    TextButton(onClick = { replaceTarget = null }) {
+                        Text(strings.settingsCancel)
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showReplaceConfirm = false }) {
-                    Text(strings.settingsCancel)
-                }
-            }
-        )
+            )
+        }
     }
 }
 
@@ -925,6 +1027,7 @@ private fun BackupDialog(
     var isExportMode by remember { mutableStateOf(true) }
     var passphrase by remember { mutableStateOf("") }
     var passphraseConfirm by remember { mutableStateOf("") }
+    var showPassphrase by remember { mutableStateOf(false) }
     var backupCodeInput by remember { mutableStateOf("") }
     var backupCodeOutput by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -964,19 +1067,32 @@ private fun BackupDialog(
                         value = passphrase,
                         onValueChange = { passphrase = it },
                         label = { Text(strings.vaultBackupPassphrase, style = MaterialTheme.typography.bodySmall) },
+                        visualTransformation = if (showPassphrase) VisualTransformation.None
+                        else PasswordVisualTransformation(),
                         singleLine = true,
                         trailingIcon = {
-                            // 1-tap passphrase generator so seniors never
-                            // struggle typing an 8+ char passphrase.
-                            IconButton(onClick = {
-                                val generated = PasswordGenerator.generateBackupPassphrase()
-                                passphrase = generated
-                                passphraseConfirm = generated
-                            }) {
-                                Text(
-                                    text = "🎲",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { showPassphrase = !showPassphrase }) {
+                                    Icon(
+                                        imageVector = if (showPassphrase) Icons.Filled.VisibilityOff
+                                        else Icons.Filled.Visibility,
+                                        contentDescription = if (showPassphrase) strings.vaultHidePassword
+                                        else strings.vaultShowPassword
+                                    )
+                                }
+                                // 1-tap passphrase generator so seniors never
+                                // struggle typing an 8+ char passphrase.
+                                IconButton(onClick = {
+                                    val generated = PasswordGenerator.generateBackupPassphrase()
+                                    passphrase = generated
+                                    passphraseConfirm = generated
+                                    showPassphrase = true
+                                }) {
+                                    Text(
+                                        text = "🎲",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
                             }
                         }
                     )
@@ -984,6 +1100,8 @@ private fun BackupDialog(
                         value = passphraseConfirm,
                         onValueChange = { passphraseConfirm = it },
                         label = { Text(strings.vaultBackupPassphraseConfirm, style = MaterialTheme.typography.bodySmall) },
+                        visualTransformation = if (showPassphrase) VisualTransformation.None
+                        else PasswordVisualTransformation(),
                         singleLine = true
                     )
                     SeniorButton(
@@ -996,6 +1114,8 @@ private fun BackupDialog(
                                     val code = withContext(Dispatchers.Default) {
                                         vault.exportEncryptedBackup(passphrase)
                                     }
+                                    // Drop late export result if the vault locked mid-derivation.
+                                    if (!vault.isUnlocked) return@launch
                                     backupCodeOutput = code
                                     errorMessage = null
                                     ClipboardSafetyHelper.copyPassword(
@@ -1036,6 +1156,18 @@ private fun BackupDialog(
                         value = passphrase,
                         onValueChange = { passphrase = it },
                         label = { Text(strings.vaultBackupPassphrase, style = MaterialTheme.typography.bodySmall) },
+                        visualTransformation = if (showPassphrase) VisualTransformation.None
+                        else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassphrase = !showPassphrase }) {
+                                Icon(
+                                    imageVector = if (showPassphrase) Icons.Filled.VisibilityOff
+                                    else Icons.Filled.Visibility,
+                                    contentDescription = if (showPassphrase) strings.vaultHidePassword
+                                    else strings.vaultShowPassword
+                                )
+                            }
+                        },
                         singleLine = true
                     )
                     SeniorButton(
@@ -1050,6 +1182,7 @@ private fun BackupDialog(
                                             backupCodeInput, passphrase
                                         )
                                     }
+                                    if (!vault.isUnlocked) return@launch
                                     importedCount = count
                                     errorMessage = null
                                 } catch (e: Exception) {

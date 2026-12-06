@@ -118,6 +118,7 @@ export const PORTAL_HTML = `<!DOCTYPE html>
   .chatrow{display:flex;gap:8px;margin-top:8px}
   .chatrow input{flex:1;border:1px solid var(--line);border-radius:12px;padding:11px 12px;font:inherit;font-size:15px}
   .chatrow button{border:0;border-radius:12px;padding:0 16px;font-weight:800;cursor:pointer;font-size:15px}
+  .privnote{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.45}
   #sendBtn{background:var(--brand);color:#fff}
   #micBtn{background:#0b7285;color:#fff}
   #micBtn.rec{background:var(--red);animation:pulse 1.2s infinite}
@@ -168,7 +169,7 @@ export const PORTAL_HTML = `<!DOCTYPE html>
         <div class="feat"><b>🚨 TAC/OTP &amp; .apk Scam Guard</b><p>Detects TAC/OTP requests, fake prizes and .apk download links, then warns loudly in the senior's language.</p></div>
         <div class="feat"><b>🔒 100% On-Device Vault</b><p>Passwords are generated, stored and unlocked with fingerprint using Android Keystore AES-256-GCM. Zero cloud, zero network.</p></div>
         <div class="feat"><b>🌐 Live Screen Translation</b><p>One tap translates any BM/EN screen into 中文 / BM / EN using ILMU — cached so static screens never burn tokens.</p></div>
-        <div class="feat"><b>🎤 Warm Voice Companion</b><p>Hold-to-talk in Mandarin, BM, English or Manglish — answered by ILMU speech-to-text, chat and natural voice.</p></div>
+        <div class="feat"><b>🎤 Warm Voice Companion</b><p>Tap-to-talk in Mandarin, BM, English or Manglish — answered by ILMU speech-to-text, chat and natural voice.</p></div>
       </div>
 
       <p class="note">🔒 <b>Privacy by design:</b> this page and the APK never contain an ILMU API key — every AI request goes through this site's secure proxy. The Android vault stores passwords only on the device, hardware-encrypted.</p>
@@ -256,6 +257,7 @@ export const PORTAL_HTML = `<!DOCTYPE html>
                 <button id="micBtn" title="Speak">🎤</button>
                 <button id="sendBtn" title="Send">➤</button>
               </div>
+              <div class="privnote">🔒 Demo chat &amp; voice are <b>redacted in your browser first</b> (emails, IC numbers, TAC/OTP codes and long numbers are masked) before being sent transiently to YTL ILMU Cloud. Never enter real passwords or TAC codes — this is a public demo.</div>
               <div class="vault">
                 <h4>🔒 Offline Password Vault — Browser Demo Preview</h4>
                 <p class="sub">Browser demo preview — the Android APK uses a 128-word list + Android Keystore AES-256-GCM (hardware-backed, never leaves the device). Here, a password is generated and encrypted with <b>AES-256-GCM</b> in your browser.</p>
@@ -302,6 +304,10 @@ var LANG=(function(){ // match the visitor's browser language by default
   return 'en';
 })(), MODE='fb';
 var fbSteps=null, fbStepIdx=-1, chatHistory=[], vaultCipher=null, vaultPass=null, currentAudio=null, currentAudioUrl=null, currentFbTarget=null, currentFbLabel='';
+// Generation counters: bumping one cancels all in-flight async work tied to
+// it (speak audio, guidance steps, recordings) so switching tabs never plays
+// stale audio or draws stale red boxes.
+var speakGen=0, fbGen=0, fbStepTimer=null, recTimer=null, recDiscarded=false;
 
 var I18N={
   zh:{navFb:'Facebook 发帖',navNotice:'通知翻译',navBank:'隐私护盾',navChat:'语音助手',
@@ -370,6 +376,11 @@ function applyLang(){
 }
 function setMode(m){
   MODE=m;
+  // Clean cancellation: discard any in-flight recording, invalidate pending
+  // guidance steps and stop audio so nothing from the previous tab leaks over.
+  stopRecording(true);
+  fbGen++;
+  clearTimeout(fbStepTimer); fbStepTimer=null;
   document.querySelectorAll('.navbar button').forEach(function(b){b.classList.toggle('on',b.dataset.mode===m);});
   document.querySelectorAll('.mode-page').forEach(function(p){p.classList.toggle('on',p.id==='page-'+m);});
   hideRedBox(); stopAudio();
@@ -390,6 +401,7 @@ function apiChat(model,messages){
     .then(function(j){return (j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||'';});
 }
 function stopAudio(){
+  speakGen++; // invalidate any in-flight /v1/audio/speech fetch for this tab
   if(currentAudio){try{currentAudio.pause();}catch(e){} currentAudio=null;}
   if(currentAudioUrl){try{URL.revokeObjectURL(currentAudioUrl);}catch(e){} currentAudioUrl=null;}
   if(window.speechSynthesis){try{speechSynthesis.cancel();}catch(e){}}}
@@ -400,10 +412,13 @@ function fallbackSpeak(text){
 }
 function speak(text){
   stopAudio();
+  var myGen=speakGen; // captured BEFORE the fetch: a later stopAudio() (mode
+  // switch) must prevent this audio from ever playing.
   return fetch('/v1/audio/speech',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({model:'ilmu-tts-v2.1',input:text,voice:'nova'})})
     .then(function(r){if(!r.ok)throw new Error('tts '+r.status);
       return r.blob().then(function(b){
+        if(myGen!==speakGen)return; // tab switched mid-fetch: drop the audio
         currentAudioUrl=URL.createObjectURL(b);
         currentAudio=new Audio(currentAudioUrl);
         // Safari (macOS/iOS) rejects play() until a user gesture; fall back to
@@ -412,6 +427,7 @@ function speak(text){
         if(p&&p.catch)p.catch(function(){fallbackSpeak(text);});
       });})
     .catch(function(){ // Web Speech API fallback (zero-latency, offline)
+      if(myGen!==speakGen)return;
       fallbackSpeak(text);});
 }
 function parseJsonBlock(txt){
@@ -420,6 +436,36 @@ function parseJsonBlock(txt){
   var o=txt.indexOf('{'),f=txt.lastIndexOf('}');
   if(o>=0&&f>o){try{return JSON.parse(txt.slice(o,f+1));}catch(x){}}
   throw new Error('no JSON in model output');
+}
+/* ---------- client-side PII redaction (mirrors Android Redactor.scrub) ----------
+   Applied BEFORE anything is pushed into chatHistory or sent to the proxy, so
+   raw emails / NRIC / TAC codes / long account numbers never leave the browser.
+   Order matters: NRIC (dashes) and TAC-adjacent codes are masked before the
+   generic 9+ digit rule; short prices and dates are never touched. */
+var EMAIL_RE=/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+// Malaysian NRIC: 6 digits (valid YYMMDD) - 2 place-of-birth digits - 4 digits.
+var NRIC_RE=/\\b(\\d{2})(\\d{2})(\\d{2})-\\d{2}-\\d{4}\\b/g;
+// TAC/OTP/verification code / 验证码 keyword followed within ~24 chars by 4-8 digits.
+var TAC_RE=/((?:\\b(?:tac|otp|kod\\s+pengesahan|verification\\s+code|pin\\s+code)\\b|验证码|密码)[^\\d\\n]{0,24})(\\d{4}(?:\\d{1,4})?)(?=\\D|$)/gi;
+// 9+ digit runs (spaces/dashes allowed) — account/card/IBAN numbers.
+var LONGNUM_RE=/\\d[\\d\\s-]{8,}\\d/g;
+function nricOk(mm,dd){ // valid month 01-12 and day 01-31
+  return mm>=1&&mm<=12&&dd>=1&&dd<=31;
+}
+function redactPii(text){
+  text=String(text||'');
+  text=text.replace(EMAIL_RE,'[EMAIL]');
+  text=text.replace(NRIC_RE,function(m,yy,mm,dd){
+    return nricOk(parseInt(mm,10),parseInt(dd,10))?'[IC]':m;
+  });
+  // TAC/OTP near a keyword: mask only the digits, keep the surrounding words.
+  text=text.replace(TAC_RE,function(m,kw,digits){return kw+'••••';});
+  text=text.replace(LONGNUM_RE,function(m){
+    // Never touch already-redacted placeholders or RM prices.
+    if(m.indexOf('[IC]')>=0)return m;
+    return '[NUM]';
+  });
+  return text;
 }
 
 /* ---------- MODE 1: Facebook step-by-step guidance ---------- */
@@ -433,6 +479,7 @@ function resetFb(){
 }
 function startGuidance(){
   resetFb();
+  var myFb=++fbGen; // a setMode() bump cancels everything scheduled below
   $('fbStatus').textContent='⏳ ilmu-glm-5.3-flash is planning the steps…';
   var targetName={zh:'Simplified Chinese (中文)',bm:'Bahasa Melayu',en:'English'}[LANG];
   var prompt='You are JomBantu, a step-by-step phone guide for a Malaysian senior. '+
@@ -441,29 +488,41 @@ function startGuidance(){
     'where instruction is a short, warm, simple guide in '+targetName+' (max 20 words, plain text, no quotes inside).';
   apiChat('ilmu-glm-5.3-flash',[{role:'user',content:prompt}])
     .then(function(c){
+      if(myFb!==fbGen||MODE!=='fb')return;
       var arr=parseJsonBlock(c);
       if(!Array.isArray(arr)||arr.length<3)throw new Error('bad steps');
       fbSteps=arr.slice(0,3);
       $('fbStatus').textContent='✅ Steps planned live by ilmu-glm-5.3-flash';
     })
     .catch(function(){
+      if(myFb!==fbGen||MODE!=='fb')return;
       fbSteps=FALLBACK_STEPS[LANG]||FALLBACK_STEPS.en;
       $('fbStatus').textContent='⚠️ '+t('guideFail');
     })
-    .then(function(){fbStepIdx=-1;nextStep();});
+    .then(function(){
+      if(myFb!==fbGen||MODE!=='fb')return; // switched tabs mid-planning
+      fbStepIdx=-1;nextStep();
+    });
 }
 function nextStep(){
   fbStepIdx++;
   if(!fbSteps)return;
+  if(MODE!=='fb')return;
   if(fbStepIdx>=fbSteps.length){finishGuidance();return;}
   var st=fbSteps[fbStepIdx];
   var el=$('fbComposerPrompt');
   if(st.target==='text')el=$('fbTextarea');
   if(st.target==='post')el=$('fbPostBtn');
   if(!el){nextStep();return;}
+  var expectedIdx=fbStepIdx;
   try{el.scrollIntoView({block:'center',behavior:'smooth'});}catch(e){}
-  setTimeout(function(){drawRedBox(el,
-    t('step')+' '+(fbStepIdx+1)+' '+t('of')+' '+fbSteps.length+': '+st.instruction+' — '+t('tapHere'));},350);
+  clearTimeout(fbStepTimer);
+  var myFb=fbGen; // nextStep runs for the current guidance session only
+  fbStepTimer=setTimeout(function(){
+    if(myFb!==fbGen||MODE!=='fb'||fbStepIdx!==expectedIdx)return; // stale step
+    drawRedBox(el,
+      t('step')+' '+(fbStepIdx+1)+' '+t('of')+' '+fbSteps.length+': '+st.instruction+' — '+t('tapHere'));
+  },350);
   speak(st.instruction);
 }
 function advanceFbStep(){
@@ -510,15 +569,24 @@ var SCAM_RE=/\\.apk\\b|\\b(?:pdrm|lhdn|bank\\s+negara|polis\\s+diraja)\\b[^.]{0,
 // A negation shortly before the sharing verb ("Do not share", "Jangan
 // kongsi", "切勿告诉") marks a legitimate bank reminder, not a scam.
 var SCAM_NEG_RE=/(?:do\\s+not|don['’]t|never|jangan|切勿|不要|请勿)[\\s\\S]{0,28}(?:\\b(?:beri|berikan|sebutkan|kongsi|share|provide|send|reveal)\\b|输入|告诉我|告诉|告訴|提供|发给我|转发)/i;
+// Clause separators: punctuation plus adversative words — "Do not worry, BUT
+// send me your TAC" must not be exempted by the leading negation.
+var CLAUSE_SPLIT_RE=/[,;.!?，；。！？]|\\b(?:but|however|tetapi|tapi|namun)\\b|但是|不过/g;
 function looksLikeScam(text){
   text=String(text||'');
-  // Line-by-line: a negation on one unrelated line must not mask a real
-  // scam on another line.
+  // Line-by-line AND clause-by-clause: a negation in an earlier clause
+  // ("Do not worry", "不要告诉别人") must never suppress a sharing request
+  // in a later clause of the same line; the negation exemption only applies
+  // within the very clause that contains the sharing request.
   var lines=text.split('\\n');
   for(var i=0;i<lines.length;i++){
     var line=lines[i];
     if(SCAM_RE.test(line))return true;
-    if(SCAM_SHARE_RE.test(line)&&!SCAM_NEG_RE.test(line))return true;
+    var clauses=line.split(CLAUSE_SPLIT_RE);
+    for(var c=0;c<clauses.length;c++){
+      var clause=clauses[c];
+      if(SCAM_SHARE_RE.test(clause)&&!SCAM_NEG_RE.test(clause))return true;
+    }
   }
   return false;
 }
@@ -580,6 +648,9 @@ function removeLastSysMsg(){
 }
 function sendChat(text){
   text=(text||'').trim(); if(!text)return;
+  // Scrub BEFORE storing or sending: raw PII never reaches chatHistory
+  // (persisted in this tab) nor the /v1/chat/completions proxy call.
+  text=redactPii(text);
   addMsg('user',text); chatHistory.push({role:'user',content:text});
   $('chatInput').value='';
   addMsg('sys','⏳ ilmu-glm-5.3 is thinking…');
@@ -595,21 +666,36 @@ function sendChat(text){
 }
 /* microphone: MediaRecorder -> /v1/audio/transcriptions (ilmu-asr-v4.2) */
 var mediaRec=null, recChunks=[], recStream=null;
+// Central stop path: stops the recorder + all mic tracks, clears the 30s cap
+// timer and the .rec button state. When discard is true (mode switch), the
+// onstop handler skips transcribing entirely.
+function stopRecording(discard){
+  var wasActive=Boolean(mediaRec&&mediaRec.state!=='inactive');
+  recDiscarded=Boolean(discard);
+  if(recTimer){clearTimeout(recTimer);recTimer=null;}
+  if(wasActive){try{mediaRec.stop();}catch(e){}}
+  if(recStream){try{recStream.getTracks().forEach(function(tr){tr.stop();});}catch(e){} recStream=null;}
+  if(mediaRec)try{$('micBtn').classList.remove('rec');}catch(e){}
+}
 function toggleMic(){
-  if(mediaRec&&mediaRec.state==='recording'){mediaRec.stop();return;}
+  if(mediaRec&&mediaRec.state==='recording'){stopRecording(false);return;}
   if(!navigator.mediaDevices||!window.MediaRecorder){addMsg('sys','⚠️ Microphone not supported in this browser — please type instead.');return;}
   navigator.mediaDevices.getUserMedia({audio:true})
     .then(function(stream){
-      recStream=stream; recChunks=[];
+      if(MODE!=='chat'){ // user switched tabs while the permission prompt was open
+        stream.getTracks().forEach(function(tr){tr.stop();});
+        return;
+      }
+      recStream=stream; recChunks=[]; recDiscarded=false;
       mediaRec=new MediaRecorder(stream);
       mediaRec.ondataavailable=function(e){if(e.data.size)recChunks.push(e.data);};
       mediaRec.onstop=function(){
-        try{recStream.getTracks().forEach(function(tr){tr.stop();});}catch(e){}
+        try{if(recStream)recStream.getTracks().forEach(function(tr){tr.stop();});}catch(e){}
         $('micBtn').classList.remove('rec');
         removeLastSysMsg(); // clear the 🔴 Recording… bubble
+        if(recDiscarded)return; // cancelled by setMode: never transcribe it
         var mime=(mediaRec.mimeType||'audio/webm').toLowerCase();
-        // Safari records audio/mp4 — the filename extension must match the
-        // container or upstream ASR may reject/miss the audio.
+        // Safari records audio/mp4 — match filename extension to container.
         var ext='audio.webm';
         if(mime.indexOf('mp4')>=0||mime.indexOf('m4a')>=0)ext='audio.m4a';
         else if(mime.indexOf('ogg')>=0)ext='audio.ogg';
@@ -623,6 +709,7 @@ function toggleMic(){
           .then(function(j){
             var msgs=$('chatLog').querySelectorAll('.msg.sys');
             if(msgs.length)msgs[msgs.length-1].remove();
+            if(recDiscarded||MODE!=='chat')return;
             if(j&&j.text){sendChat(j.text);}
           })
           .catch(function(err){
@@ -633,6 +720,9 @@ function toggleMic(){
       mediaRec.start();
       $('micBtn').classList.add('rec');
       addMsg('sys','🔴 '+t('listenRec'));
+      // 30s hard cap: a forgotten recording must never silently overflow the
+      // 5 MB proxy limit — stop (and transcribe) at the boundary.
+      recTimer=setTimeout(function(){stopRecording(false);},30000);
     })
     .catch(function(){addMsg('sys','⚠️ Could not access the microphone. Please type instead.');});
 }
@@ -641,9 +731,11 @@ function b64(buf){var bytes=new Uint8Array(buf),s='';for(var i=0;i<bytes.length;
 function unb64(str){var s=atob(str),bytes=new Uint8Array(s.length);for(var i=0;i<s.length;i++)bytes[i]=s.charCodeAt(i);return bytes;}
 var VAULT_WORDS=['angsa','batu','cempaka','durian','embun','flora','gajah','harimau','indah','jagung','kenanga','lebah','matahari','nilam','oren','pantai','quantum','rotan','senja','tembusu','ubi','vanda','wau','xenia','yuran','zebra'];
 function genPassword(){
+  // 3 words + 4 digits, mirroring the Android passphrase shape
+  // (word-word-word-1234) while staying a clearly-labelled browser demo.
   function word(){var a=new Uint32Array(1);crypto.getRandomValues(a);return VAULT_WORDS[a[0]%VAULT_WORDS.length];}
-  function num(){var a=new Uint32Array(1);crypto.getRandomValues(a);return a[0]%90+10;}
-  return word()+'-'+num()+'-'+word()+'-'+num();
+  function digits(){var a=new Uint32Array(1);crypto.getRandomValues(a);return String(a[0]%9000+1000);}
+  return word()+'-'+word()+'-'+word()+'-'+digits();
 }
 function deriveKey(pass,salt){
   var enc=new TextEncoder();
@@ -673,16 +765,23 @@ function vaultReveal(){
     .then(function(key){return crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(vaultCipher.iv)},key,unb64(vaultCipher.ct));})
     .then(function(pt){
       var plain=new TextDecoder().decode(pt);
+      vaultPass=plain; $('vaultCopy').disabled=false; // re-arm Copy on success
       $('vaultOut').classList.add('on');
       $('vaultOut').textContent='🔓 Decrypted locally with your passphrase: '+plain+' — never sent anywhere.';
     })
-    .catch(function(){$('vaultOut').classList.add('on');$('vaultOut').textContent='⚠️ Wrong passphrase — cannot decrypt (this is the point of encryption!).';});
+    .catch(function(){
+      // Wrong passphrase: forget the last revealed plaintext so Copy can no
+      // longer leak the previously decrypted password.
+      vaultPass=null; $('vaultCopy').disabled=true;
+      $('vaultOut').classList.add('on');
+      $('vaultOut').textContent='⚠️ Wrong passphrase — cannot decrypt (this is the point of encryption!).';});
 }
 function vaultCopy(){
   if(!vaultPass)return;
-  var done=function(){ $('vaultCopy').textContent='Copied ✓';setTimeout(function(){$('vaultCopy').textContent='Copy';},1500);};
-  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(vaultPass).then(done,done);}
-  else{done();}
+  var ok=function(){ $('vaultCopy').textContent='Copied ✓';setTimeout(function(){$('vaultCopy').textContent='Copy';},1500);};
+  var fail=function(){ $('vaultCopy').textContent='Copy failed';setTimeout(function(){$('vaultCopy').textContent='Copy';},1500);};
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(vaultPass).then(ok,fail);}
+  else{fail();} // no clipboard API: never claim success
 }
 
 /* ---------- health check ---------- */

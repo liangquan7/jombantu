@@ -2,6 +2,7 @@ package com.jombantu.app.translation
 
 import android.content.Context
 import com.jombantu.app.accessibility.ElderAccessibilityService
+import com.jombantu.app.accessibility.PrivacyShieldState
 import com.jombantu.app.api.IlmuApiClient
 import com.jombantu.app.api.PrivacyConsentRequiredException
 import com.jombantu.app.model.TranslatedItem
@@ -13,11 +14,10 @@ import com.jombantu.app.overlay.BannerKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 /**
  * One-tap screen translation: extracts the visible UI tree via the accessibility
@@ -57,17 +57,24 @@ class ScreenTranslator(
     private val apiClient = IlmuApiClient.get(appContext)
     private val voiceHelper = VoiceHelper.get(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val translationMutex = Mutex()
+
+    /** Cancel-and-replace: only the LATEST translate/clear request wins. */
+    private var activeJob: Job? = null
+    private val translationGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun translateCurrentScreen() {
-        scope.launch {
-            translationMutex.withLock {
-                executeTranslation()
+        val myGen = translationGen.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            try {
+                executeTranslation(myGen)
+            } catch (e: CancellationException) {
+                throw e
             }
         }
     }
 
-    private suspend fun executeTranslation() {
+    private suspend fun executeTranslation(myGen: Long) {
         val strings = com.jombantu.app.ui.i18n.stringsFor(LanguageManager.language.value)
         val language: AppLanguage = LanguageManager.language.value
 
@@ -88,7 +95,7 @@ class ScreenTranslator(
         val snapshot = service.captureScreenSnapshot()
         if (snapshot == null) {
             when (service.currentShieldState) {
-                com.jombantu.app.accessibility.PrivacyShieldState.PAUSED -> {
+                PrivacyShieldState.PAUSED -> {
                     bridge.showBanner(BannerKind.PRIVACY, strings.privacyPaused, false)
                     bridge.speak(strings.privacyPaused)
                 }
@@ -110,6 +117,26 @@ class ScreenTranslator(
             language
         )
 
+        // Privacy consent gate BEFORE any screenshot: when consent was revoked,
+        // only the local (offline) scam warning may be surfaced — no screenshot
+        // is ever captured and no cloud call is ever attempted.
+        if (!IlmuApiClient.isPrivacyConsentAccepted(appContext)) {
+            if (localScam != null) {
+                val warning = "${strings.scamWarningTitle} $localScam"
+                bridge.showBanner(BannerKind.SCAM, warning, false)
+                bridge.speak(warning)
+            } else {
+                val consentNotice = when (language) {
+                    AppLanguage.ZH -> "请在「设置」页重新开启隐私同意后再使用翻译"
+                    AppLanguage.BM -> "Sila aktifkan semula persetujuan privasi di halaman Tetapan sebelum menggunakan terjemahan."
+                    AppLanguage.EN -> "Please re-enable the privacy consent on the Setup page before using translation."
+                }
+                bridge.showBanner(BannerKind.INSTRUCTION, consentNotice, false)
+                bridge.speak(consentNotice)
+            }
+            return
+        }
+
         val foreignNodes = if (translatable.isEmpty()) {
             emptyList()
         } else {
@@ -122,12 +149,29 @@ class ScreenTranslator(
         // long native-language articles skip vision to stay instant.
         val hasSubstantialForeign = foreignNodes.any { it.visibleText.length >= 20 } ||
             foreignNodes.sumOf { it.visibleText.length } >= 36
-        val isLongNativePage = foreignNodes.isEmpty() &&
-            translatable.sumOf { it.visibleText.length } >= 120
+        // Readable native page: no foreign text AND at least 2 non-noise text
+        // nodes totalling 40+ chars — short readable native screens skip the
+        // (slow, privacy-sensitive) full screenshot path entirely.
+        val nonNoiseNative = translatable.filterNot { isUiChromeOrA11yNoise(it.visibleText) }
+        val isReadableNativePage = foreignNodes.isEmpty() &&
+            nonNoiseNative.size >= 2 &&
+            nonNoiseNative.sumOf { it.visibleText.length } >= 40
+
+        // Snapshot pre-call window context: results are only rendered/spoken
+        // when the user is still on the SAME window in the SAME language.
+        val snapPkg = snapshot.packageName
+        val snapGen = service.windowGeneration.get()
+
+        suspend fun stillCurrent(): Boolean =
+            myGen == translationGen.get() &&
+                service.currentForegroundPackage() == snapPkg &&
+                service.windowGeneration.get() == snapGen &&
+                service.currentShieldState != PrivacyShieldState.PAUSED &&
+                LanguageManager.language.value == language
 
         try {
-            if (!hasSubstantialForeign && !isLongNativePage && localScam == null) {
-                if (attemptVisionTranslation(service, language)) return
+            if (!hasSubstantialForeign && !isReadableNativePage && localScam == null) {
+                if (attemptVisionTranslation(service, language) { stillCurrent() }) return
             }
 
             if (foreignNodes.isEmpty()) {
@@ -150,6 +194,7 @@ class ScreenTranslator(
             }
 
             val result = apiClient.translateNodes(foreignNodes, language)
+            if (!stillCurrent()) return
             // Model scam warning wins; otherwise fall back to the local check
             // computed over ALL visible text (not just foreign nodes). Computed
             // IMMEDIATELY so the empty-result early returns below never
@@ -267,10 +312,13 @@ class ScreenTranslator(
      * asks the vision model to translate any foreign text. Returns true when a
      * result (or scam alert) was shown and the caller must stop; false when the
      * caller should continue with the normal accessibility-text path.
+     * [isStillCurrent] aborts rendering when the user left the window,
+     * switched language, or a newer translation request replaced this one.
      */
     private suspend fun attemptVisionTranslation(
         service: ElderAccessibilityService,
-        language: AppLanguage
+        language: AppLanguage,
+        isStillCurrent: suspend () -> Boolean
     ): Boolean {
         try {
             // captureCompressedScreenshotBase64 enforces the strict Privacy
@@ -281,6 +329,7 @@ class ScreenTranslator(
             ) ?: return false
 
             val (translatedText, scamWarning) = apiClient.translateScreenshot(jpegBase64, language)
+            if (!isStillCurrent()) return true
             if (scamWarning != null) {
                 val strings = com.jombantu.app.ui.i18n.stringsFor(language)
                 val warning = "${strings.scamWarningTitle} $scamWarning"
@@ -436,12 +485,15 @@ class ScreenTranslator(
     }
 
     fun clearTranslation() {
-        scope.launch {
-            translationMutex.withLock {
-                bridge.clearTranslations()
-                bridge.clearBanner()
-            }
-        }
+        // Cancel-and-replace: bump the generation so any in-flight translation
+        // aborts before rendering, then clear visuals SYNCHRONOUSLY — never
+        // queued behind a long-running network job.
+        translationGen.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
+        voiceHelper.stopSpeaking()
+        bridge.clearTranslations()
+        bridge.clearBanner()
     }
 
     fun shutdown() {

@@ -122,6 +122,11 @@ class PassthroughHighlightView(context: Context) : View(context) {
     // Reused across frames so the 60fps pulse animation never allocates Paths.
     private val arrowPath = android.graphics.Path()
 
+    // Window origin on screen: the overlay window may not start at (0,0) on
+    // notched/cutout or split-screen displays, so every screen-coordinate rect
+    // must be offset by this before drawing.
+    private val windowLoc = IntArray(2)
+
     // --------------------------------------------------------------------------
     // Public API (called from the service on the main thread)
     // --------------------------------------------------------------------------
@@ -177,21 +182,29 @@ class PassthroughHighlightView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        // Screen-coordinate rects (from the accessibility tree) must be shifted
+        // by the overlay window's own origin so boxes stay pixel-aligned on
+        // notched/cutout and split-screen displays.
+        getLocationOnScreen(windowLoc)
+        val offX = -windowLoc[0]
+        val offY = -windowLoc[1]
+
         // Translation capsules (with vertical collision avoidance so adjacent
         // capsules never stack on top of each other).
         val placedRects = mutableListOf<RectF>()
         translationBadges.forEach { item ->
-            drawTranslationBadge(canvas, item, placedRects)
+            drawTranslationBadge(canvas, item, placedRects, offX, offY)
         }
 
         // Pulsing guidance box + label + arrow.
         highlight?.let { h ->
-            drawPulsingBox(canvas, h)
+            drawPulsingBox(canvas, h, offX, offY)
         }
     }
 
-    private fun drawPulsingBox(canvas: Canvas, h: Highlight) {
+    private fun drawPulsingBox(canvas: Canvas, h: Highlight, offX: Int, offY: Int) {
         val box = Rect(h.targetRect)
+        box.offset(offX, offY)
         // Slight outward padding so the stroke rings the button nicely.
         box.inset(-(4f * density).toInt(), -(4f * density).toInt())
         clampToScreen(box)
@@ -270,10 +283,16 @@ class PassthroughHighlightView(context: Context) : View(context) {
     private fun drawTranslationBadge(
         canvas: Canvas,
         item: TranslatedItem,
-        placedRects: MutableList<RectF>
+        placedRects: MutableList<RectF>,
+        offX: Int,
+        offY: Int
     ) {
         if (item.translatedText.isBlank()) return
         if (item.translatedText == item.originalText) return
+
+        val nodeLeft = item.bounds.left + offX
+        val nodeBottom = item.bounds.bottom + offY
+        val nodeTop = item.bounds.top + offY
 
         val singleLineMax = screenW * 0.78f
         var lines = wrapText(item.translatedText, translationPaint, singleLineMax)
@@ -297,13 +316,13 @@ class PassthroughHighlightView(context: Context) : View(context) {
         // Prefer placing the badge just below the node; clamp on-screen and
         // collision-shift downwards if it overlaps the node itself.
         val left = clamp(
-            item.bounds.left.toFloat(),
+            nodeLeft.toFloat(),
             6f * density,
             screenW - badgeW - 6f * density
         )
-        var top = item.bounds.bottom + 4f * density
+        var top = nodeBottom + 4f * density
         if (top + badgeH > screenH - 8f * density) {
-            top = max(statusBarHeight() + 4f * density, item.bounds.top - badgeH - 4f * density)
+            top = max(statusBarHeight() + 4f * density, nodeTop - badgeH - 4f * density)
         }
         if (top < 0) top = 4f * density
 
@@ -404,6 +423,17 @@ class PassthroughHighlightView(context: Context) : View(context) {
         max(min(value, max), min)
 
     private fun statusBarHeight(): Float {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val wm = context.getSystemService(android.content.Context.WINDOW_SERVICE)
+                as? android.view.WindowManager
+            if (wm != null) {
+                val insets = wm.currentWindowMetrics.windowInsets
+                    .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars())
+                if (insets.top > 0) return insets.top.toFloat()
+            }
+            return 24f * density
+        }
+        @android.annotation.SuppressLint("InternalInsetResource", "DiscouragedApi")
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (resId > 0) resources.getDimensionPixelSize(resId).toFloat() else 24f * density
     }

@@ -72,6 +72,9 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
 
     val isUnlocked: Boolean get() = _isUnlockedState.value
 
+    /** True when an encrypted vault file already exists on disk. */
+    fun hasExistingVault(): Boolean = vaultFile.exists()
+
     // ------------------------------------------------------------------
     // AndroidKeyStore AES-256-GCM master key
     // ------------------------------------------------------------------
@@ -360,9 +363,12 @@ class KeystoreVaultRepository private constructor(private val context: Context) 
     @Synchronized
     fun resetVaultWithBackup(): Boolean {
         if (vaultFile.exists()) {
-            val backup = File(context.filesDir, "vault_corrupted.bak")
+            val backup = File(
+                context.filesDir,
+                "vault_corrupted_${System.currentTimeMillis()}.bak"
+            )
             try {
-                vaultFile.copyTo(backup, overwrite = true)
+                vaultFile.copyTo(backup, overwrite = false)
             } catch (e: Exception) {
                 return false
             }

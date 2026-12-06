@@ -43,12 +43,14 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        // Release builds run against the hosted proxy URL with a blank key.
+        // Release builds run strictly against the production hosted proxy URL
+        // with a blank key; local.properties overrides apply to debug ONLY so a
+        // dev localhost URL can never accidentally ship inside a Release APK.
         buildConfigField("String", "ILMU_API_KEY", "\"\"")
         buildConfigField(
             "String",
             "API_BASE_URL",
-            "\"${localProperties.getProperty("API_BASE_URL") ?: "https://jombantu-ilmu.jombantu-cloud.workers.dev/v1"}\""
+            "\"https://jombantu-ilmu.jombantu-cloud.workers.dev/v1\""
         )
     }
 
@@ -58,6 +60,11 @@ android {
                 "String",
                 "ILMU_API_KEY",
                 "\"${localProperties.getProperty("ILMU_API_KEY") ?: ""}\""
+            )
+            buildConfigField(
+                "String",
+                "API_BASE_URL",
+                "\"${localProperties.getProperty("API_BASE_URL") ?: "https://jombantu-ilmu.jombantu-cloud.workers.dev/v1"}\""
             )
         }
         release {

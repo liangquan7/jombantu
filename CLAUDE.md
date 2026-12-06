@@ -21,7 +21,7 @@ We are building **JomBantu (贴心助手)** — an **Android native (Kotlin + Je
 
 ---
 
-## 2. Verified ILMU Multimodal API Contract (All 5 Models Tested `200 OK`)
+## 2. Verified ILMU Multimodal API Contract (All 6 Models Tested `200 OK`)
 
 Base URL (OpenAI-compatible): `https://api.ilmu.ai/v1`  
 Auth header: `Authorization: Bearer <ILMU_API_KEY>`
@@ -45,7 +45,7 @@ Auth header: `Authorization: Bearer <ILMU_API_KEY>`
 - **Java**: Java 21 LTS (`21.0.9`)
 - **Node.js & Python**: Installed (`node`, `python 3.13`)
 - **Gradle Settings**:
-  - `minSdk = 26`, `compileSdk = 36` (or `35`), `targetSdk = 35`
+  - `minSdk = 26`, `compileSdk = 37`, `targetSdk = 36`
   - Store `sdk.dir=D\:\\AndroidSDK` and dev `ILMU_API_KEY` only in gitignored `android/local.properties`.
 
 ---

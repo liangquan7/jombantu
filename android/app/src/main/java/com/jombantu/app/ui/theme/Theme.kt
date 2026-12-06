@@ -11,7 +11,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-// Warm emerald + amber eldercare palette, tuned for WCAG AAA contrast in both modes.
+// Warm emerald + amber eldercare palette, tuned for high contrast (WCAG AA+ normal text / AAA large text) in both modes.
 private val LightColors = lightColorScheme(
     primary = Color(0xFF0D6E66),
     onPrimary = Color.White,

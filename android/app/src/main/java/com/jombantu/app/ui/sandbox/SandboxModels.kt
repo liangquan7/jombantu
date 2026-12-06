@@ -74,14 +74,21 @@ sealed class SandboxScenario(val title: String) {
     object SignUp : SandboxScenario("SignUp") {
         override fun screens(): List<SandboxScreen> = listOf(
             SandboxScreen(
-                stepName = "Sign Up",
+                stepName = "Account Details",
                 nodes = listOf(
                     node(1, "Create your account", "", 16, 40, 524, 100, clickable = false),
-                    node(2, "", "Full name", 16, 120, 524, 190, editable = true),
-                    node(3, "", "Email address", 16, 210, 524, 280, editable = true),
-                    node(4, "", "Password", 16, 300, 524, 370, editable = true, isPassword = true),
-                    node(5, "I agree to the Terms of Service", "", 16, 390, 524, 440, clickable = true),
-                    node(6, "Sign Up", "", 16, 640, 524, 730, clickable = true)
+                    node(2, "", "Full name", 16, 120, 524, 190, clickable = true, editable = true),
+                    node(3, "", "Email address", 16, 210, 524, 280, clickable = true, editable = true),
+                    node(4, "Next", "", 400, 640, 524, 730, clickable = true)
+                )
+            ),
+            SandboxScreen(
+                stepName = "Set Password",
+                nodes = listOf(
+                    node(1, "Create a strong password", "", 16, 40, 524, 100, clickable = false),
+                    node(2, "", "Password", 16, 140, 524, 210, clickable = true, editable = true, isPassword = true),
+                    node(3, "I agree to the Terms of Service", "", 16, 240, 524, 290, clickable = true),
+                    node(4, "Sign Up", "", 400, 640, 524, 730, clickable = true)
                 )
             )
         )

@@ -17,6 +17,7 @@ Usage:
 """
 
 import json
+import math
 import os
 import pathlib
 import re
@@ -47,6 +48,29 @@ PROXY_ROUTES = set(ROUTE_MODELS)
 
 RATE_LIMIT_MAX = 100
 RATE_LIMIT_WINDOW_S = 60.0
+DAILY_MAX_REQUESTS = 4000  # UTC-day circuit breaker, mirroring worker.js
+
+_rate_lock = threading.Lock()
+_rate_buckets = {}  # ip -> [timestamps]
+_daily_lock = threading.Lock()
+_daily_count = 0
+_daily_key = ""  # UTC day, e.g. "2026-12-04"
+
+
+def daily_limit_reached():
+    global _daily_count, _daily_key
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    with _daily_lock:
+        if _daily_key != today:
+            _daily_key = today
+            _daily_count = 0
+        return _daily_count >= DAILY_MAX_REQUESTS
+
+
+def daily_count_increment():
+    global _daily_count
+    with _daily_lock:
+        _daily_count += 1
 
 MAX_JSON_BODY_BYTES = 450_000  # 450 KB — plenty for a 720px JPEG + prompt
 MAX_AUDIO_BODY_BYTES = 5_000_000  # 5 MB
@@ -122,6 +146,11 @@ def load_portal_html():
 
 
 PORTAL_HTML = load_portal_html()
+
+
+def _is_number(value):
+    """True for real int/float (bool is excluded), finite only."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def rate_limited(ip):
@@ -252,6 +281,22 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         return allow  # "" -> omit ACAO (same-origin pages don't need it)
 
+    def origin_allowed(self):
+        # Mirrors worker.js originAllowed: requests WITHOUT an Origin header
+        # (curl, Android OkHttp, uptime checks) always pass; browser requests
+        # only pass for localhost/127.0.0.1 origins.
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(origin)
+            if origin.startswith("http://") and (parsed.hostname or "") in ("localhost", "127.0.0.1"):
+                return True
+        except ValueError:
+            pass
+        return False
+
     def _send(self, status, content, content_type, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -309,11 +354,22 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Not found: POST %s" % path)
             return
 
-        # Rate limit first; the daily quota is only counted right before a
-        # valid request is forwarded upstream (rejected 429/400/413 requests
-        # never consume it) — mirroring worker.js.
+        # Browser CORS gate: disallowed browser origins (third-party sites)
+        # get 403; non-browser requests with no Origin header still pass,
+        # mirroring worker.js originAllowed.
+        if not self.origin_allowed():
+            self._error(403, "Forbidden: this origin is not allowed to call the JomBantu proxy.")
+            return
+
+        # Origin gate, rate limit and daily breaker all fire before the daily
+        # quota is counted right before a valid request is forwarded upstream
+        # (rejected 403/429/400/413 requests never consume it) — mirroring
+        # worker.js.
         if rate_limited(self.address_string()):
             self._error(429, "Rate limit reached (100 requests/minute). Please wait a moment and try again.")
+            return
+        if daily_limit_reached():
+            self._error(429, "Daily request limit reached for this proxy. Please try again tomorrow (UTC).")
             return
 
         if not API_KEY:
@@ -365,10 +421,15 @@ class Handler(BaseHTTPRequestHandler):
             parsed_json = None
             try:
                 parsed_json = json.loads(body.decode("utf-8"))
-                model = parsed_json.get("model")
-            except (ValueError, UnicodeDecodeError, AttributeError):
+            except (ValueError, UnicodeDecodeError):
                 self._error(400, "Request body is not valid JSON.")
                 return
+            if not isinstance(parsed_json, dict):
+                # JSON that is a list/int/string has no .get() — reject cleanly
+                # instead of raising AttributeError mid-request.
+                self._error(400, "Request body must be a JSON object.")
+                return
+            model = parsed_json.get("model")
 
         if not model:
             self._error(400, "Missing required field: model.")
@@ -379,12 +440,25 @@ class Handler(BaseHTTPRequestHandler):
 
         if not is_multipart and parsed_json is not None:
             if path == "/v1/chat/completions":
+                # messages must be a non-empty list, mirroring worker.js.
+                if not isinstance(parsed_json.get("messages"), list) or not parsed_json["messages"]:
+                    self._error(400, "Missing or invalid required field: messages.")
+                    return
                 # Strict field allowlist: only what the ILMU chat API needs.
                 safe = {k: parsed_json[k] for k in CHAT_FIELD_ALLOWLIST if k in parsed_json}
+                # max_tokens clamped to [1, MAX_TOKENS_CAP] (never 0/negative).
                 try:
-                    safe["max_tokens"] = min(int(safe.get("max_tokens") or 1024), MAX_TOKENS_CAP)
+                    safe["max_tokens"] = max(1, min(int(safe.get("max_tokens") or 1024), MAX_TOKENS_CAP))
                 except (TypeError, ValueError):
                     safe["max_tokens"] = 1024
+                # temperature: numeric (bool rejected), finite, clamped [0, 2];
+                # invalid values are dropped (never forwarded).
+                temperature = safe.get("temperature")
+                if "temperature" in safe:
+                    if _is_number(temperature):
+                        safe["temperature"] = min(max(temperature, 0), 2)
+                    else:
+                        safe.pop("temperature", None)
                 parsed_json = safe
             elif path == "/v1/audio/speech":
                 text = parsed_json.get("input") if isinstance(parsed_json.get("input"), str) else ""
@@ -398,7 +472,21 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 parsed_json["input"] = text
                 parsed_json["voice"] = voice if voice in TTS_VOICES else TTS_VOICE_DEFAULT
+                # speed: numeric (bool rejected), finite, clamped [0.25, 4.0];
+                # invalid values are dropped. response_format only if a str.
+                speed = parsed_json.get("speed")
+                if "speed" in parsed_json:
+                    if _is_number(speed):
+                        parsed_json["speed"] = min(max(speed, 0.25), 4.0)
+                    else:
+                        parsed_json.pop("speed", None)
+                if not isinstance(parsed_json.get("response_format"), str):
+                    parsed_json.pop("response_format", None)
             body = json.dumps(parsed_json).encode("utf-8")
+
+        # Only now — after every rejection path — does this request count
+        # against the daily quota (mirroring worker.js's dailyCount++).
+        daily_count_increment()
 
         # Respect a client-supplied sk-... key (BYOK); otherwise use dev key.
         auth = self.headers.get("Authorization", "")

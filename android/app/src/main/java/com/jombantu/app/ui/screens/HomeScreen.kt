@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SupportAgent
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +57,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,13 +89,16 @@ import com.jombantu.app.overlay.FloatingOverlayService
 import com.jombantu.app.ui.i18n.AppLanguage
 import com.jombantu.app.ui.i18n.AppStrings
 import com.jombantu.app.ui.i18n.LanguageManager
+import com.jombantu.app.voice.TranscribeResult
 import com.jombantu.app.voice.VoiceHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 data class ChatMessage(
     val isUser: Boolean,
-    val text: String
+    val text: String,
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val isSystemNotice: Boolean = false
 )
 
 private const val MAX_RECORDING_MS = 30_000L
@@ -112,6 +119,8 @@ fun HomeScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val voiceHelper = remember { VoiceHelper.get(context) }
+    val language by LanguageManager.language.collectAsState()
+    val isLargeFont = LocalDensity.current.fontScale >= 1.4f
 
     var hasMicPermission by remember {
         mutableStateOf(
@@ -135,10 +144,11 @@ fun HomeScreen(
     var isListening by remember { mutableStateOf(false) }
     var isTranscribing by remember { mutableStateOf(false) }
     var isThinking by remember { mutableStateOf(false) }
-    var isSpeaking by remember { mutableStateOf(false) }
-    var peakAmplitude by remember { mutableStateOf(0) }
+    var speakingMessageId by remember { mutableStateOf<String?>(null) }
+    var peakAmplitude by remember { mutableIntStateOf(0) }
     var textInput by remember { mutableStateOf("") }
     var recordingSeconds by remember { mutableIntStateOf(0) }
+    var showScamCheckDialog by remember { mutableStateOf(false) }
     val chatListState = rememberLazyListState()
 
     val pulseAlpha by rememberInfiniteTransition(label = "recording-pulse").animateFloat(
@@ -163,9 +173,9 @@ fun HomeScreen(
 
     LaunchedEffect(Unit) {
         voiceHelper.setSpeechListener(object : VoiceHelper.SpeechListener {
-            override fun onSpeechStarted() { isSpeaking = true }
-            override fun onSpeechFinished() { isSpeaking = false }
-            override fun onSpeechFailed() { isSpeaking = false }
+            override fun onSpeechStarted() { /* speakingMessageId tracks the active bubble */ }
+            override fun onSpeechFinished() { speakingMessageId = null }
+            override fun onSpeechFailed() { speakingMessageId = null }
         })
     }
 
@@ -186,16 +196,26 @@ fun HomeScreen(
     val accessibilityConnected by ElderAccessibilityService.isConnected.collectAsState()
     var overlayPermissionGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
 
-    // Refresh permission states the moment we return from system Settings, so
-    // the user can tap "Start" immediately without switching tabs.
+    // Refresh permission states on resume, and stop any active Home recording
+    // when the Activity moves to the background (ON_STOP) so the mic never
+    // stays open after pressing the system Home button.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                overlayPermissionGranted = Settings.canDrawOverlays(context)
-                hasMicPermission = ContextCompat.checkSelfPermission(
-                    context, Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    overlayPermissionGranted = Settings.canDrawOverlays(context)
+                    hasMicPermission = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (isListening) {
+                        isListening = false
+                        voiceHelper.cancelRecording()
+                    }
+                }
+                else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -224,61 +244,93 @@ fun HomeScreen(
     }
 
     fun sendMessage(message: String) {
-        if (message.isBlank()) return
-        val history = chatLog.takeLast(10)
+        if (message.isBlank() || isThinking) return
+        // Exclude system notices (errors, silence prompts, consent warnings)
+        // from LLM history so only real user/assistant turns reach the model.
+        val history = chatLog
+            .filterNot { it.isSystemNotice }
+            .takeLast(10)
             .map { (if (it.isUser) "user" else "assistant") to it.text }
         chatLog.add(ChatMessage(isUser = true, text = message))
         isThinking = true
+        val reqLang = LanguageManager.language.value
         scope.launch {
             try {
                 val client = com.jombantu.app.api.IlmuApiClient.get(context)
                 val reply = client.chatWithCompanion(
                     history = history,
                     userMessage = message,
-                    language = LanguageManager.language.value
+                    language = reqLang
                 )
                 val finalReply = reply.ifBlank { strings.errorGeneric }
-                chatLog.add(ChatMessage(isUser = false, text = finalReply))
+                val replyMsg = ChatMessage(
+                    isUser = false,
+                    text = finalReply,
+                    isSystemNotice = reply.isBlank()
+                )
+                chatLog.add(replyMsg)
                 if (reply.isNotBlank()) {
-                    voiceHelper.speak(finalReply, LanguageManager.language.value)
+                    speakingMessageId = replyMsg.id
+                    voiceHelper.speak(finalReply, reqLang)
                 }
             } catch (e: com.jombantu.app.api.PrivacyConsentRequiredException) {
-                val consentMsg = when (LanguageManager.language.value) {
+                val consentMsg = when (reqLang) {
                     AppLanguage.ZH -> "您尚未开启或已撤回隐私同意，请在「设置」页重新开启后再使用云端对话。"
                     AppLanguage.BM -> "Persetujuan privasi belum aktif atau telah ditarik balik. Sila aktifkan semula di tab Tetapan."
                     AppLanguage.EN -> "Cloud AI privacy consent is not active. Please re-enable it in the Setup tab to use chat."
                 }
-                chatLog.add(ChatMessage(isUser = false, text = consentMsg))
+                chatLog.add(ChatMessage(isUser = false, text = consentMsg, isSystemNotice = true))
             } catch (e: Exception) {
-                chatLog.add(ChatMessage(isUser = false, text = strings.errorGeneric))
+                chatLog.add(ChatMessage(isUser = false, text = strings.errorGeneric, isSystemNotice = true))
             } finally {
                 isThinking = false
             }
         }
     }
 
-    // Gentle trilingual prompt when no usable speech was captured.
-    val noVoiceMessage = when (LanguageManager.language.value) {
+    // Gentle trilingual prompts (derived from collected StateFlow, Lint-safe).
+    val noVoiceMessage = when (language) {
         AppLanguage.ZH -> "没有听到声音 — 请再点一下麦克风，靠近一点慢慢说。"
         AppLanguage.BM -> "Tiada suara dikesan — tekan mikrofon sekali lagi dan cakap dengan jelas."
         AppLanguage.EN -> "No voice detected — tap the mic and speak clearly."
+    }
+    val voiceConsentMessage = when (language) {
+        AppLanguage.ZH -> "语音转文字需要隐私同意，请在「设置」页重新开启后再试。"
+        AppLanguage.BM -> "Transkripsi suara memerlukan persetujuan privasi — sila aktifkan semula di tab Tetapan."
+        AppLanguage.EN -> "Voice transcription requires privacy consent — please re-enable it in the Setup tab."
+    }
+    val voiceNetworkErrorMessage = when (language) {
+        AppLanguage.ZH -> "语音识别暂时连接不上网络，请检查网络后再试，或直接打字输入。"
+        AppLanguage.BM -> "Perkhidmatan suara tidak dapat disambungkan buat masa ini — semak internet atau taip soalan anda."
+        AppLanguage.EN -> "Voice service could not connect right now — please check your internet or type your question."
     }
 
     fun stopAndProcessRecording() {
         scope.launch {
             isListening = false
-            if (peakAmplitude < 500) {
+            // Threshold 300 accommodates quieter elderly voices while skipping dead silence.
+            if (peakAmplitude < 300) {
                 voiceHelper.cancelRecording()
-                chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage))
+                chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage, isSystemNotice = true))
                 return@launch
             }
             isTranscribing = true
-            val spoken = voiceHelper.stopRecordingAndTranscribe()
+            val result = voiceHelper.stopRecordingAndTranscribeDetailed()
             isTranscribing = false
-            if (spoken.isNullOrBlank() || VoiceHelper.isLikelySilenceOrIncomplete(spoken)) {
-                chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage))
-            } else {
-                sendMessage(spoken)
+            when (result) {
+                is TranscribeResult.ConsentRequired ->
+                    chatLog.add(ChatMessage(isUser = false, text = voiceConsentMessage, isSystemNotice = true))
+                is TranscribeResult.NetworkError ->
+                    chatLog.add(ChatMessage(isUser = false, text = voiceNetworkErrorMessage, isSystemNotice = true))
+                is TranscribeResult.Empty ->
+                    chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage, isSystemNotice = true))
+                is TranscribeResult.Success -> {
+                    if (VoiceHelper.isLikelySilenceOrIncomplete(result.text)) {
+                        chatLog.add(ChatMessage(isUser = false, text = noVoiceMessage, isSystemNotice = true))
+                    } else {
+                        sendMessage(result.text)
+                    }
+                }
             }
         }
     }
@@ -331,42 +383,67 @@ fun HomeScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        // Unified floating-assistant control card: status + master toggle in one place.
+        // Unified floating-assistant control card: adapts to a compact layout
+        // at >= 1.4x system font scale so the chat input and mic button NEVER
+        // get pushed off-screen on 720p displays.
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 10.dp),
-            shape = RoundedCornerShape(20.dp),
+                .padding(top = if (isLargeFont) 6.dp else 10.dp),
+            shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(12.dp)
-                        .background(
-                            color = if (overlayRunning) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.outline,
-                            shape = CircleShape
+            if (isLargeFont) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .background(
+                                    color = if (overlayRunning) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outline,
+                                    shape = CircleShape
+                                )
                         )
-                )
-                Spacer(Modifier.size(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (overlayRunning) strings.floatingHelperRunning
-                        else strings.helperNotRunning,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(Modifier.height(2.dp))
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            text = if (overlayRunning) strings.floatingHelperRunning
+                            else strings.helperNotRunning,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Surface(
+                            onClick = { toggleFloatingHelper() },
+                            shape = RoundedCornerShape(20.dp),
+                            color = if (overlayRunning) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.primary,
+                            contentColor = if (overlayRunning) MaterialTheme.colorScheme.onErrorContainer
+                            else MaterialTheme.colorScheme.onPrimary
+                        ) {
+                            Text(
+                                text = if (overlayRunning) strings.actionStop else strings.actionStart,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                     Text(
                         text = if (accessibilityConnected) strings.accessibilityStatusOn
                         else strings.accessibilityStatusOff,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         color = if (overlayRunning && !accessibilityConnected)
                             MaterialTheme.colorScheme.tertiary
                         else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -379,21 +456,66 @@ fun HomeScreen(
                         }
                     )
                 }
-                Spacer(Modifier.size(12.dp))
-                Surface(
-                    onClick = { toggleFloatingHelper() },
-                    shape = RoundedCornerShape(24.dp),
-                    color = if (overlayRunning) MaterialTheme.colorScheme.errorContainer
-                    else MaterialTheme.colorScheme.primary,
-                    contentColor = if (overlayRunning) MaterialTheme.colorScheme.onErrorContainer
-                    else MaterialTheme.colorScheme.onPrimary
+            } else {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (overlayRunning) strings.actionStop else strings.actionStart,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .background(
+                                color = if (overlayRunning) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outline,
+                                shape = CircleShape
+                            )
                     )
+                    Spacer(Modifier.size(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (overlayRunning) strings.floatingHelperRunning
+                            else strings.helperNotRunning,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (accessibilityConnected) strings.accessibilityStatusOn
+                            else strings.accessibilityStatusOff,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            color = if (overlayRunning && !accessibilityConnected)
+                                MaterialTheme.colorScheme.tertiary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.clickable(
+                                enabled = overlayRunning && !accessibilityConnected
+                            ) {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                )
+                            }
+                        )
+                    }
+                    Spacer(Modifier.size(12.dp))
+                    Surface(
+                        onClick = { toggleFloatingHelper() },
+                        shape = RoundedCornerShape(24.dp),
+                        color = if (overlayRunning) MaterialTheme.colorScheme.errorContainer
+                        else MaterialTheme.colorScheme.primary,
+                        contentColor = if (overlayRunning) MaterialTheme.colorScheme.onErrorContainer
+                        else MaterialTheme.colorScheme.onPrimary
+                    ) {
+                        Text(
+                            text = if (overlayRunning) strings.actionStop else strings.actionStart,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                        )
+                    }
                 }
             }
         }
@@ -454,14 +576,22 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        quickTasks.chunked(2).forEach { pair ->
+                        val cols = if (isLargeFont) 1 else 2
+                        quickTasks.chunked(cols).forEach { rowTasks ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                pair.forEach { (task, icon) ->
+                                rowTasks.forEach { (task, icon) ->
                                     Surface(
-                                        onClick = { sendMessage(task) },
+                                        onClick = {
+                                            if (task == strings.quickTaskScamCheck) {
+                                                showScamCheckDialog = true
+                                            } else if (!isThinking) {
+                                                sendMessage(task)
+                                            }
+                                        },
+                                        enabled = !isThinking || task == strings.quickTaskScamCheck,
                                         shape = RoundedCornerShape(14.dp),
                                         color = MaterialTheme.colorScheme.surface,
                                         border = BorderStroke(
@@ -470,10 +600,10 @@ fun HomeScreen(
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(72.dp)
+                                            .heightIn(min = 68.dp)
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Icon(
@@ -524,12 +654,15 @@ fun HomeScreen(
                             .weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(chatLog) { message ->
+                        items(chatLog, key = { it.id }) { message ->
+                            val isThisBubbleSpeaking = speakingMessageId == message.id
                             Column {
                                 ChatBubble(
                                     message = message,
+                                    language = language,
                                     onListen = {
-                                        if (!isSpeaking) {
+                                        if (!isThisBubbleSpeaking) {
+                                            speakingMessageId = message.id
                                             scope.launch {
                                                 voiceHelper.speak(
                                                     text = message.text,
@@ -538,10 +671,10 @@ fun HomeScreen(
                                             }
                                         } else {
                                             voiceHelper.stopSpeaking()
-                                            isSpeaking = false
+                                            speakingMessageId = null
                                         }
                                     },
-                                    isSpeaking = isSpeaking
+                                    isSpeaking = isThisBubbleSpeaking
                                 )
                                 if (!message.isUser && !overlayRunning &&
                                     mentionsStepByStep(message.text)
@@ -730,7 +863,7 @@ fun HomeScreen(
                             sendMessage(textInput)
                             textInput = ""
                         },
-                        enabled = textInput.isNotBlank(),
+                        enabled = textInput.isNotBlank() && !isThinking,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.size(52.dp),
                         colors = IconButtonDefaults.filledIconButtonColors(
@@ -749,17 +882,154 @@ fun HomeScreen(
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(if (isLargeFont) 6.dp else 12.dp))
     }
+
+    if (showScamCheckDialog) {
+        HomeScamCheckDialog(
+            language = language,
+            strings = strings,
+            onDismiss = { showScamCheckDialog = false },
+            onAskAssistant = { suspiciousText ->
+                showScamCheckDialog = false
+                val prefix = when (language) {
+                    AppLanguage.ZH -> "请帮我检查这条消息是不是诈骗：\n"
+                    AppLanguage.BM -> "Tolong semak sama ada mesej ini penipuan:\n"
+                    AppLanguage.EN -> "Please check if this message is a scam:\n"
+                }
+                sendMessage(prefix + suspiciousText)
+            }
+        )
+    }
+}
+
+@Composable
+private fun HomeScamCheckDialog(
+    language: AppLanguage,
+    strings: AppStrings,
+    onDismiss: () -> Unit,
+    onAskAssistant: (String) -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    var checked by remember { mutableStateOf(false) }
+    var localWarning by remember { mutableStateOf<String?>(null) }
+
+    val title = when (language) {
+        AppLanguage.ZH -> "🛡️ 防诈骗即时检查"
+        AppLanguage.BM -> "🛡️ Semak Mesej Penipuan"
+        AppLanguage.EN -> "🛡️ Instant Scam Check"
+    }
+    val hint = when (language) {
+        AppLanguage.ZH -> "粘贴或输入可疑短信 / WhatsApp 内容"
+        AppLanguage.BM -> "Tampal atau taip SMS / WhatsApp yang mencurigakan"
+        AppLanguage.EN -> "Paste or type a suspicious SMS / WhatsApp message"
+    }
+    val safeMsg = when (language) {
+        AppLanguage.ZH -> "本机快速检测未发现明显高危特征，但仍切勿向陌生人提供验证码或点击不明链接。您也可以点击下方让 AI 进一步帮您分析。"
+        AppLanguage.BM -> "Semakan pantas peranti tidak menemui corak penipuan ketara, tetapi jangan sesekali kongsi kod TAC atau klik pautan mencurigakan."
+        AppLanguage.EN -> "Offline quick check found no obvious high-risk scam patterns, but still never share TAC codes or tap unknown links. You can also ask AI below for a deeper check."
+    }
+    val checkBtnLabel = when (language) {
+        AppLanguage.ZH -> "离线检测"
+        AppLanguage.BM -> "Semak Luar Talian"
+        AppLanguage.EN -> "Check Offline"
+    }
+    val aiCheckLabel = when (language) {
+        AppLanguage.ZH -> "让 AI 进一步分析"
+        AppLanguage.BM -> "Tanya AI Lagi"
+        AppLanguage.EN -> "Ask AI Deeper"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = {
+                        input = it
+                        checked = false
+                    },
+                    label = { Text(hint, style = MaterialTheme.typography.bodySmall) },
+                    minLines = 3,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (checked) {
+                    val isRisk = localWarning != null
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isRisk) MaterialTheme.colorScheme.errorContainer
+                        else MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (isRisk) "⚠ ${strings.scamWarningTitle}\n${localWarning}" else "✓ $safeMsg",
+                            color = if (isRisk) MaterialTheme.colorScheme.onErrorContainer
+                            else MaterialTheme.colorScheme.onPrimaryContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (isRisk) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    enabled = input.isNotBlank(),
+                    onClick = {
+                        localWarning = com.jombantu.app.api.IlmuApiClient.detectLocalScamPatterns(
+                            listOf(input),
+                            language
+                        )
+                        checked = true
+                    }
+                ) {
+                    Text(checkBtnLabel)
+                }
+                TextButton(
+                    enabled = input.isNotBlank(),
+                    onClick = { onAskAssistant(input.trim()) }
+                ) {
+                    Text(aiCheckLabel, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.settingsCancel)
+            }
+        }
+    )
 }
 
 @Composable
 private fun ChatBubble(
     message: ChatMessage,
+    language: AppLanguage,
     onListen: () -> Unit,
     isSpeaking: Boolean
 ) {
     val isUser = message.isUser
+    val speakDesc = if (isSpeaking) {
+        when (language) {
+            AppLanguage.ZH -> "停止朗读"
+            AppLanguage.BM -> "Henti baca"
+            AppLanguage.EN -> "Stop speaking"
+        }
+    } else {
+        when (language) {
+            AppLanguage.ZH -> "朗读这条回复"
+            AppLanguage.BM -> "Dengar balasan"
+            AppLanguage.EN -> "Listen"
+        }
+    }
     Surface(
         shape = RoundedCornerShape(
             topStart = if (isUser) 16.dp else 4.dp,
@@ -790,7 +1060,7 @@ private fun ChatBubble(
                 ) {
                     Icon(
                         imageVector = if (isSpeaking) Icons.Filled.Stop else Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = "Listen",
+                        contentDescription = speakDesc,
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }

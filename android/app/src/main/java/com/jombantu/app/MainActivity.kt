@@ -43,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -162,9 +163,13 @@ fun JomBantuApp(
     val language by LanguageManager.language.collectAsState()
     val strings = stringsFor(language)
 
-    var currentTab by remember {
-        mutableStateOf(if (initialVaultPackage != null || vaultQuickGenerate) AppTab.VAULT else AppTab.HOME)
+    var currentTabName by rememberSaveable {
+        mutableStateOf(
+            (if (initialVaultPackage != null || vaultQuickGenerate) AppTab.VAULT else AppTab.HOME).name
+        )
     }
+    val currentTab = runCatching { AppTab.valueOf(currentTabName) }.getOrDefault(AppTab.HOME)
+    fun selectTab(tab: AppTab) { currentTabName = tab.name }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     // Hoisted so switching to Setup/Vault and back never wipes the conversation.
@@ -180,8 +185,9 @@ fun JomBantuApp(
             vaultPackageFilter = deepLinkPackage
             if (deepLinkQuick) {
                 vaultQuickSignal += 1
-                currentTab = AppTab.VAULT
             }
+            // Any vault deep link (autofill unlock or quick generate) switches to Vault tab.
+            selectTab(AppTab.VAULT)
             MainActivity.clearVaultDeepLink()
         }
     }
@@ -241,30 +247,66 @@ fun JomBantuApp(
             }
         },
         bottomBar = {
+            val navLabelStyle = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 12.sp,
+                lineHeight = 14.sp
+            )
             NavigationBar {
                 NavigationBarItem(
                     selected = currentTab == AppTab.HOME,
-                    onClick = { currentTab = AppTab.HOME },
-                    icon = { Icon(Icons.Filled.Home, contentDescription = null) },
-                    label = { Text(strings.tabHome, style = MaterialTheme.typography.labelMedium) }
+                    onClick = { selectTab(AppTab.HOME) },
+                    icon = { Icon(Icons.Filled.Home, contentDescription = strings.tabHome) },
+                    label = {
+                        Text(
+                            strings.tabHome,
+                            style = navLabelStyle,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 )
                 NavigationBarItem(
                     selected = currentTab == AppTab.SANDBOX,
-                    onClick = { currentTab = AppTab.SANDBOX },
-                    icon = { Icon(Icons.Filled.School, contentDescription = null) },
-                    label = { Text(strings.tabSandbox, style = MaterialTheme.typography.labelMedium) }
+                    onClick = { selectTab(AppTab.SANDBOX) },
+                    icon = { Icon(Icons.Filled.School, contentDescription = strings.tabSandbox) },
+                    label = {
+                        Text(
+                            strings.tabSandbox,
+                            style = navLabelStyle,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 )
                 NavigationBarItem(
                     selected = currentTab == AppTab.SETUP,
-                    onClick = { currentTab = AppTab.SETUP },
-                    icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
-                    label = { Text(strings.tabSetup, style = MaterialTheme.typography.labelMedium) }
+                    onClick = { selectTab(AppTab.SETUP) },
+                    icon = { Icon(Icons.Filled.Settings, contentDescription = strings.tabSetup) },
+                    label = {
+                        Text(
+                            strings.tabSetup,
+                            style = navLabelStyle,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 )
                 NavigationBarItem(
                     selected = AppTab.VAULT == currentTab,
-                    onClick = { currentTab = AppTab.VAULT },
-                    icon = { Icon(Icons.Filled.Lock, contentDescription = null) },
-                    label = { Text(strings.tabVault, style = MaterialTheme.typography.labelMedium) }
+                    onClick = { selectTab(AppTab.VAULT) },
+                    icon = { Icon(Icons.Filled.Lock, contentDescription = strings.tabVault) },
+                    label = {
+                        Text(
+                            strings.tabVault,
+                            style = navLabelStyle,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 )
             }
         }
@@ -330,6 +372,7 @@ private fun LanguagePillSelector(
 
 private const val CONSENT_PREFS = "jombantu_prefs"
 private const val KEY_PRIVACY_CONSENT = "privacy_consent_accepted"
+private const val KEY_PRIVACY_DECIDED = "privacy_consent_decided"
 
 private data class ConsentDialogCopy(
     val title: String,
@@ -342,7 +385,7 @@ private data class ConsentDialogCopy(
 private fun FirstLaunchPrivacyConsentDialog() {
     val context = LocalContext.current
     val language by LanguageManager.language.collectAsState()
-    var show by remember { mutableStateOf(!hasPrivacyConsent(context)) }
+    var show by remember { mutableStateOf(!hasMadePrivacyDecision(context)) }
 
     if (!show) return
 
@@ -398,25 +441,37 @@ private fun FirstLaunchPrivacyConsentDialog() {
         confirmButton = {
             TextButton(onClick = {
                 context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
-                    .edit().putBoolean(KEY_PRIVACY_CONSENT, true).apply()
+                    .edit()
+                    .putBoolean(KEY_PRIVACY_CONSENT, true)
+                    .putBoolean(KEY_PRIVACY_DECIDED, true)
+                    .apply()
                 show = false
             }) {
                 Text(accept, style = MaterialTheme.typography.labelLarge)
             }
         },
         dismissButton = {
-            // Decline cloud consent for this session without persisting
-            // acceptance — the 100% offline Password Vault stays usable.
-            TextButton(onClick = { show = false }) {
+            // Persist the offline-only decision so rotation or relaunch does not
+            // re-prompt, while keeping KEY_PRIVACY_CONSENT=false (cloud blocked).
+            TextButton(onClick = {
+                context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_PRIVACY_CONSENT, false)
+                    .putBoolean(KEY_PRIVACY_DECIDED, true)
+                    .apply()
+                show = false
+            }) {
                 Text(offlineOnly, style = MaterialTheme.typography.labelLarge)
             }
         }
     )
 }
 
-private fun hasPrivacyConsent(context: android.content.Context): Boolean =
-    context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
-        .getBoolean(KEY_PRIVACY_CONSENT, false)
+private fun hasMadePrivacyDecision(context: android.content.Context): Boolean {
+    val prefs = context.getSharedPreferences(CONSENT_PREFS, Context.MODE_PRIVATE)
+    return prefs.getBoolean(KEY_PRIVACY_DECIDED, false) ||
+        prefs.getBoolean(KEY_PRIVACY_CONSENT, false)
+}
 
 @Composable
 private fun ApiSettingsDialog(    strings: com.jombantu.app.ui.i18n.AppStrings,

@@ -26,6 +26,7 @@ object BiometricAuthHelper {
 
     private const val KEY_PIN_FAILED_ATTEMPTS = "pin_failed_attempts"
     private const val KEY_PIN_LOCKOUT_UNTIL_MS = "pin_lockout_until_ms"
+    private const val KEY_SYSTEM_AUTH_USED = "vault_system_auth_used"
     private const val MAX_PIN_ATTEMPTS = 5
     private const val BASE_LOCKOUT_SEC = 30L
     private const val MAX_LOCKOUT_SEC = 600L
@@ -118,6 +119,7 @@ object BiometricAuthHelper {
             ContextCompat.getMainExecutor(activity),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    markSystemAuthUsed(activity)
                     onSuccess()
                 }
 
@@ -145,6 +147,18 @@ object BiometricAuthHelper {
         val prefs = prefs(context)
         return prefs.getString(KEY_PIN_HASH, null) != null
     }
+
+    /** Records that the vault has been unlocked via system biometrics/device lock. */
+    fun markSystemAuthUsed(context: Context) {
+        prefs(context).edit().putBoolean(KEY_SYSTEM_AUTH_USED, true).apply()
+    }
+
+    fun wasSystemAuthUsed(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SYSTEM_AUTH_USED, false)
+
+    /** True when either system biometrics/device credential or a local Vault PIN is configured. */
+    fun isAuthConfigured(context: Context): Boolean =
+        canUseBiometrics(context) || isVaultPinSet(context)
 
     fun setVaultPin(context: Context, pin: String) {
         require(pin.length == 4 && pin.all { it.isDigit() }) { "PIN must be 4 digits" }
