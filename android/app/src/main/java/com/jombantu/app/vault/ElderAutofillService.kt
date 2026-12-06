@@ -136,7 +136,16 @@ class ElderAutofillService : AutofillService() {
             val registrationKeywords = listOf(
                 "sign up", "signup", "create account", "create your account",
                 "register", "registration", "daftar", "pendaftaran",
-                "注册", "创建账号", "註冊", "創建賬號"
+                "注册", "创建账号", "註冊", "創建賬號",
+                // Multi-step sign-up password screens (e.g. Google Account
+                // "Create a strong password" / "设置安全系数高的密码") that show
+                // a single password box without repeating "Create account".
+                "create a strong password", "create strong password",
+                "create a password", "create password",
+                "set a password", "set password", "choose a password",
+                "cipta kata laluan", "tetapkan kata laluan",
+                "设置安全系数高的密码", "设置密码", "设置新密码",
+                "创建密码", "设定密码", "設定密碼", "建立密碼"
             )
             val footerLinkExclusions = listOf(
                 "don't have", "don’t have", "no account", "already have",
@@ -243,6 +252,7 @@ class ElderAutofillService : AutofillService() {
             walk(
                 node = structure.getWindowNodeAt(i).rootViewNode,
                 inheritedDomain = null,
+                inheritedPasswordContainer = false,
                 username = username,
                 password = password,
                 texts = texts,
@@ -262,12 +272,15 @@ class ElderAutofillService : AutofillService() {
 
     /**
      * Unconditionally traverses the entire view subtree while propagating
-     * [inheritedDomain] downwards so child username/password inputs inherit
-     * their enclosing WebView/frame's `webDomain`.
+     * [inheritedDomain] and [inheritedPasswordContainer] downwards so child
+     * inputs inside WebViews (e.g., Google MinuteMaid's `<div id="password">`
+     * after ticking "Show password" flips `type="password"` to `type="text"`)
+     * are still detected reliably.
      */
     private fun walk(
         node: AssistStructure.ViewNode?,
         inheritedDomain: String?,
+        inheritedPasswordContainer: Boolean,
         username: MutableList<BoundField>,
         password: MutableList<BoundField>,
         texts: MutableList<String>,
@@ -287,26 +300,35 @@ class ElderAutofillService : AutofillService() {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val klass = inputType and InputType.TYPE_MASK_CLASS
 
-        val isPasswordHtml = node.htmlInfo?.attributes?.any { pair ->
-            pair.first.equals("type", ignoreCase = true) &&
-                pair.second.equals("password", ignoreCase = true)
-        } ?: false
+        val htmlAttrs = node.htmlInfo?.attributes.orEmpty()
+        val isPasswordHtml = htmlAttrs.any { pair ->
+            val key = pair.first.lowercase()
+            val value = pair.second.lowercase()
+            (key == "type" && value == "password") ||
+                (key == "autocomplete" && (value.contains("new-password") || value.contains("current-password"))) ||
+                ((key == "name" || key == "id") && looksLikePasswordById(value)) ||
+                ((key == "aria-label" || key == "placeholder") && looksLikePasswordByLabel(value))
+        }
+        val isNewPasswordHtml = htmlAttrs.any { pair ->
+            pair.first.equals("autocomplete", ignoreCase = true) &&
+                pair.second.contains("new-password", ignoreCase = true)
+        }
 
         val hints = node.autofillHints
-        val isNewPwd = hints?.contains(HINT_NEW_PASSWORD) == true
-        if (node.autofillType == View.AUTOFILL_TYPE_TEXT &&
-            (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
+        val isNewPwd = hints?.contains(HINT_NEW_PASSWORD) == true || isNewPasswordHtml
+        val isTextInput = node.autofillType == View.AUTOFILL_TYPE_TEXT && !node.isCheckable
+        val hasExplicitPasswordSignal =
+            hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
                 isNewPwd ||
                 (klass == InputType.TYPE_CLASS_TEXT &&
                     (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                         variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
                         variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) ||
                 isPasswordHtml ||
-                looksLikePasswordById(node.idEntry))
-        ) {
-            password.add(BoundField(node, effectiveDomain, isNewPassword = isNewPwd))
-        } else if (node.autofillType == View.AUTOFILL_TYPE_TEXT &&
-            (hints?.any {
+                looksLikePasswordById(node.idEntry) ||
+                looksLikePasswordByLabel(node.hint)
+        val hasExplicitUsernameSignal =
+            hints?.any {
                 it == View.AUTOFILL_HINT_USERNAME ||
                     it == HINT_NEW_USERNAME ||
                     it == View.AUTOFILL_HINT_EMAIL_ADDRESS ||
@@ -315,14 +337,30 @@ class ElderAutofillService : AutofillService() {
                 variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
                     variation == InputType.TYPE_TEXT_VARIATION_URI
                 )) ||
-                looksLikeUsernameById(node.idEntry))
-        ) {
+                looksLikeUsernameById(node.idEntry)
+
+        if (isTextInput && hasExplicitPasswordSignal) {
+            password.add(BoundField(node, effectiveDomain, isNewPassword = isNewPwd))
+        } else if (isTextInput && hasExplicitUsernameSignal) {
             username.add(BoundField(node, effectiveDomain))
+        } else if (isTextInput && inheritedPasswordContainer) {
+            password.add(BoundField(node, effectiveDomain, isNewPassword = isNewPwd))
         }
+
+        val childInPasswordContainer = inheritedPasswordContainer ||
+            (node.autofillType != View.AUTOFILL_TYPE_TEXT && looksLikePasswordById(node.idEntry))
 
         // Always visit every child — never short-circuit on webDomain!
         for (i in 0 until node.childCount) {
-            walk(node.getChildAt(i), effectiveDomain, username, password, texts, allDomains)
+            walk(
+                node.getChildAt(i),
+                effectiveDomain,
+                childInPasswordContainer,
+                username,
+                password,
+                texts,
+                allDomains
+            )
         }
     }
 
@@ -337,6 +375,16 @@ class ElderAutofillService : AutofillService() {
         if (idEntry.isNullOrBlank()) return false
         val lower = idEntry.lowercase()
         return lower.contains("password") || lower.contains("passwd") || lower.contains("kata_laluan")
+    }
+
+    private fun looksLikePasswordByLabel(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        val lower = label.trim().lowercase()
+        if (lower.length > 40) return false
+        return lower.contains("password") ||
+            lower.contains("kata laluan") ||
+            lower.contains("密码") ||
+            lower.contains("密碼")
     }
 
     override fun onFillRequest(
@@ -358,6 +406,10 @@ class ElderAutofillService : AutofillService() {
         }
 
         val fields = detectFields(context)
+        android.util.Log.d(
+            "ElderAutofillService",
+            "onFillRequest pkg=$targetPackage pwd=${fields.passwordIds.size} user=${fields.usernameIds.size} newPwd=${fields.hasNewPasswordHint}"
+        )
         if (!fields.hasPassword && !fields.hasUsername) {
             callback.onSuccess(null)
             return
@@ -551,15 +603,16 @@ class ElderAutofillService : AutofillService() {
         for (i in 0 until structure.windowNodeCount) {
             collectSavedValues(
                 node = structure.getWindowNodeAt(i).rootViewNode,
-                inheritedDomain = null
-            ) { node, effectiveDomain ->
+                inheritedDomain = null,
+                inheritedPasswordContainer = false
+            ) { node, effectiveDomain, inPasswordContainer ->
                 if (!node.webDomain.isNullOrBlank()) {
                     windowDomains.add(node.webDomain!!.trim())
                 }
-                if (node.autofillType != View.AUTOFILL_TYPE_TEXT) return@collectSavedValues
+                if (node.autofillType != View.AUTOFILL_TYPE_TEXT || node.isCheckable) return@collectSavedValues
                 val value = node.autofillValue?.textValue?.toString()
                 if (!value.isNullOrBlank()) {
-                    if (isPasswordNode(node)) {
+                    if (isPasswordNode(node, inPasswordContainer)) {
                         credentialDomains.add(effectiveDomain)
                         if (node.autofillHints?.contains(HINT_NEW_PASSWORD) == true) {
                             preferredNewPassword = value
@@ -633,34 +686,46 @@ class ElderAutofillService : AutofillService() {
     private fun collectSavedValues(
         node: AssistStructure.ViewNode?,
         inheritedDomain: String?,
-        visit: (AssistStructure.ViewNode, String?) -> Unit
+        inheritedPasswordContainer: Boolean,
+        visit: (AssistStructure.ViewNode, String?, Boolean) -> Unit
     ) {
         node ?: return
         val ownDomain = node.webDomain?.trim()?.takeIf { it.isNotBlank() }
         val effectiveDomain = ownDomain ?: inheritedDomain
-        visit(node, effectiveDomain)
+        visit(node, effectiveDomain, inheritedPasswordContainer)
+        val childInPasswordContainer = inheritedPasswordContainer ||
+            (node.autofillType != View.AUTOFILL_TYPE_TEXT && looksLikePasswordById(node.idEntry))
         for (i in 0 until node.childCount) {
-            collectSavedValues(node.getChildAt(i), effectiveDomain, visit)
+            collectSavedValues(node.getChildAt(i), effectiveDomain, childInPasswordContainer, visit)
         }
     }
 
-    private fun isPasswordNode(node: AssistStructure.ViewNode): Boolean {
+    private fun isPasswordNode(
+        node: AssistStructure.ViewNode,
+        inheritedPasswordContainer: Boolean = false
+    ): Boolean {
         val hints = node.autofillHints
         if (hints?.contains(View.AUTOFILL_HINT_PASSWORD) == true ||
             hints?.contains(HINT_NEW_PASSWORD) == true
         ) return true
         val isPasswordHtml = node.htmlInfo?.attributes?.any { pair ->
-            pair.first.equals("type", ignoreCase = true) &&
-                pair.second.equals("password", ignoreCase = true)
+            val key = pair.first.lowercase()
+            val value = pair.second.lowercase()
+            (key == "type" && value == "password") ||
+                (key == "autocomplete" && (value.contains("new-password") || value.contains("current-password"))) ||
+                ((key == "name" || key == "id") && looksLikePasswordById(value)) ||
+                ((key == "aria-label" || key == "placeholder") && looksLikePasswordByLabel(value))
         } ?: false
         if (isPasswordHtml) return true
         val variation = node.inputType and InputType.TYPE_MASK_VARIATION
         val klass = node.inputType and InputType.TYPE_MASK_CLASS
-        return (klass == InputType.TYPE_CLASS_TEXT && (
-            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            )) || looksLikePasswordById(node.idEntry)
+        if ((klass == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                )) || looksLikePasswordById(node.idEntry) || looksLikePasswordByLabel(node.hint)
+        ) return true
+        return inheritedPasswordContainer && usernameLikelihood(node) == 0
     }
 
     private fun usernameLikelihood(node: AssistStructure.ViewNode): Int {

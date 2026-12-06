@@ -107,6 +107,29 @@ class AutofillPolicyTest {
                 allTexts = listOf("Create Account", "Full Name", "Email", "Password")
             )
         )
+        // Multi-step sign-up password screens (e.g. Google Account) show only
+        // a single password box with a "Create a strong password" heading.
+        assertTrue(
+            ElderAutofillService.isLikelyRegistrationForm(
+                hasNewPasswordHint = false,
+                passwordFieldCount = 1,
+                allTexts = listOf("设置安全系数高的密码", "密码", "显示密码", "下一步")
+            )
+        )
+        assertTrue(
+            ElderAutofillService.isLikelyRegistrationForm(
+                hasNewPasswordHint = false,
+                passwordFieldCount = 1,
+                allTexts = listOf("Create a strong password", "Password", "Show password", "Next")
+            )
+        )
+        assertTrue(
+            ElderAutofillService.isLikelyRegistrationForm(
+                hasNewPasswordHint = false,
+                passwordFieldCount = 1,
+                allTexts = listOf("Cipta kata laluan yang kukuh", "Kata laluan", "Seterusnya")
+            )
+        )
     }
 
     @Test
