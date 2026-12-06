@@ -108,6 +108,38 @@ class ElderAutofillService : AutofillService() {
             return if (normalized.size == 1) normalized.first() else null
         }
 
+        fun isChangePasswordForm(allTexts: List<String>): Boolean {
+            val changePasswordMarkers = listOf(
+                "current password", "old password", "existing password",
+                "kata laluan lama", "kata laluan semasa",
+                "当前密码", "旧密码", "原密码", "舊密碼"
+            )
+            return allTexts.any { text ->
+                val lower = text.lowercase()
+                changePasswordMarkers.any { lower.contains(it) }
+            }
+        }
+
+        /**
+         * Offers one-tap strong password generation on verified registration
+         * forms AND on WebView/single-field password screens with zero saved
+         * credentials (since Chromium's AssistStructure strips non-input `<h1>`
+         * headings like Google's "Create a strong password"), while never
+         * clobbering an unmarked current-password field on change-password forms.
+         */
+        fun shouldOfferGeneratedPassword(
+            isRegistration: Boolean,
+            isChangePassword: Boolean,
+            hasSavedEntries: Boolean,
+            hasPasswordFields: Boolean,
+            hasNewPasswordHint: Boolean
+        ): Boolean {
+            if (!hasPasswordFields) return false
+            if (isRegistration) return true
+            if (isChangePassword) return hasNewPasswordHint
+            return !hasSavedEntries
+        }
+
         /**
          * Pure-Kotlin registration form classifier that avoids misclassifying
          * standard login pages with a "Don't have an account? Sign up" link or
@@ -120,16 +152,7 @@ class ElderAutofillService : AutofillService() {
         ): Boolean {
             if (hasNewPasswordHint) return true
 
-            val changePasswordMarkers = listOf(
-                "current password", "old password", "existing password",
-                "kata laluan lama", "kata laluan semasa",
-                "当前密码", "旧密码", "原密码", "舊密碼"
-            )
-            val isChangePassword = allTexts.any { text ->
-                val lower = text.lowercase()
-                changePasswordMarkers.any { lower.contains(it) }
-            }
-            if (isChangePassword) return false
+            if (isChangePasswordForm(allTexts)) return false
 
             if (passwordFieldCount == 2) return true
 
@@ -430,6 +453,7 @@ class ElderAutofillService : AutofillService() {
         }
 
         val vault = KeystoreVaultRepository.get(applicationContext)
+        val isChangePassword = isChangePasswordForm(fields.allTexts)
         val isRegistration = isLikelyRegistrationForm(
             hasNewPasswordHint = fields.hasNewPasswordHint,
             passwordFieldCount = fields.passwordFields.size,
@@ -441,14 +465,31 @@ class ElderAutofillService : AutofillService() {
         var hasSaveInfo = false
 
         if (!vault.isUnlocked) {
-            buildUnlockDataset(fields, lookupKey, isRegistration)?.let {
-                builder.addDataset(it)
+            // Use FillResponse-level authentication (NOT Dataset-level) so
+            // AutofillAuthActivity's returned FillResponse with unlocked saved
+            // credentials + generated password is accepted and displayed by
+            // Android's AutofillSession immediately after biometric/PIN unlock.
+            val allFieldIds = (fields.usernameIds + fields.passwordIds).distinct()
+            val intentSender = buildUnlockIntentSender(
+                fields = fields,
+                lookupKey = lookupKey,
+                isRegistration = isRegistration,
+                isChangePassword = isChangePassword
+            )
+            if (allFieldIds.isNotEmpty() && intentSender != null) {
+                @Suppress("DEPRECATION")
+                builder.setAuthentication(
+                    allFieldIds.toTypedArray(),
+                    intentSender,
+                    datasetPresentation(UNLOCK_DATASET_LABEL)
+                )
                 offered = true
             }
         } else {
             // Strict exact-identity lookup ONLY — never fall back to display name.
             val fillPrefix = getString(R.string.autofill_fill_saved)
-            vault.findEntriesForPackage(lookupKey).forEach { entry ->
+            val matching = vault.findEntriesForPackage(lookupKey)
+            matching.forEach { entry ->
                 buildDatasetFromIds(
                     packageName = packageName,
                     usernameIds = fields.usernameIds,
@@ -461,22 +502,28 @@ class ElderAutofillService : AutofillService() {
                     offered = true
                 }
             }
-        }
 
-        // One-tap strong password generation ONLY on verified registration forms.
-        if (isRegistration && fields.passwordIds.isNotEmpty()) {
-            val targetPwdIds = generatedPasswordTargetIds(fields.passwordIds, fields.newPasswordIds)
-            val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
-            buildDatasetFromIds(
-                packageName = packageName,
-                usernameIds = emptyList(),
-                passwordIds = targetPwdIds,
-                presentationText = getString(R.string.autofill_generate_new),
-                usernameValue = null,
-                passwordValue = generatedPwd
-            )?.let {
-                builder.addDataset(it)
-                offered = true
+            if (shouldOfferGeneratedPassword(
+                    isRegistration = isRegistration,
+                    isChangePassword = isChangePassword,
+                    hasSavedEntries = matching.isNotEmpty(),
+                    hasPasswordFields = fields.passwordIds.isNotEmpty(),
+                    hasNewPasswordHint = fields.hasNewPasswordHint
+                )
+            ) {
+                val targetPwdIds = generatedPasswordTargetIds(fields.passwordIds, fields.newPasswordIds)
+                val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
+                buildDatasetFromIds(
+                    packageName = packageName,
+                    usernameIds = emptyList(),
+                    passwordIds = targetPwdIds,
+                    presentationText = getString(R.string.autofill_generate_new),
+                    usernameValue = null,
+                    passwordValue = generatedPwd
+                )?.let {
+                    builder.addDataset(it)
+                    offered = true
+                }
             }
         }
 
@@ -510,19 +557,18 @@ class ElderAutofillService : AutofillService() {
     }
 
     /**
-     * Authentication dataset shown when the vault is locked. Bound to EVERY
-     * detected username and password AutofillId (so focusing only the password
-     * field still surfaces the prompt) and launches [AutofillAuthActivity],
-     * which returns EXTRA_AUTHENTICATION_RESULT directly to the autofill system.
+     * Builds the [android.content.IntentSender] for FillResponse-level
+     * authentication when the vault is locked. Launches [AutofillAuthActivity],
+     * which unlocks the vault and returns a full [FillResponse] via
+     * EXTRA_AUTHENTICATION_RESULT so Android displays all matching credentials
+     * and the one-tap strong password generator immediately.
      */
-    private fun buildUnlockDataset(
+    private fun buildUnlockIntentSender(
         fields: DetectedFields,
         lookupKey: String,
-        isRegistration: Boolean
-    ): Dataset? {
-        val allFieldIds = (fields.usernameIds + fields.passwordIds).distinct()
-        if (allFieldIds.isEmpty()) return null
-
+        isRegistration: Boolean,
+        isChangePassword: Boolean
+    ): android.content.IntentSender? {
         val intent = Intent(applicationContext, AutofillAuthActivity::class.java).apply {
             putExtra(AutofillAuthActivity.EXTRA_LOOKUP_KEY, lookupKey)
             putParcelableArrayListExtra(
@@ -538,25 +584,17 @@ class ElderAutofillService : AutofillService() {
                 ArrayList(fields.newPasswordIds)
             )
             putExtra(AutofillAuthActivity.EXTRA_IS_REGISTRATION, isRegistration)
+            putExtra(AutofillAuthActivity.EXTRA_IS_CHANGE_PASSWORD, isChangePassword)
         }
         val reqCode = authRequestCode.incrementAndGet()
-        val pendingIntent = PendingIntent.getActivity(
-            applicationContext,
-            reqCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return try {
-            val presentation = datasetPresentation(UNLOCK_DATASET_LABEL)
-            val dsBuilder = Dataset.Builder()
-                .setAuthentication(pendingIntent.intentSender)
-            allFieldIds.forEach { id ->
-                dsBuilder.setValue(id, null, presentation)
-            }
-            dsBuilder.build()
-        } catch (e: Exception) {
-            null
-        }
+        return runCatching {
+            PendingIntent.getActivity(
+                applicationContext,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            ).intentSender
+        }.getOrNull()
     }
 
     private fun datasetPresentation(label: String): RemoteViews =

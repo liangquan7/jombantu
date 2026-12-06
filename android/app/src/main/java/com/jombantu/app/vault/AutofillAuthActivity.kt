@@ -61,6 +61,7 @@ class AutofillAuthActivity : AppCompatActivity() {
         const val EXTRA_PASSWORD_IDS = "autofill_password_ids"
         const val EXTRA_NEW_PASSWORD_IDS = "autofill_new_password_ids"
         const val EXTRA_IS_REGISTRATION = "autofill_is_registration"
+        const val EXTRA_IS_CHANGE_PASSWORD = "autofill_is_change_password"
     }
 
     private var lookupKey: String? = null
@@ -68,6 +69,7 @@ class AutofillAuthActivity : AppCompatActivity() {
     private var passwordIds: List<AutofillId> = emptyList()
     private var newPasswordIds: List<AutofillId> = emptyList()
     private var isRegistration: Boolean = false
+    private var isChangePassword: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +81,7 @@ class AutofillAuthActivity : AppCompatActivity() {
         passwordIds = readAutofillIds(EXTRA_PASSWORD_IDS)
         newPasswordIds = readAutofillIds(EXTRA_NEW_PASSWORD_IDS)
         isRegistration = intent.getBooleanExtra(EXTRA_IS_REGISTRATION, false)
+        isChangePassword = intent.getBooleanExtra(EXTRA_IS_CHANGE_PASSWORD, false)
 
         if (lookupKey.isNullOrBlank() || (usernameIds.isEmpty() && passwordIds.isEmpty())) {
             cancelAndFinish()
@@ -167,7 +170,14 @@ class AutofillAuthActivity : AppCompatActivity() {
             }
         }
 
-        if (isRegistration && passwordIds.isNotEmpty()) {
+        if (ElderAutofillService.shouldOfferGeneratedPassword(
+                isRegistration = isRegistration,
+                isChangePassword = isChangePassword,
+                hasSavedEntries = matching.isNotEmpty(),
+                hasPasswordFields = passwordIds.isNotEmpty(),
+                hasNewPasswordHint = newPasswordIds.isNotEmpty()
+            )
+        ) {
             val targetPwdIds = ElderAutofillService.generatedPasswordTargetIds(
                 passwordIds = passwordIds,
                 newPasswordIds = newPasswordIds

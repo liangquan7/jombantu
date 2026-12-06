@@ -173,4 +173,39 @@ class AutofillPolicyTest {
             )
         )
     }
+
+    @Test
+    fun generatedPasswordOfferedOnEmptyWebViewButBlockedOnUnmarkedChangePassword() {
+        // WebView password box where Chromium stripped <h1> headings and the
+        // vault has no saved entry yet MUST offer strong password generation.
+        assertTrue(
+            ElderAutofillService.shouldOfferGeneratedPassword(
+                isRegistration = false,
+                isChangePassword = false,
+                hasSavedEntries = false,
+                hasPasswordFields = true,
+                hasNewPasswordHint = false
+            )
+        )
+        // Login screen that ALREADY has saved credentials should NOT clutter with generate.
+        assertFalse(
+            ElderAutofillService.shouldOfferGeneratedPassword(
+                isRegistration = false,
+                isChangePassword = false,
+                hasSavedEntries = true,
+                hasPasswordFields = true,
+                hasNewPasswordHint = false
+            )
+        )
+        // Change-password screen without an explicit newPassword hint must NOT offer generate.
+        assertFalse(
+            ElderAutofillService.shouldOfferGeneratedPassword(
+                isRegistration = false,
+                isChangePassword = true,
+                hasSavedEntries = false,
+                hasPasswordFields = true,
+                hasNewPasswordHint = false
+            )
+        )
+    }
 }
