@@ -3,7 +3,6 @@ package com.jombantu.app.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
@@ -23,8 +21,6 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -68,7 +64,6 @@ import com.jombantu.app.vault.ClipboardSafetyHelper
 import com.jombantu.app.vault.KeystoreVaultRepository
 import com.jombantu.app.vault.PasswordGenerator
 import com.jombantu.app.vault.VaultEntry
-import com.jombantu.app.voice.VoiceHelper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,7 +84,6 @@ fun VaultScreen(
     val context = LocalContext.current
     val activity = context as? FragmentActivity
     val vault = remember { KeystoreVaultRepository.get(context) }
-    val voiceHelper = remember { VoiceHelper.get(context) }
 
     val entries by vault.entries.collectAsState()
     val language by com.jombantu.app.ui.i18n.LanguageManager.language.collectAsState()
@@ -341,16 +335,6 @@ fun VaultScreen(
                                     context,
                                     entry.password,
                                     strings.vaultCopiedToast
-                                )
-                            },
-                            onSpeak = {
-                                // Spell out secrets via offline Android TTS only — never a network TTS.
-                                voiceHelper.speakLocalOnly(
-                                    PasswordGenerator.spellOut(
-                                        entry.password,
-                                        language
-                                    ),
-                                    language
                                 )
                             },
                             onDelete = { deleteTarget = entry }
@@ -619,7 +603,6 @@ private fun VaultEntryCard(
     strings: AppStrings,
     entry: VaultEntry,
     onCopy: () -> Unit,
-    onSpeak: () -> Unit,
     onDelete: () -> Unit
 ) {
     var visible by remember(entry.id) { mutableStateOf(false) }
@@ -689,34 +672,12 @@ private fun VaultEntryCard(
             )
             Spacer(Modifier.height(10.dp))
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SeniorButton(
-                    text = strings.vaultCopyPassword,
-                    onClick = onCopy,
-                    modifier = Modifier.weight(1f),
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
-                )
-                Button(
-                    onClick = onSpeak,
-                    modifier = Modifier.size(56.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(0.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = strings.vaultSpeakPassword,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-            }
+            SeniorButton(
+                text = strings.vaultCopyPassword,
+                onClick = onCopy,
+                containerColor = MaterialTheme.colorScheme.secondary,
+                contentColor = MaterialTheme.colorScheme.onSecondary
+            )
 
             if (entry.notes.isNotBlank()) {
                 Spacer(Modifier.height(8.dp))
