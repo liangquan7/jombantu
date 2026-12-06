@@ -819,6 +819,7 @@ fun HomeScreen(
                         },
                         enabled = !isTranscribing,
                         shape = CircleShape,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
                         modifier = Modifier
                             .size(60.dp)
                             .graphicsLayer(
