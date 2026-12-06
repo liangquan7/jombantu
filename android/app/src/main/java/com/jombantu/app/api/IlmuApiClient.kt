@@ -240,11 +240,26 @@ class IlmuApiClient private constructor(context: Context) {
                 RegexOption.IGNORE_CASE
             )
 
-            // Malaysian parcel-fee phishing: courier + held/payment + cheap
-            // link/RM1 fee (PosLaju RM1 scam texts).
+            // Parcel/postal delivery phishing (EN/BM/Simplified & Traditional ZH):
+            // courier/postal keyword + held/fee/undeliverable/incomplete-address
+            // claim + suspicious link/click/RM1-2 fee (excluding official courier
+            // domains so real PosLaju tracking notifications never false-alarm).
             val parcelFee = Regex(
-                "(?i)(pos\\s*laju|parcel|bungkusan|kurier)[\\s\\S]{0,120}?(ditahan|held|customs|kastam|bayar|pay)[\\s\\S]{0,120}?(pautan|link|http|\\.online|\\.xyz|\\.top|\\.vip|rm\\s*1|rm\\s*2)"
+                "(?i)(pos\\s*laju|parcel|bungkusan|kurier|courier|postal|包裹|快递|快遞|邮政|郵政|邮局|郵局)" +
+                    "[\\s\\S]{0,120}?" +
+                    "(ditahan|held|customs|kastam|bayar|pay|" +
+                    "gagal\\s+dihantar|alamat\\s+tidak\\s+lengkap|kemas\\s*kini\\s+alamat|" +
+                    "undelivered|unable\\s+to\\s+deliver|(?:cannot|could\\s+not)\\s+be\\s+delivered|" +
+                    "failed\\s+delivery|incomplete\\s+address|missing\\s+address|update\\s+(?:your\\s+)?(?:correct\\s+)?address|" +
+                    "无法投递|無法投遞|无法派送|無法派送|地址不全|地址资讯不全|地址資訊不全|地址不完整|地址有误|地址有誤|更新.{0,6}地址)" +
+                    "[\\s\\S]{0,120}?" +
+                    "(pautan|link|http|www\\.|bit\\.ly|tinyurl|\\.online|\\.xyz|\\.top|\\.vip|\\.cc|\\.site|\\.click|rm\\s*1|rm\\s*2|点击|點擊|链接|連結)"
             )
+            val officialPostalLink = Regex(
+                "(?i)\\b(?:[a-z0-9-]+\\.)*(?:pos\\.com\\.my|poslaju\\.com\\.my|post\\.gov\\.tw)\\b"
+            )
+            val isParcelPhishing = parcelFee.containsMatchIn(joined) &&
+                !officialPostalLink.containsMatchIn(joined)
 
             // Malaysian government-aid phishing (STR / MyKasih / SARA / eMadani /
             // Bantuan Tunai): requires aid keyword + claim/click prompt + a
@@ -317,10 +332,10 @@ class IlmuApiClient private constructor(context: Context) {
                     AppLanguage.BM -> "Amaran Macau Scam! Mesej menyamar sebagai PDRM, LHDN atau mahkamah untuk menakutkan anda. Agensi rasmi TIDAK pernah arah pindah wang — abaikan segera!"
                     AppLanguage.EN -> "Macau Scam warning! This impersonates PDRM, LHDN, Bank Negara, or a court to scare you. Officials NEVER demand urgent transfers — ignore it!"
                 }
-                parcelFee.containsMatchIn(joined) -> when (language) {
-                    AppLanguage.ZH -> "检测到假冒快递（如 PosLaju）扣留包裹并要求点击链接付小额费用的钓鱼信息！请切勿点击陌生链接或输入银行卡信息！"
-                    AppLanguage.BM -> "Amaran penipuan bungkusan! Mesej palsu PosLaju/kurier meminta bayaran kecil melalui pautan. JANGAN klik pautan atau masukkan maklumat kad bank!"
-                    AppLanguage.EN -> "Parcel phishing warning! Fake PosLaju/courier messages ask for a small fee via a link. NEVER tap the link or enter your bank card details!"
+                isParcelPhishing -> when (language) {
+                    AppLanguage.ZH -> "检测到假冒邮政/快递（如 PosLaju）以「包裹扣留、地址不全或补缴小额费用」为由诱骗点击链接的钓鱼信息！请切勿点击陌生链接或填写地址与银行卡信息！"
+                    AppLanguage.BM -> "Amaran penipuan bungkusan! Mesej palsu PosLaju/kurier (alamat tidak lengkap atau bayaran kecil melalui pautan) ialah phishing. JANGAN klik pautan atau masukkan maklumat kad bank!"
+                    AppLanguage.EN -> "Parcel phishing warning! Fake postal/courier messages claiming an incomplete address or small fee via a link are scams. NEVER tap the link or enter your personal or card details!"
                 }
                 isAidPhishing -> when (language) {
                     AppLanguage.ZH -> "检测到假冒政府援助金（STR/MyKasih/援助金）的钓鱼链接！请只通过官方 .gov.my 网站查询，切勿点击陌生领钱链接！"
@@ -879,7 +894,7 @@ class IlmuApiClient private constructor(context: Context) {
                        of the button the user should tap next, or null),
               "spoken_instruction": "<one crisp, warm sentence in ${language.aiLanguageName} — max 18 Chinese chars or 14 English/BM words — telling the user which button to tap>",
               "short_label": "<2-4 word label in ${language.aiLanguageName}>",
-              "scam_warning": "<null, or a warning sentence if the screen shows scam indicators>"
+              "scam_warning": "<null, or a warning sentence if the screen shows scam indicators (TAC/OTP request, .apk link, fake postal/parcel delivery or address-update link, fake aid/prize, or PDRM/LHDN threat)>"
             }
             Rules:
             - Estimate the bounding box of the single next element to tap toward the goal.
@@ -1020,7 +1035,8 @@ class IlmuApiClient private constructor(context: Context) {
                 Keep each translation concise, natural, and easy to read in $targetName.
                 Preserve numbers, names and currency exactly.
                 Also detect scam indicators anywhere in the input texts: TAC/OTP code requests,
-                .apk download links sent via chat, fake prizes, or account-suspended threats.
+                .apk download links sent via chat, fake postal/parcel delivery or address-update
+                phishing links, fake government aid links, fake prizes, or account-suspended threats.
                 If found, add: "scam_warning": "<one warning sentence in $targetName>".
                 ${languageDirective(language)}
             """.trimIndent()
@@ -1187,8 +1203,9 @@ class IlmuApiClient private constructor(context: Context) {
             Ignore stray decorative numbers, clock ticks, or small comment-count badges; focus on what this screen is and the main actions.
             ${languageDirective(language)}
             If the screenshot contains any scam indicator (TAC/OTP code request, .apk download link,
+            fake postal/parcel delivery or address-update link, fake government aid/STR link,
             fake cash prize, or a PDRM/LHDN/bank urgent freeze threat), append a FINAL line starting
-            with 'SCAM_WARNING: ' followed by exactly one warning sentence in ${language.aiLanguageName}.
+            with 'SCAM_WARNING: ' followed by one warning sentence in ${language.aiLanguageName}.
         """.trimIndent()
         val userContent = JSONObject()
             .put("type", "text")
@@ -1252,6 +1269,7 @@ class IlmuApiClient private constructor(context: Context) {
             If ALL meaningful visible text on the screen is ALREADY in ${language.aiLanguageName}
             (or there is no readable text), reply with ONLY the exact token: ALREADY_IN_LANGUAGE.
             If the screenshot contains scam indicators (TAC/OTP code request, .apk download
+            link, fake postal/parcel delivery or address-update link, fake government aid/STR
             link, fake cash prize, or a PDRM/LHDN/bank urgent freeze threat), append a
             FINAL line starting with 'SCAM_WARNING: ' followed by one warning sentence
             in ${language.aiLanguageName}.

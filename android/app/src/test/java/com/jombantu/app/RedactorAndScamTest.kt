@@ -603,4 +603,44 @@ class RedactorAndScamTest {
         // Affixed Malay banking/notice words must trigger EN translation.
         assertTrue(IlmuApiClient.needsTranslation("Pembayaran semula pinjaman", AppLanguage.EN))
     }
+
+    @Test
+    fun postalAddressUpdatePhishingDetectsZhBmEnAndAllowsOfficialTracking() {
+        // Traditional Chinese postal address-update phishing SMS (e.g. fake .cc link).
+        val tradZh = IlmuApiClient.detectLocalScamPatterns(
+            listOf("【中華郵政】您的包裹因地址資訊不全無法投遞，請於24小時內點擊連結更新正確地址並重新安排派送，逾期將退回寄件地：https://tw-post-package.cc/status?id=TW9084"),
+            AppLanguage.ZH
+        )
+        assertNotNull("Traditional Chinese postal phishing must alert", tradZh)
+
+        // English translated version of postal address-update phishing must also alert.
+        val enParcel = IlmuApiClient.detectLocalScamPatterns(
+            listOf("[Chunghwa Post] Your parcel could not be delivered due to incomplete address information. Click the link within 24 hours to update your address: https://tw-post-package.cc/status?id=TW9084"),
+            AppLanguage.EN
+        )
+        assertNotNull("English parcel address-update phishing must alert", enParcel)
+
+        // Bahasa Melayu PosLaju incomplete-address phishing must alert.
+        val bmParcel = IlmuApiClient.detectLocalScamPatterns(
+            listOf("PosLaju: Bungkusan anda gagal dihantar kerana alamat tidak lengkap. Kemas kini alamat di pautan poslaju-update.xyz"),
+            AppLanguage.BM
+        )
+        assertNotNull("BM parcel address-update phishing must alert", bmParcel)
+
+        // Official courier notification or normal branch-pickup SMS without link must NOT false-alarm.
+        assertNull(
+            "Normal delivered parcel tracking must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("PosLaju: Your parcel has been delivered safely. Track at https://poslaju.com.my/track"),
+                AppLanguage.EN
+            )
+        )
+        assertNull(
+            "Branch pickup notice without link must not false-alarm",
+            IlmuApiClient.detectLocalScamPatterns(
+                listOf("PosLaju: Bungkusan anda tidak dapat dihantar. Sila ambil di pejabat pos berdekatan."),
+                AppLanguage.BM
+            )
+        )
+    }
 }
