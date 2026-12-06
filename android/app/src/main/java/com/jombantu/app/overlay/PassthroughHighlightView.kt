@@ -127,12 +127,21 @@ class PassthroughHighlightView(context: Context) : View(context) {
     // must be offset by this before drawing.
     private val windowLoc = IntArray(2)
 
+    init {
+        // Keep the full-screen overlay GONE whenever nothing is being drawn so
+        // WindowManager drops its surface and security-sensitive screens with
+        // filterTouchesWhenObscured (Google Account, System Settings, Permission
+        // & Autofill dialogs) NEVER receive obscured-touch drops while idle.
+        visibility = GONE
+    }
+
     // --------------------------------------------------------------------------
     // Public API (called from the service on the main thread)
     // --------------------------------------------------------------------------
 
     fun showHighlight(targetRect: Rect, shortLabel: String) {
         highlight = Highlight(targetRect, shortLabel)
+        visibility = VISIBLE
         startPulseIfNeeded()
         invalidate()
     }
@@ -140,17 +149,20 @@ class PassthroughHighlightView(context: Context) : View(context) {
     fun showTranslations(items: List<TranslatedItem>) {
         translationBadges.clear()
         translationBadges.addAll(items)
+        visibility = if (hasAnyContent) VISIBLE else GONE
         invalidate()
     }
 
     fun clearHighlight() {
         highlight = null
         stopPulseIfNeeded()
+        visibility = if (hasAnyContent) VISIBLE else GONE
         invalidate()
     }
 
     fun clearTranslations() {
         translationBadges.clear()
+        visibility = if (hasAnyContent) VISIBLE else GONE
         invalidate()
     }
 

@@ -183,7 +183,9 @@ class FloatingOverlayService : Service() {
             topCardView?.visibility = View.GONE
         }
         override fun restoreOverlayAfterScreenshot() {
-            highlightView?.visibility = View.VISIBLE
+            if (highlightView?.hasAnyContent == true) {
+                highlightView?.visibility = View.VISIBLE
+            }
             bubbleView?.visibility = View.VISIBLE
             expandedPanel?.visibility = View.VISIBLE
             if (topCardHasContent) topCardView?.visibility = View.VISIBLE
