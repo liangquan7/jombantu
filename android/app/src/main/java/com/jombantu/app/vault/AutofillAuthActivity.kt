@@ -56,7 +56,12 @@ import kotlinx.coroutines.withContext
 class AutofillAuthActivity : AppCompatActivity() {
 
     companion object {
+        const val EXTRA_ACTION = "autofill_action"
+        const val ACTION_UNLOCK_RESPONSE = "unlock_response"
+        const val ACTION_GENERATE_AND_SAVE = "generate_and_save"
         const val EXTRA_LOOKUP_KEY = "autofill_lookup_key"
+        const val EXTRA_APP_LABEL = "autofill_app_label"
+        const val EXTRA_PREFILLED_USERNAME = "autofill_prefilled_username"
         const val EXTRA_USERNAME_IDS = "autofill_username_ids"
         const val EXTRA_PASSWORD_IDS = "autofill_password_ids"
         const val EXTRA_NEW_PASSWORD_IDS = "autofill_new_password_ids"
@@ -64,7 +69,10 @@ class AutofillAuthActivity : AppCompatActivity() {
         const val EXTRA_IS_CHANGE_PASSWORD = "autofill_is_change_password"
     }
 
+    private var actionMode: String = ACTION_UNLOCK_RESPONSE
     private var lookupKey: String? = null
+    private var appLabel: String = ""
+    private var prefilledUsername: String = ""
     private var usernameIds: List<AutofillId> = emptyList()
     private var passwordIds: List<AutofillId> = emptyList()
     private var newPasswordIds: List<AutofillId> = emptyList()
@@ -76,7 +84,10 @@ class AutofillAuthActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         LanguageManager.init(this)
 
+        actionMode = intent.getStringExtra(EXTRA_ACTION) ?: ACTION_UNLOCK_RESPONSE
         lookupKey = intent.getStringExtra(EXTRA_LOOKUP_KEY)
+        appLabel = intent.getStringExtra(EXTRA_APP_LABEL).orEmpty()
+        prefilledUsername = intent.getStringExtra(EXTRA_PREFILLED_USERNAME).orEmpty()
         usernameIds = readAutofillIds(EXTRA_USERNAME_IDS)
         passwordIds = readAutofillIds(EXTRA_PASSWORD_IDS)
         newPasswordIds = readAutofillIds(EXTRA_NEW_PASSWORD_IDS)
@@ -90,7 +101,7 @@ class AutofillAuthActivity : AppCompatActivity() {
 
         val vault = KeystoreVaultRepository.get(applicationContext)
         if (vault.isUnlocked) {
-            deliverFillResponse(vault)
+            deliverResult(vault)
             return
         }
 
@@ -143,7 +154,68 @@ class AutofillAuthActivity : AppCompatActivity() {
             cancelAndFinish()
             return
         }
-        deliverFillResponse(vault)
+        deliverResult(vault)
+    }
+
+    private fun deliverResult(vault: KeystoreVaultRepository) {
+        if (actionMode == ACTION_GENERATE_AND_SAVE) {
+            generateSaveAndDeliverDataset(vault)
+        } else {
+            deliverFillResponse(vault)
+        }
+    }
+
+    private fun generateSaveAndDeliverDataset(vault: KeystoreVaultRepository) {
+        val key = lookupKey ?: run {
+            cancelAndFinish()
+            return
+        }
+        if (passwordIds.isEmpty()) {
+            cancelAndFinish()
+            return
+        }
+        val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
+        val canSave = ElderAutofillService.canPersistAutofillSave(
+            hasSystemAuth = BiometricAuthHelper.canUseBiometrics(this),
+            hasVaultPin = BiometricAuthHelper.isVaultPinSet(this)
+        )
+        val resolvedLabel = appLabel.ifBlank {
+            ElderAutofillService.friendlyAppLabel(applicationContext, key, key)
+        }
+        if (canSave) {
+            val savedOk = runCatching {
+                vault.saveEntryFromAutofill(
+                    appLabel = resolvedLabel,
+                    packageName = key,
+                    username = prefilledUsername,
+                    password = generatedPwd
+                )
+            }.isSuccess
+            if (savedOk) {
+                val strings = stringsFor(LanguageManager.language.value)
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    strings.vaultQuickSavedToast,
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        val dataset = ElderAutofillService.buildDatasetFromIds(
+            packageName = packageName,
+            usernameIds = emptyList(),
+            passwordIds = passwordIds,
+            presentationText = getString(R.string.autofill_generate_new),
+            usernameValue = null,
+            passwordValue = generatedPwd
+        )
+        if (dataset == null) {
+            cancelAndFinish()
+            return
+        }
+        val reply = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
+        setResult(Activity.RESULT_OK, reply)
+        finish()
     }
 
     private fun deliverFillResponse(vault: KeystoreVaultRepository) {
@@ -182,14 +254,16 @@ class AutofillAuthActivity : AppCompatActivity() {
                 passwordIds = passwordIds,
                 newPasswordIds = newPasswordIds
             )
-            val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
-            ElderAutofillService.buildDatasetFromIds(
-                packageName = packageName,
-                usernameIds = emptyList(),
-                passwordIds = targetPwdIds,
-                presentationText = getString(R.string.autofill_generate_new),
-                usernameValue = null,
-                passwordValue = generatedPwd
+            val resolvedLabel = appLabel.ifBlank {
+                ElderAutofillService.friendlyAppLabel(applicationContext, key, key)
+            }
+            ElderAutofillService.buildGenerateAndSaveDataset(
+                context = applicationContext,
+                lookupKey = key,
+                appLabel = resolvedLabel,
+                prefilledUsername = prefilledUsername,
+                targetPwdIds = targetPwdIds,
+                presentationText = getString(R.string.autofill_generate_new)
             )?.let { dataset ->
                 builder.addDataset(dataset)
                 hasContent = true

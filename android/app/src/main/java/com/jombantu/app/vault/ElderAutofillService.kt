@@ -213,6 +213,73 @@ class ElderAutofillService : AutofillService() {
             else -> passwordIds
         }
 
+        private val generateRequestCode = AtomicInteger(9000)
+
+        fun friendlyAppLabel(
+            context: android.content.Context,
+            lookupKey: String,
+            targetPackage: String
+        ): String {
+            if (lookupKey.startsWith("web:")) return lookupKey.removePrefix("web:")
+            if (targetPackage == "com.google.android.gms" || targetPackage == "com.google.android.gsf") {
+                return "Google"
+            }
+            return runCatching {
+                context.packageManager.getApplicationLabel(
+                    context.packageManager.getApplicationInfo(targetPackage, 0)
+                ).toString()
+            }.getOrDefault(targetPackage.substringAfterLast('.').replaceFirstChar { it.uppercase() })
+        }
+
+        /**
+         * Builds a Dataset-level authenticated "Generate & Save Strong Password"
+         * suggestion. Using a dedicated PendingIntent -> AutofillAuthActivity
+         * guarantees the generated password is saved atomically into the vault
+         * BEFORE filling the field, avoiding Android's SaveUi suppression when
+         * submitted form text matches the filled Dataset unchanged.
+         */
+        internal fun buildGenerateAndSaveDataset(
+            context: android.content.Context,
+            lookupKey: String,
+            appLabel: String,
+            prefilledUsername: String,
+            targetPwdIds: List<AutofillId>,
+            presentationText: String
+        ): Dataset? {
+            if (targetPwdIds.isEmpty()) return null
+            val intent = Intent(context.applicationContext, AutofillAuthActivity::class.java).apply {
+                putExtra(AutofillAuthActivity.EXTRA_ACTION, AutofillAuthActivity.ACTION_GENERATE_AND_SAVE)
+                putExtra(AutofillAuthActivity.EXTRA_LOOKUP_KEY, lookupKey)
+                putExtra(AutofillAuthActivity.EXTRA_APP_LABEL, appLabel)
+                putExtra(AutofillAuthActivity.EXTRA_PREFILLED_USERNAME, prefilledUsername)
+                putParcelableArrayListExtra(
+                    AutofillAuthActivity.EXTRA_PASSWORD_IDS,
+                    ArrayList(targetPwdIds)
+                )
+            }
+            val reqCode = generateRequestCode.incrementAndGet()
+            val pendingIntent = PendingIntent.getActivity(
+                context.applicationContext,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val presentation = RemoteViews(context.packageName, R.layout.autofill_dataset_item).apply {
+                setTextViewText(R.id.autofill_dataset_label, presentationText)
+            }
+            return try {
+                val dsBuilder = Dataset.Builder()
+                    .setAuthentication(pendingIntent.intentSender)
+                targetPwdIds.distinct().forEach { id ->
+                    @Suppress("DEPRECATION")
+                    dsBuilder.setValue(id, null, presentation)
+                }
+                dsBuilder.build()
+            } catch (e: Exception) {
+                null
+            }
+        }
+
         internal fun buildDatasetFromIds(
             packageName: String,
             usernameIds: List<AutofillId>,
@@ -459,6 +526,10 @@ class ElderAutofillService : AutofillService() {
             passwordFieldCount = fields.passwordFields.size,
             allTexts = fields.allTexts
         )
+        val friendlyLabel = friendlyAppLabel(applicationContext, lookupKey, targetPackage)
+        val prefilledUsername = fields.usernameFields
+            .firstOrNull()
+            ?.node?.autofillValue?.textValue?.toString()?.trim().orEmpty()
 
         val builder = FillResponse.Builder()
         var offered = false
@@ -473,6 +544,8 @@ class ElderAutofillService : AutofillService() {
             val intentSender = buildUnlockIntentSender(
                 fields = fields,
                 lookupKey = lookupKey,
+                appLabel = friendlyLabel,
+                prefilledUsername = prefilledUsername,
                 isRegistration = isRegistration,
                 isChangePassword = isChangePassword
             )
@@ -512,14 +585,13 @@ class ElderAutofillService : AutofillService() {
                 )
             ) {
                 val targetPwdIds = generatedPasswordTargetIds(fields.passwordIds, fields.newPasswordIds)
-                val generatedPwd = PasswordGenerator.generate(PasswordGenerator.Mode.RANDOM)
-                buildDatasetFromIds(
-                    packageName = packageName,
-                    usernameIds = emptyList(),
-                    passwordIds = targetPwdIds,
-                    presentationText = getString(R.string.autofill_generate_new),
-                    usernameValue = null,
-                    passwordValue = generatedPwd
+                buildGenerateAndSaveDataset(
+                    context = applicationContext,
+                    lookupKey = lookupKey,
+                    appLabel = friendlyLabel,
+                    prefilledUsername = prefilledUsername,
+                    targetPwdIds = targetPwdIds,
+                    presentationText = getString(R.string.autofill_generate_new)
                 )?.let {
                     builder.addDataset(it)
                     offered = true
@@ -566,11 +638,16 @@ class ElderAutofillService : AutofillService() {
     private fun buildUnlockIntentSender(
         fields: DetectedFields,
         lookupKey: String,
+        appLabel: String,
+        prefilledUsername: String,
         isRegistration: Boolean,
         isChangePassword: Boolean
     ): android.content.IntentSender? {
         val intent = Intent(applicationContext, AutofillAuthActivity::class.java).apply {
+            putExtra(AutofillAuthActivity.EXTRA_ACTION, AutofillAuthActivity.ACTION_UNLOCK_RESPONSE)
             putExtra(AutofillAuthActivity.EXTRA_LOOKUP_KEY, lookupKey)
+            putExtra(AutofillAuthActivity.EXTRA_APP_LABEL, appLabel)
+            putExtra(AutofillAuthActivity.EXTRA_PREFILLED_USERNAME, prefilledUsername)
             putParcelableArrayListExtra(
                 AutofillAuthActivity.EXTRA_USERNAME_IDS,
                 ArrayList(fields.usernameIds)
@@ -601,12 +678,6 @@ class ElderAutofillService : AutofillService() {
         RemoteViews(packageName, R.layout.autofill_dataset_item).apply {
             setTextViewText(R.id.autofill_dataset_label, label)
         }
-
-    private fun appLabelFor(packageName: String): String = runCatching {
-        packageManager.getApplicationLabel(
-            packageManager.getApplicationInfo(packageName, 0)
-        ).toString()
-    }.getOrDefault(packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() })
 
     override fun onSaveRequest(
         request: SaveRequest,
@@ -692,11 +763,7 @@ class ElderAutofillService : AutofillService() {
             return
         }
 
-        val saveLabel = if (isVerifiedBrowser(targetPackage) && resolvedDomain != null) {
-            resolvedDomain
-        } else {
-            appLabelFor(targetPackage)
-        }
+        val saveLabel = friendlyAppLabel(applicationContext, saveKey, targetPackage)
 
         if (!canPersistAutofillSave(
                 hasSystemAuth = BiometricAuthHelper.canUseBiometrics(applicationContext),
