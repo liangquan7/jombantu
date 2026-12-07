@@ -5,6 +5,7 @@
 
 const APK_DOWNLOAD_URL = "https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk";
 const GITHUB_REPO_URL = "https://github.com/liangquan7/jombantu";
+const DEMO_VIDEO_URL = "https://drive.google.com/file/d/1VqBbut4C6yClXcXiDfLHRyuo2f4DQAMO/view?usp=sharing";
 
 export const PORTAL_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -51,6 +52,11 @@ export const PORTAL_HTML = `<!DOCTYPE html>
   /* ============ PHONE SIMULATOR ============ */
   .phoneCol{position:sticky;top:16px}
   @media(max-width:1020px){.phoneCol{position:static}}
+  .sim-ref{width:412px;max-width:100%;margin:0 auto 10px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:9px 14px;text-align:center;box-shadow:0 2px 8px rgba(45,36,24,.05)}
+  .sim-ref-title{font-size:13px;font-weight:800;color:var(--ink)}
+  .sim-ref-sub{font-size:12px;color:var(--muted);margin-top:3px;line-height:1.4}
+  .sim-ref-sub a{font-weight:700;text-decoration:none}
+  .sim-ref-sub a:hover{text-decoration:underline}
   .phone{width:412px;max-width:100%;margin:0 auto;background:#1c1c1e;border-radius:44px;padding:12px;box-shadow:0 24px 60px rgba(0,0,0,.28)}
   .phone-screen{position:relative;background:#f6f7f9;border-radius:34px;overflow:hidden;height:700px;display:flex;flex-direction:column}
   .notch{height:26px;background:#1c1c1e;border-radius:0 0 18px 18px;width:150px;margin:0 auto;flex:0 0 auto}
@@ -177,6 +183,10 @@ export const PORTAL_HTML = `<!DOCTYPE html>
 
     <!-- ================= RIGHT: PHONE SIMULATOR ================= -->
     <div class="phoneCol" id="try">
+      <div class="sim-ref" role="note" aria-label="Browser preview disclaimer">
+        <div class="sim-ref-title">📱 Interactive Web Preview · UI for reference only</div>
+        <div class="sim-ref-sub">Powered by live ILMU AI. Actual Android app runs natively over real apps — install the APK or watch the <a href="${DEMO_VIDEO_URL}" target="_blank" rel="noopener">1m 45s Demo Video ↗</a>.</div>
+      </div>
       <div class="phone">
         <div class="phone-screen">
           <div class="notch"></div>
