@@ -6,7 +6,7 @@
 - **Live Web Demo & APK Portal**: https://jombantu-ilmu.jombantu-cloud.workers.dev
 - **Download Signed Android APK (v1.0, Key-Free Proxy Build)**: https://github.com/liangquan7/jombantu/releases/latest/download/JomBantu-v1.0.apk
 - **GitHub Repository**: https://github.com/liangquan7/jombantu
-- **Demo Video**: *(Add 2-minute real-device walkthrough link before final submission)*
+- **Demo Video (1m 45s Real-Device Walkthrough)**: https://drive.google.com/file/d/1VqBbut4C6yClXcXiDfLHRyuo2f4DQAMO/view?usp=sharing
 
 ---
 
@@ -20,13 +20,17 @@ Millions of middle-aged and elderly Malaysians use smartphones daily yet struggl
 
 **JomBantu ("Let's Help" / 贴心助手)** acts like a patient grandchild sitting beside them: watching the screen only when asked, translating unfamiliar text in place (including Canvas-rendered books, PDFs, and photo flyers), drawing a **touch-passthrough pulsing red box** right over the next button to tap while speaking warm step-by-step voice instructions in **Mandarin (中文), Bahasa Melayu, or English**, automatically pausing on banking/password screens, and generating hardware-encrypted **100% offline passwords** when creating accounts.
 
-### Real-User Testing & Iteration Log *(Update with your elder test session before submission)*
-- **Participant profile**: *(e.g. Mother / Uncle, age 60+, Mandarin / BM speaker using Android phone with large font)*
-- **Tasks tested**: *(e.g. Reading a BM TNB notice, finding Bills inside Touch 'n Go eWallet, checking friends list on Facebook)*
+### Real-User Testing & Iteration Log
+- **Participant profile**: An Indian-Malaysian senior neighbor ("Uncle", 60s, English-speaking Android user; anonymized, tested in person with prior verbal informed consent; zero personal data, NRIC, balances, real payment credentials, or identifying details recorded or published, in compliance with Malaysia PDPA).
+- **Tasks tested**:
+  1. **Booking a ride on Grab** *(shown in Demo Video `01:15–01:29`)*: Guided step-by-step via voice + touch-passthrough pulsing red box from tapping search and entering a destination to confirming the pickup point and reaching ride confirmation.
+  2. **Paying a TNB electricity bill inside Touch 'n Go eWallet**: Triggered JomBantu's **Safe-by-Default Privacy Shield** *(shown in Demo Video `00:57–01:05`)*, walked through explicitly opting in via **Setup → Redacted E-Wallet / Banking Assist** (keeping RM balances, phone numbers, NRIC, typed inputs, screenshots, and PIN/password screens permanently protected), and navigated the TNB bill-payment flow smoothly.
 - **Observed friction & code changes made**:
-  - Added a dedicated green **`✓ Done`** button on the guidance card after observing tasks without an explicit final submit screen.
-  - Added an **in-dialog ZH/BM/EN language switcher** on the first-launch privacy consent dialog for Chinese/BM seniors whose phones default to English OS locale.
-  - Added **Canvas/e-book full-page Vision translation** and **local zero-token page-change detection** so rotating ad banners on Touch 'n Go never interrupt voice playback while single-Activity tab switches (e.g., Facebook Profile) advance immediately.
+  - **Stopping voice guidance mid-flow (Grab test)**: Once the participant reached what he needed mid-guidance, he was unsure how to turn off the ongoing voice guidance. We added a prominent green **`✓ Done`** button directly on the floating guidance card (`FloatingOverlayService.kt`) so seniors can finish and dismiss guidance cleanly with one tap.
+  - **Privacy consent in financial apps (TNG eWallet → TNB bill test)**: Verified that default strict blocking protected the e-wallet until the user explicitly opted in to **Redacted E-Wallet / Banking Assist**; after consenting, navigating to TNB bill payment proceeded smoothly with zero confusion.
+  - **Onboarding language & live-screen stability**: Added an **in-dialog ZH/BM/EN language switcher** on the first-launch privacy consent dialog for seniors on English-locale phones, plus **Canvas/e-book full-page Vision translation** and **local zero-token page-change detection** so rotating ad banners on Touch 'n Go never interrupt voice playback while single-Activity tab switches (e.g., Facebook Profile) advance immediately.
+- **Direct user feedback** *(spoken in English, paraphrased from session)*:
+  > *"With this app, I can easily find whatever I'm looking for."*
 
 ---
 
